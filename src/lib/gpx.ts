@@ -30,27 +30,49 @@ ${pts}
 export function computeLoopProgress(
   coords: [number, number][],
   lat: number,
-  lon: number
-): { remainingMeters: number; offTrackMeters: number } {
-  if (coords.length < 2) return { remainingMeters: 0, offTrackMeters: 0 };
-  let bestIdx = 0;
-  let bestDist = Infinity;
+  lon: number,
+  lastIdx = 0
+): { remainingMeters: number; offTrackMeters: number; matchedIdx: number } {
+  if (coords.length < 2) return { remainingMeters: 0, offTrackMeters: 0, matchedIdx: 0 };
+  const mPerLon = 111320 * Math.cos((lat * Math.PI) / 180);
   const cum = [0];
+  for (let i = 1; i < coords.length; i++) {
+    const seg = Math.hypot(
+      (coords[i][1] - coords[i - 1][1]) * 111132,
+      (coords[i][0] - coords[i - 1][0]) * mPerLon
+    );
+    cum.push(cum[i - 1] + seg);
+  }
 
-  for (let i = 0; i < coords.length; i++) {
-    const d = Math.hypot((coords[i][1] - lat) * 111132, (coords[i][0] - lon) * 79000);
+  // Prefer forward-biased local window around lastIdx so loops don't jump to the final vertex at start
+  const windowStart = Math.max(0, lastIdx - 3);
+  const windowEnd = Math.min(coords.length - 1, Math.max(lastIdx + 25, Math.floor(coords.length * 0.45)));
+
+  let bestIdx = windowStart;
+  let bestDist = Infinity;
+  for (let i = windowStart; i <= windowEnd; i++) {
+    const d = Math.hypot((coords[i][1] - lat) * 111132, (coords[i][0] - lon) * mPerLon);
     if (d < bestDist) {
       bestDist = d;
       bestIdx = i;
     }
-    if (i > 0) {
-      const seg = Math.hypot(
-        (coords[i][1] - coords[i - 1][1]) * 111132,
-        (coords[i][0] - coords[i - 1][0]) * 79000
-      );
-      cum.push(cum[i - 1] + seg);
+  }
+
+  // Fallback to full scan only if user jumped far off the local window
+  if (bestDist > 85) {
+    for (let i = 0; i < coords.length; i++) {
+      const d = Math.hypot((coords[i][1] - lat) * 111132, (coords[i][0] - lon) * mPerLon);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
     }
   }
+
   const total = cum[cum.length - 1];
-  return { remainingMeters: Math.max(0, total - cum[bestIdx]), offTrackMeters: bestDist };
+  return {
+    remainingMeters: Math.max(0, total - cum[bestIdx]),
+    offTrackMeters: bestDist,
+    matchedIdx: bestIdx,
+  };
 }

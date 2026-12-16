@@ -4,13 +4,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 
-import type {
-  BuildingsPack,
-  CompactBuilding,
-  DatasetMeta,
-  GeocodeResult,
-  StartPoint,
-  StopCategory,
+import {
+  BUILDING_HEADER_SIZE,
+  type BuildingsPack,
+  type CompactBuilding,
+  type DatasetMeta,
+  type GeocodeResult,
+  type StartPoint,
+  type StopCategory,
 } from '../shared/types.ts';
 import { getSunPosition, parseParisDateTime } from './sun.ts';
 import { ShadowEngine, type RawBuilding } from './shadows.ts';
@@ -101,6 +102,45 @@ function sendJson(res: http.ServerResponse, status: number, data: unknown): void
   res.end(JSON.stringify(data));
 }
 
+function parseFiniteParam(
+  params: URLSearchParams,
+  name: string,
+  opts: { min?: number; max?: number; fallback?: number } = {}
+): number | null {
+  const raw = params.get(name);
+  if (raw === null || raw.trim() === '') {
+    return opts.fallback !== undefined ? opts.fallback : null;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  if (opts.min !== undefined && n < opts.min) return null;
+  if (opts.max !== undefined && n > opts.max) return null;
+  return n;
+}
+
+function clampFiniteParam(
+  params: URLSearchParams,
+  name: string,
+  min: number,
+  max: number,
+  fallback: number
+): number | null {
+  const raw = params.get(name);
+  if (raw === null || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(min, Math.min(max, n));
+}
+
+function sanitizeSearchQuery(raw: string): string {
+  // Strip control chars and angle brackets that trigger 400/500 on upstream BAN geocoder
+  return raw
+    .replace(/[\u0000-\u001f\u007f<>]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+}
+
 async function handleApi(res: http.ServerResponse, url: URL): Promise<void> {
   try {
     if (url.pathname === '/api/config') {
@@ -108,19 +148,37 @@ async function handleApi(res: http.ServerResponse, url: URL): Promise<void> {
     }
 
     if (url.pathname === '/api/weather') {
-      const lat = Number(url.searchParams.get('lat') ?? DEFAULT_START.lat);
-      const lon = Number(url.searchParams.get('lon') ?? DEFAULT_START.lon);
+      const lat = parseFiniteParam(url.searchParams, 'lat', {
+        min: -90,
+        max: 90,
+        fallback: DEFAULT_START.lat,
+      });
+      const lon = parseFiniteParam(url.searchParams, 'lon', {
+        min: -180,
+        max: 180,
+        fallback: DEFAULT_START.lon,
+      });
+      if (lat === null || lon === null) {
+        return sendJson(res, 400, { error: 'Coordonnées météo invalides' });
+      }
       const weather = await getBordeauxWeather(lat, lon);
       return sendJson(res, 200, weather);
     }
 
     if (url.pathname === '/api/geocode') {
-      const q = (url.searchParams.get('q') ?? '').trim();
-      if (!q) return sendJson(res, 400, { error: 'Paramètre q manquant' });
+      const rawQ = (url.searchParams.get('q') ?? '').trim();
+      if (!rawQ) return sendJson(res, 400, { error: 'Paramètre q manquant' });
+      const q = sanitizeSearchQuery(rawQ);
+      if (q.length < 2) return sendJson(res, 200, { results: [] });
+
       const apiUrl =
         `https://api-adresse.data.gouv.fr/search/?q=${encodeURIComponent(q)}` +
         `&lat=${DEFAULT_START.lat}&lon=${DEFAULT_START.lon}&limit=5`;
       const r = await fetch(apiUrl, { signal: AbortSignal.timeout(8000) });
+      if (!r.ok) {
+        // Upstream geocoder rejects certain malformed/non-address queries with 400/422
+        return sendJson(res, 200, { results: [] });
+      }
       const j = (await r.json()) as {
         features?: { properties: { label: string; city?: string }; geometry: { coordinates: [number, number] } }[];
       };
@@ -142,22 +200,37 @@ async function handleApi(res: http.ServerResponse, url: URL): Promise<void> {
     }
 
     if (url.pathname === '/api/reverse') {
-      const lat = Number(url.searchParams.get('lat'));
-      const lon = Number(url.searchParams.get('lon'));
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+      const lat = parseFiniteParam(url.searchParams, 'lat', { min: -90, max: 90 });
+      const lon = parseFiniteParam(url.searchParams, 'lon', { min: -180, max: 180 });
+      if (lat === null || lon === null) {
         return sendJson(res, 400, { error: 'Coordonnées invalides' });
       }
+      const fallbackLabel = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
       const apiUrl = `https://api-adresse.data.gouv.fr/reverse/?lon=${lon}&lat=${lat}&limit=1`;
       const r = await fetch(apiUrl, { signal: AbortSignal.timeout(6000) });
+      if (!r.ok) {
+        return sendJson(res, 200, { label: fallbackLabel });
+      }
       const j = (await r.json()) as { features?: { properties?: { label?: string } }[] };
-      const label = j.features?.[0]?.properties?.label ?? `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+      const label = j.features?.[0]?.properties?.label ?? fallbackLabel;
       return sendJson(res, 200, { label });
     }
 
     if (url.pathname === '/api/buildings') {
-      const lat = Number(url.searchParams.get('lat') ?? DEFAULT_START.lat);
-      const lon = Number(url.searchParams.get('lon') ?? DEFAULT_START.lon);
-      const radius = Math.min(1300, Math.max(400, Number(url.searchParams.get('radius') ?? 950)));
+      const lat = parseFiniteParam(url.searchParams, 'lat', {
+        min: -90,
+        max: 90,
+        fallback: DEFAULT_START.lat,
+      });
+      const lon = parseFiniteParam(url.searchParams, 'lon', {
+        min: -180,
+        max: 180,
+        fallback: DEFAULT_START.lon,
+      });
+      const radius = clampFiniteParam(url.searchParams, 'radius', 400, 1300, 950);
+      if (lat === null || lon === null || radius === null) {
+        return sendJson(res, 400, { error: 'Paramètres bâtiments invalides' });
+      }
       const [cx, cy] = router.toLocal(lon, lat);
       const list = shadowEngine.getBuildingsInBox(cx - radius, cy - radius, cx + radius, cy + radius);
 
@@ -199,7 +272,7 @@ async function handleApi(res: http.ServerResponse, url: URL): Promise<void> {
           prevX = x;
           prevY = y;
         }
-        if (flat.length >= 14) compact.push(flat); // 8 header + >= 3 vertices (6 coords)
+        if (flat.length >= BUILDING_HEADER_SIZE + 6) compact.push(flat);
       }
 
       const payload: BuildingsPack = {
@@ -228,22 +301,41 @@ async function handleApi(res: http.ServerResponse, url: URL): Promise<void> {
 
     if (url.pathname === '/api/routes') {
       const mode = url.searchParams.get('mode') === 'point-to-point' ? 'point-to-point' : 'loop';
-      const lat = Number(url.searchParams.get('lat') ?? DEFAULT_START.lat);
-      const lon = Number(url.searchParams.get('lon') ?? DEFAULT_START.lon);
-      const durationMin = Math.max(10, Math.min(60, Number(url.searchParams.get('duration') ?? 25)));
-      const sunPriority = Math.max(0, Math.min(1, Number(url.searchParams.get('sunPriority') ?? 0.65)));
+      const lat = parseFiniteParam(url.searchParams, 'lat', {
+        min: -90,
+        max: 90,
+        fallback: DEFAULT_START.lat,
+      });
+      const lon = parseFiniteParam(url.searchParams, 'lon', {
+        min: -180,
+        max: 180,
+        fallback: DEFAULT_START.lon,
+      });
+      const durationMin = clampFiniteParam(url.searchParams, 'duration', 10, 60, 25);
+      const sunPriority = clampFiniteParam(url.searchParams, 'sunPriority', 0, 1, 0.65);
+      if (lat === null || lon === null || durationMin === null || sunPriority === null) {
+        return sendJson(res, 400, { error: 'Paramètres d’itinéraire invalides.' });
+      }
+
       const rawStop = (url.searchParams.get('stop') ?? 'none').trim().toLowerCase() as StopCategory;
       const stopType: StopCategory = VALID_STOPS.has(rawStop) ? rawStop : 'none';
-      const timeStr = url.searchParams.get('time') ?? new Date().toISOString();
+      const rawTime = url.searchParams.get('time')?.trim();
+      const timeStr = rawTime && rawTime.length > 0 ? rawTime : new Date().toISOString().slice(0, 16);
+      const date = parseParisDateTime(timeStr);
+      if (!Number.isFinite(date.getTime())) {
+        return sendJson(res, 400, { error: 'Date/heure invalide.' });
+      }
 
       let endLat = NaN;
       let endLon = NaN;
       if (mode === 'point-to-point') {
-        endLat = Number(url.searchParams.get('endLat'));
-        endLon = Number(url.searchParams.get('endLon'));
-        if (!Number.isFinite(endLat) || !Number.isFinite(endLon)) {
+        const parsedEndLat = parseFiniteParam(url.searchParams, 'endLat', { min: -90, max: 90 });
+        const parsedEndLon = parseFiniteParam(url.searchParams, 'endLon', { min: -180, max: 180 });
+        if (parsedEndLat === null || parsedEndLon === null) {
           return sendJson(res, 400, { error: 'Choisis une destination (point B) pour calculer un trajet A → B.' });
         }
+        endLat = parsedEndLat;
+        endLon = parsedEndLon;
       }
 
       const endKey = mode === 'point-to-point' ? `${endLat.toFixed(5)},${endLon.toFixed(5)}` : '-';
@@ -260,7 +352,6 @@ async function handleApi(res: http.ServerResponse, url: URL): Promise<void> {
         return;
       }
 
-      const date = parseParisDateTime(timeStr);
       const sun = getSunPosition(date, lat, lon);
       const weather = await getWeatherSlotForTime(lat, lon, timeStr);
 
@@ -307,27 +398,41 @@ async function handleApi(res: http.ServerResponse, url: URL): Promise<void> {
     return sendJson(res, 404, { error: 'Not found' });
   } catch (err) {
     console.error('[API Error]', url.pathname, err);
-    return sendJson(res, 500, { error: err instanceof Error ? err.message : 'Internal error' });
+    return sendJson(res, 500, { error: 'Erreur interne du serveur' });
   }
 }
 
 async function handleStatic(res: http.ServerResponse, pathname: string): Promise<void> {
-  let rel = pathname === '/' ? '/index.html' : pathname;
-  rel = path.normalize(rel).replace(/^(\.\.[/\\])+/, '');
-  const filePath = path.join(DIST_DIR, rel);
-  if (!filePath.startsWith(DIST_DIR)) {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    res.writeHead(400);
+    res.end('Bad Request');
+    return;
+  }
+  if (decoded.includes('\0')) {
+    res.writeHead(400);
+    res.end('Bad Request');
+    return;
+  }
+
+  const rel = decoded === '/' ? '/index.html' : decoded;
+  const resolved = path.resolve(DIST_DIR, '.' + rel);
+  if (resolved !== DIST_DIR && !resolved.startsWith(DIST_DIR + path.sep)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;
   }
 
   try {
-    const content = await fs.readFile(filePath);
-    const ext = path.extname(filePath);
-    const cacheControl =
-      rel === '/sw.js' || rel === '/index.html' || rel === '/manifest.webmanifest'
-        ? 'no-cache'
-        : 'public, max-age=31536000, immutable';
+    const st = await fs.stat(resolved);
+    if (!st.isFile()) throw new Error('Not a file');
+    const content = await fs.readFile(resolved);
+    const ext = path.extname(resolved);
+    const cacheControl = rel.startsWith('/assets/')
+      ? 'public, max-age=31536000, immutable'
+      : 'no-cache';
     res.writeHead(200, {
       'Content-Type': MIME[ext] ?? 'application/octet-stream',
       'Cache-Control': cacheControl,
@@ -359,7 +464,22 @@ function getLocalLanIp(): string | null {
 async function main(): Promise<void> {
   await initEngine();
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    const method = req.method ?? 'GET';
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.writeHead(405, { Allow: 'GET, HEAD' });
+      res.end('Method Not Allowed');
+      return;
+    }
+
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    } catch {
+      res.writeHead(400);
+      res.end('Bad Request');
+      return;
+    }
+
     if (url.pathname.startsWith('/api/')) {
       void handleApi(res, url);
     } else {

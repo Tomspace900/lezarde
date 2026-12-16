@@ -620,7 +620,10 @@ export class BordeauxRouter {
       return { sunRatio, edgeSampleBits };
     }
 
-    const key = `${Math.round(sun.altitudeDeg * 4)}_${Math.round(sun.azimuthDeg * 2)}_${Math.round(startNode.x / 150)}_${Math.round(startNode.y / 150)}_${Math.round(radius / 250)}`;
+    const bucketX = Math.round(startNode.x / 150);
+    const bucketY = Math.round(startNode.y / 150);
+    const bucketR = Math.ceil(radius / 250);
+    const key = `${Math.round(sun.altitudeDeg * 4)}_${Math.round(sun.azimuthDeg * 2)}_${bucketX}_${bucketY}_${bucketR}`;
     const cached = this.sunCache.get(key);
     if (cached) return cached;
 
@@ -628,9 +631,11 @@ export class BordeauxRouter {
     sunRatio.fill(-1);
     const edgeSampleBits: (Uint8Array | undefined)[] = new Array(this.edges.length);
 
-    const r2 = radius * radius;
-    const sx = startNode.x;
-    const sy = startNode.y;
+    // Pad evaluation radius around quantized bucket center so any point in the bucket stays covered
+    const evalR = bucketR * 250 + 120;
+    const r2 = evalR * evalR;
+    const sx = bucketX * 150;
+    const sy = bucketY * 150;
 
     for (let i = 0; i < this.edges.length; i++) {
       const e = this.edges[i];
@@ -1078,7 +1083,11 @@ export class BordeauxRouter {
     );
   }
 
-  private cleanSpurs(edges: number[], nodes: number[]): { edgeSeq: number[]; nodeSeq: number[] } | null {
+  private cleanSpurs(
+    edges: number[],
+    nodes: number[],
+    minEdges = 4
+  ): { edgeSeq: number[]; nodeSeq: number[] } | null {
     let changed = true;
     const e = [...edges];
     const n = [...nodes];
@@ -1093,7 +1102,7 @@ export class BordeauxRouter {
         }
       }
     }
-    return e.length < 4 ? null : { edgeSeq: e, nodeSeq: n };
+    return e.length < minEdges ? null : { edgeSeq: e, nodeSeq: n };
   }
 
   private evaluateCandidateLoop(
@@ -1537,7 +1546,8 @@ export class BordeauxRouter {
         if (!leg2) continue;
         const merged = this.cleanSpurs(
           [...leg1.edgeSeq, ...leg2.edgeSeq],
-          [...leg1.nodeSeq, ...leg2.nodeSeq.slice(1)]
+          [...leg1.nodeSeq, ...leg2.nodeSeq.slice(1)],
+          1
         );
         if (merged) {
           candidates.push({ ...merged, badge: `${STOP_META[activeStopType].icon} Avec arrêt`, forcedStop: st });
@@ -1557,7 +1567,8 @@ export class BordeauxRouter {
         if (leg1 && leg2) {
           const merged = this.cleanSpurs(
             [...leg1.edgeSeq, ...leg2.edgeSeq],
-            [...leg1.nodeSeq, ...leg2.nodeSeq.slice(1)]
+            [...leg1.nodeSeq, ...leg2.nodeSeq.slice(1)],
+            1
           );
           if (merged) candidates.push({ ...merged, badge: `Via ${shortenSpotName(bestSpot.name)}` });
         }
@@ -1691,6 +1702,7 @@ export class BordeauxRouter {
       }
     }
 
+    const usedTitles = new Set<string>();
     const formatted: RouteLoop[] = selected.map((item, idx) => {
       const fullCoords: [number, number][] = [];
       for (const seg of item.segments) {
@@ -1711,12 +1723,20 @@ export class BordeauxRouter {
         (waypoints.length > 0 ? `&waypoints=${waypoints.map((w) => `${w[1]},${w[0]}`).join('|')}` : '');
 
       const topNames = item.passedSpots.map((s) => shortenSpotName(s.name));
-      const title =
+      let title =
         topNames.length >= 2
           ? `Via ${topNames[0]} & ${topNames[1]}`
           : topNames.length === 1
             ? `Via ${topNames[0]}`
             : item.badge;
+      if (usedTitles.has(title)) {
+        if (item.badge && !usedTitles.has(item.badge)) {
+          title = item.badge;
+        } else {
+          title = `${title} · Option ${idx + 1}`;
+        }
+      }
+      usedTitles.add(title);
 
       const stopMeta = item.stop ? STOP_META[item.stop.category] : null;
 

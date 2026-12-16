@@ -43,18 +43,30 @@ export interface RawWeatherHourInput {
 
 interface CacheEntry {
   fetchedAt: number;
-  key: string;
-  data: WeatherResponse | null;
+  data: WeatherResponse;
   rawHourly: Map<string, RawWeatherHourInput>;
 }
 
-let cache: CacheEntry = {
-  fetchedAt: 0,
-  key: '',
-  data: null,
-  rawHourly: new Map(),
-};
+const WEATHER_CACHE_MAX = 32;
 const CACHE_TTL_MS = 15 * 60 * 1000;
+const weatherCache = new Map<string, CacheEntry>();
+const pendingWeatherFetches = new Map<string, Promise<CacheEntry>>();
+
+function weatherCellKey(lat: number, lon: number): string {
+  // Quantize to ~5 km forecast grid cells so minor pin moves reuse the cached Open-Meteo response
+  const qLat = (Math.round(lat * 20) / 20).toFixed(2);
+  const qLon = (Math.round(lon * 20) / 20).toFixed(2);
+  return `${qLat},${qLon}`;
+}
+
+const PARIS_HOUR_DTF = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Europe/Paris',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  hourCycle: 'h23',
+});
 
 const WMO_LABELS: Record<number, { label: string; icon: string }> = {
   0: { label: 'Ciel dégagé', icon: '☀️' },
@@ -411,33 +423,34 @@ export function classifyHourWeather(input: RawWeatherHourInput): SolarWeatherSta
 }
 
 function getParisDateHour(date: Date): { dateStr: string; hour: number } {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Europe/Paris',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(date);
+  const parts = PARIS_HOUR_DTF.formatToParts(date);
   const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
   const hour = Number(map.hour) % 24;
   return { dateStr: `${map.year}-${map.month}-${map.day}`, hour };
 }
 
-export async function getBordeauxWeather(lat: number, lon: number): Promise<WeatherResponse> {
-  const key = `${lat.toFixed(3)},${lon.toFixed(3)}`;
-  if (cache.data && cache.key === key && Date.now() - cache.fetchedAt < CACHE_TTL_MS) {
-    return cache.data;
+async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> {
+  const key = weatherCellKey(lat, lon);
+  const now = Date.now();
+  const existing = weatherCache.get(key);
+  if (existing && now - existing.fetchedAt < CACHE_TTL_MS) {
+    weatherCache.delete(key);
+    weatherCache.set(key, existing);
+    return existing;
   }
 
-  const url =
-    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
-    `&hourly=temperature_2m,apparent_temperature,cloud_cover,direct_radiation,sunshine_duration,precipitation_probability,precipitation,wind_speed_10m,weather_code` +
-    `&daily=sunrise,sunset&timezone=Europe%2FParis&forecast_days=2`;
+  const inflight = pendingWeatherFetches.get(key);
+  if (inflight) return inflight;
 
-  const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-  if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
-  const raw = (await res.json()) as OpenMeteoPayload;
+  const task = (async (): Promise<CacheEntry> => {
+    const url =
+      `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
+      `&hourly=temperature_2m,apparent_temperature,cloud_cover,direct_radiation,sunshine_duration,precipitation_probability,precipitation,wind_speed_10m,weather_code` +
+      `&daily=sunrise,sunset&timezone=Europe%2FParis&forecast_days=2`;
+
+    const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
+    const raw = (await res.json()) as OpenMeteoPayload;
 
   const h = raw.hourly;
   const days = new Map<string, WeatherHourSlot[]>();
@@ -607,12 +620,32 @@ export async function getBordeauxWeather(lat: number, lon: number): Promise<Weat
     };
   });
 
-  const result: WeatherResponse = {
-    fetchedAt: new Date().toISOString(),
-    days: dayList,
-  };
-  cache = { fetchedAt: Date.now(), key, data: result, rawHourly };
-  return result;
+    const result: WeatherResponse = {
+      fetchedAt: new Date().toISOString(),
+      days: dayList,
+    };
+    const entry: CacheEntry = { fetchedAt: Date.now(), data: result, rawHourly };
+    if (weatherCache.has(key)) {
+      weatherCache.delete(key);
+    } else if (weatherCache.size >= WEATHER_CACHE_MAX) {
+      const oldest = weatherCache.keys().next().value;
+      if (oldest !== undefined) weatherCache.delete(oldest);
+    }
+    weatherCache.set(key, entry);
+    return entry;
+  })();
+
+  pendingWeatherFetches.set(key, task);
+  try {
+    return await task;
+  } finally {
+    pendingWeatherFetches.delete(key);
+  }
+}
+
+export async function getBordeauxWeather(lat: number, lon: number): Promise<WeatherResponse> {
+  const entry = await fetchWeatherEntry(lat, lon);
+  return entry.data;
 }
 
 export async function getWeatherSlotForTime(
@@ -624,10 +657,10 @@ export async function getWeatherSlotForTime(
   const sun = getSunPosition(date, lat, lon);
 
   try {
-    await getBordeauxWeather(lat, lon);
+    const entry = await fetchWeatherEntry(lat, lon);
     const { dateStr, hour } = getParisDateHour(date);
     const lookupKey = `${dateStr}T${String(hour).padStart(2, '0')}:00`;
-    const rawSlot = cache.rawHourly.get(lookupKey);
+    const rawSlot = entry.rawHourly.get(lookupKey);
     if (rawSlot) {
       // Re-classify with the exact minute's sun.isDay (accurate around sunrise/sunset)
       return classifyHourWeather({

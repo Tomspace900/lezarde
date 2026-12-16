@@ -55,8 +55,10 @@ function emptyFC(): GeoJSON.FeatureCollection {
   return { type: 'FeatureCollection', features: [] };
 }
 
-function escapeHtml(str: string): string {
-  return str.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c);
+function createStaticSvgFragment(svgMarkup: string): DocumentFragment {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = svgMarkup;
+  return tpl.content;
 }
 
 const DEFAULT_PITCH_3D = 46;
@@ -293,7 +295,7 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
 
       const el = document.createElement('div');
       el.className = 'bs-start-marker';
-      el.textContent = 'A';
+      el.textContent = mode === 'point-to-point' ? 'A' : '';
       el.title = 'Point de départ (glisser pour déplacer)';
       startMarkerRef.current = new maplibregl.Marker({ element: el, draggable: true })
         .setLngLat([start.lon, start.lat])
@@ -306,6 +308,12 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
 
     return () => {
       setMapReady(false);
+      startMarkerRef.current = null;
+      endMarkerRef.current = null;
+      pickedMarkerRef.current = null;
+      gpsMarkerRef.current = null;
+      poiMarkersRef.current = [];
+      lastFittedTriggerRef.current = -1;
       sunLayerRef.current = null;
       sunLayerMetaKeyRef.current = null;
       map.remove();
@@ -321,7 +329,7 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
       marker.setLngLat([start.lon, start.lat]);
       marker.getElement().textContent = mode === 'point-to-point' ? 'A' : '';
     }
-  }, [start.lat, start.lon, mode]);
+  }, [mapReady, start.lat, start.lon, mode]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -448,8 +456,9 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     if (destination && mode === 'point-to-point') {
       placedPts.push({ lat: destination.lat, lon: destination.lon });
     }
+    const mPerLon = 111320 * Math.cos((start.lat * Math.PI) / 180);
     const isTooClose = (lat: number, lon: number, minM = 135) =>
-      placedPts.some((p) => Math.hypot((lat - p.lat) * 111132, (lon - p.lon) * 79000) < minM);
+      placedPts.some((p) => Math.hypot((lat - p.lat) * 111132, (lon - p.lon) * mPerLon) < minM);
 
     const showSun = hasDirectSun && activeLoop.hasDirectSun;
 
@@ -457,7 +466,10 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
       const el = document.createElement('div');
       el.className = showSun ? 'bs-stop-marker' : 'bs-stop-marker bs-stop-marker--muted';
       const stopSvg = STOP_MARKER_SVGS[activeLoop.stop.category];
-      el.innerHTML = `${stopSvg}<span>${escapeHtml(activeLoop.stop.name)}</span>`;
+      if (stopSvg) el.appendChild(createStaticSvgFragment(stopSvg));
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = activeLoop.stop.name;
+      el.appendChild(labelSpan);
       const m = new maplibregl.Marker({ element: el, anchor: 'bottom', offset: [0, -6] })
         .setLngLat([activeLoop.stop.lon, activeLoop.stop.lat])
         .addTo(map);
@@ -470,7 +482,14 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
       const el = document.createElement('div');
       el.className = showSun ? 'bs-spot-marker' : 'bs-spot-marker bs-spot-marker--muted';
       if (showSun) {
-        el.innerHTML = `<span>${escapeHtml(sp.name)}</span><span class="bs-spot-pct">${sp.sunPct}% ${SUN_MARKER_SVG}</span>`;
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = sp.name;
+        const pctSpan = document.createElement('span');
+        pctSpan.className = 'bs-spot-pct';
+        pctSpan.appendChild(document.createTextNode(`${sp.sunPct}% `));
+        pctSpan.appendChild(createStaticSvgFragment(SUN_MARKER_SVG));
+        el.appendChild(nameSpan);
+        el.appendChild(pctSpan);
       } else {
         el.textContent = sp.name;
       }

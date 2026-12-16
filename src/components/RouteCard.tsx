@@ -72,22 +72,12 @@ export function RouteCard({
     : [];
 
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      aria-pressed={isSelected}
+    <article
+      aria-label={`${loop.title}, ${loop.durationMin} minutes`}
+      aria-current={isSelected ? 'true' : undefined}
       onClick={(e) => {
         if ((e.target as HTMLElement).closest('a, button')) return;
         onSelect();
-      }}
-      onKeyDown={(e) => {
-        if ((e.target as HTMLElement).closest('a, button')) return;
-        if (e.key === 'Enter') onSelect();
-        if (e.key === ' ') e.preventDefault();
-      }}
-      onKeyUp={(e) => {
-        if ((e.target as HTMLElement).closest('a, button')) return;
-        if (e.key === ' ') onSelect();
       }}
       className={`flex cursor-pointer flex-col rounded-2xl border transition ${
         isCarousel
@@ -249,6 +239,6 @@ export function RouteCard({
           </button>
         </div>
       )}
-    </div>
+    </article>
   );
 }

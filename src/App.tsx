@@ -14,7 +14,7 @@ import type {
   WeatherDay,
   WeatherResponse,
 } from '../shared/types';
-import { getParisInstant, getSunPositionClient } from './lib/sun';
+import { getParisInstant, getParisTodayDate, getSunPositionClient } from './lib/sun';
 import { computeLoopProgress } from './lib/gpx';
 import { BordeauxMap, type BordeauxMapHandle, type MapPickedLocation } from './components/BordeauxMap';
 import { TopHud } from './components/TopHud';
@@ -121,8 +121,9 @@ export function App() {
   const [pickedLabel, setPickedLabel] = useState('Point sur la carte');
 
   const [weather, setWeather] = useState<WeatherResponse | null>(null);
+  const [bootReady, setBootReady] = useState(false);
   const [selectedDayIdx, setSelectedDayIdx] = useState(0);
-  const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [selectedDate, setSelectedDate] = useState(() => getParisTodayDate());
   const [minutesOfDay, setMinutesOfDay] = useState(780);
   const [showRainyRoutes, setShowRainyRoutes] = useState(false);
 
@@ -155,6 +156,11 @@ export function App() {
   const [walkMetrics, setWalkMetrics] = useState('');
   const gpsWatchRef = useRef<number | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
+  const walkSessionIdRef = useRef(0);
+  const walkProgressIdxRef = useRef(0);
+  const walkFitTimerRef = useRef<number | null>(null);
+  const reverseStartAbortRef = useRef<AbortController | null>(null);
+  const reverseDestAbortRef = useRef<AbortController | null>(null);
 
   // PWA Install Prompt
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
@@ -169,13 +175,22 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), ms);
   }, []);
 
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (walkFitTimerRef.current) window.clearTimeout(walkFitTimerRef.current);
+      reverseStartAbortRef.current?.abort();
+      reverseDestAbortRef.current?.abort();
+    };
+  }, []);
+
   const sun = useMemo(
     () => getSunPositionClient(getParisInstant(selectedDate, minutesOfDay), start.lat, start.lon),
     [selectedDate, minutesOfDay, start.lat, start.lon]
   );
 
-  const activeDay = weather?.days[selectedDayIdx];
-  const otherDay = weather?.days[selectedDayIdx === 0 ? 1 : 0];
+  const activeDay = weather?.days?.[selectedDayIdx];
+  const otherDay = weather?.days?.[selectedDayIdx === 0 ? 1 : 0];
   const currentWeatherSlot = useMemo(() => {
     const hour = Math.floor(minutesOfDay / 60);
     return activeDay?.hours.find((h) => h.hour === hour);
@@ -203,7 +218,7 @@ export function App() {
     (idx: number) => {
       setSelectedDayIdx(idx);
       setShowRainyRoutes(false);
-      const day = weather?.days[idx];
+      const day = weather?.days?.[idx];
       if (day) {
         setSelectedDate(day.date);
         setMinutesOfDay(pickDefaultMinutesForDay(day));
@@ -241,35 +256,42 @@ export function App() {
   };
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     (async () => {
-      try {
-        const cfg = (await fetch('/api/config').then((r) => r.json())) as ConfigResponse;
-        if (!active) return;
-        setMeta(cfg.meta);
-        setStart(cfg.defaultStart);
-        setStartInput(cfg.defaultStart.label);
-      } catch {
-        // defaults
+      const [cfgRes, weatherRes] = await Promise.allSettled([
+        fetch('/api/config', { signal: controller.signal }).then(async (r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return (await r.json()) as ConfigResponse;
+        }),
+        fetch(`/api/weather?lat=${DEFAULT_START.lat}&lon=${DEFAULT_START.lon}`, {
+          signal: controller.signal,
+        }).then(async (r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return (await r.json()) as WeatherResponse;
+        }),
+      ]);
+
+      if (controller.signal.aborted) return;
+
+      if (cfgRes.status === 'fulfilled' && cfgRes.value?.meta && cfgRes.value?.defaultStart) {
+        setMeta(cfgRes.value.meta);
+        setStart(cfgRes.value.defaultStart);
+        setStartInput(cfgRes.value.defaultStart.label);
       }
 
-      try {
-        const w = (await fetch(`/api/weather?lat=${DEFAULT_START.lat}&lon=${DEFAULT_START.lon}`).then((r) =>
-          r.json()
-        )) as WeatherResponse;
-        if (!active) return;
-        setWeather(w);
-        const today = w.days[0];
+      if (weatherRes.status === 'fulfilled' && Array.isArray(weatherRes.value?.days)) {
+        setWeather(weatherRes.value);
+        const today = weatherRes.value.days[0];
         if (today) {
           setSelectedDate(today.date);
           setMinutesOfDay(pickDefaultMinutesForDay(today));
         }
-      } catch {
-        // defaults
       }
+
+      setBootReady(true);
     })();
     return () => {
-      active = false;
+      controller.abort();
     };
   }, []);
 
@@ -277,19 +299,25 @@ export function App() {
     const focusLat = mode === 'point-to-point' && destination ? (start.lat + destination.lat) / 2 : start.lat;
     const focusLon = mode === 'point-to-point' && destination ? (start.lon + destination.lon) / 2 : start.lon;
     const prev = buildingsCenterRef.current;
-    if (prev && Math.hypot((focusLat - prev.lat) * 111132, (focusLon - prev.lon) * 79000) < 320) return;
+    const mPerLon = 111320 * Math.cos((focusLat * Math.PI) / 180);
+    if (prev && Math.hypot((focusLat - prev.lat) * 111132, (focusLon - prev.lon) * mPerLon) < 320) return;
 
-    let cancelled = false;
-    fetch(`/api/buildings?lat=${focusLat}&lon=${focusLon}&radius=1050&v=2`)
-      .then((r) => r.json())
-      .then((pack: BuildingsPack) => {
-        if (cancelled) return;
+    const controller = new AbortController();
+    fetch(`/api/buildings?lat=${focusLat}&lon=${focusLon}&radius=1050&v=2`, {
+      signal: controller.signal,
+    })
+      .then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return (await r.json()) as BuildingsPack;
+      })
+      .then((pack) => {
+        if (controller.signal.aborted || !Array.isArray(pack?.buildings)) return;
         buildingsCenterRef.current = { lat: focusLat, lon: focusLon };
         setBuildingsPack(pack);
       })
       .catch(() => {});
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [start.lat, start.lon, destination, mode]);
 
@@ -339,6 +367,7 @@ export function App() {
 
   const routeDelayRef = useRef(60);
   useEffect(() => {
+    if (!bootReady) return;
     if (mode === 'point-to-point' && !destination) {
       setRoutesLoading(false);
       setRoutesData(null);
@@ -408,6 +437,7 @@ export function App() {
         const res = await fetch(`/api/routes?${params.toString()}`, {
           signal: controller.signal,
         });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = (await res.json()) as RoutesResponse;
         if (controller.signal.aborted) return;
 
@@ -435,6 +465,7 @@ export function App() {
       controller.abort();
     };
   }, [
+    bootReady,
     mode,
     start.lat,
     start.lon,
@@ -452,20 +483,29 @@ export function App() {
         showToast('Ce point est hors de la zone bordelaise couverte.');
         return;
       }
+      reverseStartAbortRef.current?.abort();
       setIsStartGps(false);
       if (knownLabel && knownLabel !== 'Recherche de l’adresse…') {
         setStart({ lat, lon, label: knownLabel });
         setStartInput(knownLabel);
         return;
       }
+      const controller = new AbortController();
+      reverseStartAbortRef.current = controller;
       setStart({ lat, lon, label: 'Recherche de l’adresse…' });
       setStartInput('Recherche de l’adresse…');
       try {
-        const d = (await fetch(`/api/reverse?lat=${lat}&lon=${lon}`).then((r) => r.json())) as { label?: string };
+        const res = await fetch(`/api/reverse?lat=${lat}&lon=${lon}`, { signal: controller.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const d = (await res.json()) as { label?: string };
+        if (controller.signal.aborted) return;
         const lbl = d.label ?? `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
         setStart({ lat, lon, label: lbl });
         setStartInput(lbl);
-      } catch {
+      } catch (err) {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
         const lbl = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
         setStart({ lat, lon, label: lbl });
         setStartInput(lbl);
@@ -480,20 +520,29 @@ export function App() {
         showToast('Cette destination est hors de la zone bordelaise couverte.');
         return;
       }
+      reverseDestAbortRef.current?.abort();
       setMode('point-to-point');
       if (knownLabel && knownLabel !== 'Recherche de l’adresse…') {
         setDestination({ lat, lon, label: knownLabel });
         setDestInput(knownLabel);
         return;
       }
+      const controller = new AbortController();
+      reverseDestAbortRef.current = controller;
       setDestination({ lat, lon, label: 'Recherche de l’adresse…' });
       setDestInput('Recherche de l’adresse…');
       try {
-        const d = (await fetch(`/api/reverse?lat=${lat}&lon=${lon}`).then((r) => r.json())) as { label?: string };
+        const res = await fetch(`/api/reverse?lat=${lat}&lon=${lon}`, { signal: controller.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const d = (await res.json()) as { label?: string };
+        if (controller.signal.aborted) return;
         const lbl = d.label ?? `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
         setDestination({ lat, lon, label: lbl });
         setDestInput(lbl);
-      } catch {
+      } catch (err) {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
         const lbl = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
         setDestination({ lat, lon, label: lbl });
         setDestInput(lbl);
@@ -544,7 +593,9 @@ export function App() {
     setDestInput(prevStart.label);
   };
 
-  const stopWalkMode = useCallback(() => {
+  const stopWalkMode = useCallback((refit = true) => {
+    walkSessionIdRef.current++;
+    walkProgressIdxRef.current = 0;
     setWalkingLoop(null);
     if (gpsWatchRef.current !== null) {
       navigator.geolocation.clearWatch(gpsWatchRef.current);
@@ -554,11 +605,19 @@ export function App() {
       void wakeLockRef.current.release().catch(() => {});
       wakeLockRef.current = null;
     }
-    window.setTimeout(() => mapRef.current?.fitActiveRoute(), 120);
+    if (walkFitTimerRef.current) {
+      window.clearTimeout(walkFitTimerRef.current);
+      walkFitTimerRef.current = null;
+    }
+    if (refit) {
+      walkFitTimerRef.current = window.setTimeout(() => mapRef.current?.fitActiveRoute(), 120);
+    }
   }, []);
 
   const startWalkMode = useCallback(
     async (loop: RouteLoop) => {
+      const sessionId = ++walkSessionIdRef.current;
+      walkProgressIdxRef.current = 0;
       setPickedPoint(null);
       setMobileLocationOpen(false);
       setDesktopLocationOpen(false);
@@ -574,11 +633,18 @@ export function App() {
 
       if ('wakeLock' in navigator) {
         try {
-          wakeLockRef.current = await navigator.wakeLock.request('screen');
+          const sentinel = await navigator.wakeLock.request('screen');
+          if (walkSessionIdRef.current !== sessionId) {
+            void sentinel.release().catch(() => {});
+            return;
+          }
+          wakeLockRef.current = sentinel;
         } catch {
           // ignore
         }
       }
+
+      if (walkSessionIdRef.current !== sessionId) return;
 
       if (!('geolocation' in navigator)) {
         setWalkGpsStatus('En balade (GPS indisponible)');
@@ -595,9 +661,16 @@ export function App() {
 
       gpsWatchRef.current = navigator.geolocation.watchPosition(
         (pos) => {
+          if (walkSessionIdRef.current !== sessionId) return;
           const { latitude, longitude, accuracy } = pos.coords;
           setUserGpsPos({ lat: latitude, lon: longitude });
-          const prog = computeLoopProgress(loop.fullCoords, latitude, longitude);
+          const prog = computeLoopProgress(
+            loop.fullCoords,
+            latitude,
+            longitude,
+            walkProgressIdxRef.current
+          );
+          walkProgressIdxRef.current = prog.matchedIdx;
           const remKm = (prog.remainingMeters / 1000).toFixed(2).replace('.', ',');
           const remMin = Math.max(1, Math.round(prog.remainingMeters / 75));
           setWalkGpsStatus(
@@ -623,7 +696,7 @@ export function App() {
     [showToast]
   );
 
-  useEffect(() => () => stopWalkMode(), [stopWalkMode]);
+  useEffect(() => () => stopWalkMode(false), [stopWalkMode]);
 
   const loops = routesData?.loops ?? [];
   const isDay = routesData?.sun?.isDay ?? sun.isDay;

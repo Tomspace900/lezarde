@@ -34,23 +34,29 @@ export function getSunPositionClient(date: Date, lat: number, lon: number): SunP
   };
 }
 
+const PARIS_DTF = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Europe/Paris',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+});
+
+export function getParisTodayDate(): string {
+  const p = Object.fromEntries(PARIS_DTF.formatToParts(new Date()).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
 export function getParisInstant(dateStr: string, minutes: number): Date {
   const [Y, Mo, D] = dateStr.split('-').map(Number);
   const hh = Math.floor(minutes / 60);
   const mm = minutes % 60;
   const guessUtc = Date.UTC(Y, Mo - 1, D, hh, mm, 0);
-  const dtf = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Europe/Paris',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  });
   const offsetOf = (dt: Date) => {
-    const p = Object.fromEntries(dtf.formatToParts(dt).map((x) => [x.type, x.value]));
+    const p = Object.fromEntries(PARIS_DTF.formatToParts(dt).map((x) => [x.type, x.value]));
     return Math.round(
       (Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute), Number(p.second)) -
         dt.getTime()) /
@@ -71,5 +77,6 @@ export function formatMinutes(mins: number): string {
 
 export function compassDirectionLabel(azDeg: number): string {
   const dirs = ['Nord', 'Nord-Est', 'Est', 'Sud-Est', 'Sud', 'Sud-Ouest', 'Ouest', 'Nord-Ouest'];
-  return dirs[Math.round((azDeg % 360) / 45) % 8];
+  const norm = ((azDeg % 360) + 360) % 360;
+  return dirs[Math.round(norm / 45) % 8];
 }

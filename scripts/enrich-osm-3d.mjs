@@ -467,17 +467,23 @@ async function main() {
   const t0 = performance.now();
 
   // Preserve pristine base LoD1 buildings so this script is 100% idempotent & re-runnable
-  let baseRaw;
-  try {
-    baseRaw = await fs.readFile(BASE_BACKUP_PATH, 'utf8');
-    console.log('Using preserved base LoD1 dataset: data/buildings.base.json');
-  } catch {
-    baseRaw = await fs.readFile(BUILDINGS_PATH, 'utf8');
-    await fs.writeFile(BASE_BACKUP_PATH, baseRaw);
+  // while never reusing a stale backup after a fresh `npm run fetch-data` run.
+  const currentRaw = await fs.readFile(BUILDINGS_PATH, 'utf8');
+  const currentParsed = JSON.parse(currentRaw);
+  let baseData;
+  if (!currentParsed.meta?.osm3dEnrichedAt) {
+    baseData = currentParsed;
+    await fs.writeFile(BASE_BACKUP_PATH, currentRaw);
     console.log('Backed up pristine base LoD1 dataset to data/buildings.base.json');
+  } else {
+    try {
+      const backupRaw = await fs.readFile(BASE_BACKUP_PATH, 'utf8');
+      baseData = JSON.parse(backupRaw);
+      console.log('Using preserved base LoD1 dataset: data/buildings.base.json');
+    } catch {
+      baseData = currentParsed;
+    }
   }
-
-  const baseData = JSON.parse(baseRaw);
   const { meta } = baseData;
   const baseBuildings = baseData.buildings;
   console.log(
@@ -576,6 +582,7 @@ out skel qt;`;
   // 2. Match OSM `building` ways (non-part) with explicit 3D roof shapes, heights, or colors
   //    Skip any OSM building outline that is already decomposed by `building:part` volumes!
   const partsSpatial = buildSpatialGrid(osmParts, 50);
+  const baseGeometryUpgraded = new Uint8Array(baseBuildings.length);
   const addedOsmBuildings = [];
   let upgradedWith3DCount = 0;
   let enrichedStyleOnlyCount = 0;
@@ -623,7 +630,7 @@ out skel qt;`;
 
     if (bestIdx >= 0) {
       const base = baseUpgraded[bestIdx];
-      if (wantsGeometryUpgrade) {
+      if (wantsGeometryUpgrade && !baseGeometryUpgraded[bestIdx]) {
         const finalH = ob.hasExplicitHeight ? Math.max(ob.h, base.h) : base.h;
         let finalRoofH = ob.rh;
         if (ob.rs > 0 && finalRoofH <= 0) {
@@ -646,7 +653,10 @@ out skel qt;`;
           r: ob.r,
           osm: 1,
         };
+        baseGeometryUpgraded[bestIdx] = 1;
         upgradedWith3DCount++;
+      } else if (wantsGeometryUpgrade && ob.h >= 3.0) {
+        addedOsmBuildings.push({ ...ob, osm: 1 });
       } else {
         // Style/material enrichment only (keep base geometry + accurate base height)
         if (ob.rm && !base.rm) base.rm = ob.rm;
@@ -674,7 +684,10 @@ out skel qt;`;
   }
 
   const withRoofCount = finalBuildings.filter((b) => (b.rs ?? 0) > 0).length;
-  const maxHeight = Math.max(...finalBuildings.map((b) => b.h));
+  let maxHeight = 0;
+  for (let i = 0; i < finalBuildings.length; i++) {
+    if (finalBuildings[i].h > maxHeight) maxHeight = finalBuildings[i].h;
+  }
 
   const nextData = {
     meta: {

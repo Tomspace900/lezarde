@@ -72,7 +72,10 @@ export function RouteDeck({
     const resetTimer = window.setTimeout(() => {
       programmaticScrollRef.current = false;
     }, 360);
-    return () => window.clearTimeout(resetTimer);
+    return () => {
+      window.clearTimeout(resetTimer);
+      programmaticScrollRef.current = false;
+    };
   }, [layout, showVerdictCard, selectedLoopId, loops.length]);
 
   useEffect(() => {

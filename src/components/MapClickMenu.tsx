@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { Flag, MapPin, X } from '@phosphor-icons/react';
 import type { MapPickedLocation } from './BordeauxMap';
 
@@ -16,6 +17,13 @@ export function MapClickMenu({
   onSetDestination,
   onClose,
 }: MapClickMenuProps) {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
   const menuW = 232;
   const menuH = 128;
   const minLeft = window.innerWidth >= 768 ? 404 : 12;

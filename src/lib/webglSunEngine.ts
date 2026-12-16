@@ -14,21 +14,12 @@ export interface SunEnvironmentParams {
   sunshineFactor: number;
 }
 
-export interface ShadowCacheStats {
-  size: number;
-  capacity: number;
-  hits: number;
-  misses: number;
-  mapSize: number;
-}
-
 export interface WebGLSunLayer extends maplibregl.CustomLayerInterface {
   id: 'lezarde-webgl-sun';
   type: 'custom';
   renderingMode: '3d';
   setBuildings: (pack: BuildingsPack | null) => void;
   setEnvironment: (params: SunEnvironmentParams) => void;
-  getShadowCacheStats: () => ShadowCacheStats;
 }
 
 type MapLibreRenderArg =
@@ -1225,8 +1216,10 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
   const shadowCache = new Map<string, ShadowCacheEntry>();
   let shadowMapSize = SHADOW_MAP_SIZE_DESKTOP;
   let maxShadowCacheEntries = SHADOW_CACHE_MAX_DESKTOP;
-  let cacheHits = 0;
-  let cacheMisses = 0;
+  let canvasEl: HTMLCanvasElement | null = null;
+  const handleContextLost = (): void => {
+    disposeShadowCache();
+  };
 
   let shadowsWanted = false;
   let desiredShadowKey: string | null = null;
@@ -1470,7 +1463,6 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
     // 2. GPU Shadow-Map LRU Cache HIT -> instant 0 ms swap!
     const cached = shadowCache.get(key);
     if (cached) {
-      cacheHits++;
       bindCachedShadow(key, cached);
       mapRef?.triggerRepaint();
       return;
@@ -1489,7 +1481,6 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
         if (shadowsWanted && hasBuildings && desiredShadowKey && activeShadowKey !== desiredShadowKey) {
           const lateHit = shadowCache.get(desiredShadowKey);
           if (lateHit) {
-            cacheHits++;
             bindCachedShadow(desiredShadowKey, lateHit);
           } else {
             pendingShadowPass = true;
@@ -1587,9 +1578,11 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
 
     onAdd(map, gl) {
       mapRef = map;
+      canvasEl = map.getCanvas();
+      canvasEl.addEventListener('webglcontextlost', handleContextLost);
 
       renderer = new THREE.WebGLRenderer({
-        canvas: map.getCanvas(),
+        canvas: canvasEl,
         context: gl,
         antialias: true,
       });
@@ -1651,11 +1644,9 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
           const key = desiredShadowKey;
           const cached = shadowCache.get(key);
           if (cached) {
-            cacheHits++;
             bindCachedShadow(key, cached);
             renderer.shadowMap.needsUpdate = false;
           } else {
-            cacheMisses++;
             renderingCacheMissKey = key;
             sunLight.shadow.map = acquireTargetForRender();
             renderer.shadowMap.needsUpdate = true;
@@ -1686,6 +1677,22 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
       } catch (err) {
         renderer.shadowMap.needsUpdate = false;
         pendingShadowPass = false;
+        // Dispose any orphaned RenderTarget allocated/evicted for this failed pass
+        const orphan = sunLight.shadow.map;
+        if (orphan) {
+          let inCache = false;
+          for (const entry of shadowCache.values()) {
+            if (entry.target === orphan) {
+              inCache = true;
+              break;
+            }
+          }
+          if (!inCache) {
+            disposeRenderTarget(orphan);
+            sunLight.shadow.map = null;
+            activeShadowKey = null;
+          }
+        }
         console.error('[Lézarde WebGL] render failed:', err);
       } finally {
         activeGl = null;
@@ -1706,6 +1713,8 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
     },
 
     onRemove() {
+      canvasEl?.removeEventListener('webglcontextlost', handleContextLost);
+      canvasEl = null;
       disposeShadowCache();
 
       buildingsMesh.geometry.dispose();
@@ -1729,16 +1738,6 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
 
     setEnvironment(params) {
       applyEnvironment(params);
-    },
-
-    getShadowCacheStats() {
-      return {
-        size: shadowCache.size,
-        capacity: maxShadowCacheEntries,
-        hits: cacheHits,
-        misses: cacheMisses,
-        mapSize: shadowMapSize,
-      };
     },
   };
 

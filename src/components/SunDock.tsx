@@ -229,12 +229,25 @@ export function SunDock({
                   : 'text-[#5C544B] hover:bg-[#EAE0CF]/65 hover:text-[#1F1B16]'
               }`}
             >
-              <span className="inline-flex items-center gap-0.5 text-[10px] tabular-nums md:text-[11px]">
+              <span className="inline-flex items-center justify-center gap-0.5 text-[10px] tabular-nums md:text-[11px]">
                 {isRecommended && (
-                  <Star weight="fill" size={10} className="shrink-0 text-[#E8921A]" aria-hidden="true" />
+                  <Star
+                    weight="fill"
+                    size={8}
+                    className="hidden shrink-0 text-[#E8921A] sm:inline md:h-2.5 md:w-2.5"
+                    aria-hidden="true"
+                  />
                 )}
-                <span>{hour}h</span>
+                <span className={isRecommended && !isSelected ? 'font-semibold text-[#9A5508]' : ''}>
+                  {hour}h
+                </span>
               </span>
+              {isRecommended && (
+                <span
+                  aria-hidden="true"
+                  className="mt-0.5 h-1 w-1 rounded-full bg-[#E8921A] sm:hidden"
+                />
+              )}
               {slot ? (
                 <span className="hidden items-center gap-0.5 text-[10px] font-medium text-[#5C544B] md:inline-flex">
                   <WeatherIcon
