@@ -16,6 +16,7 @@ import type {
 } from '../shared/types';
 import { getParisInstant, getParisTodayDate, getSunPositionClient } from './lib/sun';
 import { computeLoopProgress } from './lib/gpx';
+import { setWalkActiveForPwa } from './lib/pwaUpdate';
 import { BordeauxMap, type BordeauxMapHandle, type MapPickedLocation } from './components/BordeauxMap';
 import { TopHud } from './components/TopHud';
 import { SunDock } from './components/SunDock';
@@ -23,11 +24,24 @@ import { FilterChipsBar } from './components/FilterChipsBar';
 import { RouteDeck } from './components/RouteDeck';
 import { WalkHud } from './components/WalkHud';
 import { MapClickMenu } from './components/MapClickMenu';
+import { IosInstallDialog } from './components/IosInstallDialog';
 import { WeatherIcon } from './components/Icons';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+function detectIosNonStandalone(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent;
+  const isIos =
+    /iPhone|iPad|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isStandalone =
+    window.matchMedia('(display-mode: standalone)').matches ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  return isIos && !isStandalone;
 }
 
 const DEFAULT_START: StartPoint = {
@@ -162,8 +176,10 @@ export function App() {
   const reverseStartAbortRef = useRef<AbortController | null>(null);
   const reverseDestAbortRef = useRef<AbortController | null>(null);
 
-  // PWA Install Prompt
+  // PWA Install Prompt & iOS Safari Guide
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [isIosInstallable] = useState(() => detectIosNonStandalone());
+  const [iosInstallOpen, setIosInstallOpen] = useState(false);
 
   const [toast, setToast] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
@@ -245,13 +261,32 @@ export function App() {
     return () => window.removeEventListener('beforeinstallprompt', handler);
   }, []);
 
+  // Sync dynamic <meta name="theme-color"> for day (#FAF6EE) vs night (#1E293B)
+  const isNightTheme = !sun.isDay || effectiveSkyCondition === 'night';
+  useEffect(() => {
+    const metaTheme = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.content = isNightTheme ? '#1E293B' : '#FAF6EE';
+    }
+  }, [isNightTheme]);
+
+  // Never let a Service Worker update reload the app mid-walk
+  useEffect(() => {
+    setWalkActiveForPwa(walkingLoop !== null);
+  }, [walkingLoop]);
+
   const handleInstallPwa = async () => {
-    if (!installPrompt) return;
-    await installPrompt.prompt();
-    const res = await installPrompt.userChoice;
-    if (res.outcome === 'accepted') {
-      setInstallPrompt(null);
-      showToast('Lézarde installée sur ton écran !');
+    if (installPrompt) {
+      await installPrompt.prompt();
+      const res = await installPrompt.userChoice;
+      if (res.outcome === 'accepted') {
+        setInstallPrompt(null);
+        showToast('Lézarde installée sur ton écran !');
+      }
+      return;
+    }
+    if (isIosInstallable) {
+      setIosInstallOpen(true);
     }
   };
 
@@ -614,38 +649,28 @@ export function App() {
     }
   }, []);
 
-  const startWalkMode = useCallback(
-    async (loop: RouteLoop) => {
-      const sessionId = ++walkSessionIdRef.current;
-      walkProgressIdxRef.current = 0;
-      setPickedPoint(null);
-      setMobileLocationOpen(false);
-      setDesktopLocationOpen(false);
-      setSelectedLoopId(loop.id);
-      setWalkingLoop(loop);
-      setFollowGps(true);
-
-      const km = (loop.distanceMeters / 1000).toFixed(1).replace('.', ',');
-      const walkPrefix = loop.hasDirectSun
-        ? `${loop.sunPct}% au soleil`
-        : 'Parcours calme';
-      setWalkMetrics(`${walkPrefix} · ${loop.durationMin} min (${km} km)`);
-
-      if ('wakeLock' in navigator) {
-        try {
-          const sentinel = await navigator.wakeLock.request('screen');
-          if (walkSessionIdRef.current !== sessionId) {
-            void sentinel.release().catch(() => {});
-            return;
-          }
-          wakeLockRef.current = sentinel;
-        } catch {
-          // ignore
-        }
+  const acquireWakeLock = useCallback(async (sessionId: number) => {
+    if (!('wakeLock' in navigator)) return;
+    if (wakeLockRef.current && !wakeLockRef.current.released) return;
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      if (walkSessionIdRef.current !== sessionId) {
+        void sentinel.release().catch(() => {});
+        return;
       }
+      sentinel.addEventListener('release', () => {
+        if (wakeLockRef.current === sentinel) {
+          wakeLockRef.current = null;
+        }
+      });
+      wakeLockRef.current = sentinel;
+    } catch {
+      // ignore (battery saver or unsupported state)
+    }
+  }, []);
 
-      if (walkSessionIdRef.current !== sessionId) return;
-
+  const startGpsWatch = useCallback(
+    (loop: RouteLoop, sessionId: number) => {
       if (!('geolocation' in navigator)) {
         setWalkGpsStatus('En balade (GPS indisponible)');
         return;
@@ -695,6 +720,44 @@ export function App() {
     },
     [showToast]
   );
+
+  const startWalkMode = useCallback(
+    async (loop: RouteLoop) => {
+      const sessionId = ++walkSessionIdRef.current;
+      walkProgressIdxRef.current = 0;
+      setPickedPoint(null);
+      setMobileLocationOpen(false);
+      setDesktopLocationOpen(false);
+      setSelectedLoopId(loop.id);
+      setWalkingLoop(loop);
+      setFollowGps(true);
+
+      const km = (loop.distanceMeters / 1000).toFixed(1).replace('.', ',');
+      const walkPrefix = loop.hasDirectSun
+        ? `${loop.sunPct}% au soleil`
+        : 'Parcours calme';
+      setWalkMetrics(`${walkPrefix} · ${loop.durationMin} min (${km} km)`);
+
+      await acquireWakeLock(sessionId);
+      if (walkSessionIdRef.current !== sessionId) return;
+
+      startGpsWatch(loop, sessionId);
+    },
+    [acquireWakeLock, startGpsWatch]
+  );
+
+  // Re-acquire screen WakeLock and refresh GPS watch when returning from background during a walk
+  useEffect(() => {
+    if (!walkingLoop) return;
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const sessionId = walkSessionIdRef.current;
+      void acquireWakeLock(sessionId);
+      startGpsWatch(walkingLoop, sessionId);
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, [walkingLoop, acquireWakeLock, startGpsWatch]);
 
   useEffect(() => () => stopWalkMode(false), [stopWalkMode]);
 
@@ -860,7 +923,7 @@ export function App() {
         {/* Top-Right Floating Map Controls (Desktop always + Mobile during Walk Mode) */}
         <TopHud
           is3D={is3D}
-          canInstallPwa={Boolean(installPrompt)}
+          canInstallPwa={Boolean(installPrompt) || isIosInstallable}
           onToggle3D={handleToggle3D}
           onRecenter={handleRecenter}
           onInstallPwa={() => void handleInstallPwa()}
@@ -871,7 +934,7 @@ export function App() {
         {!walkingLoop && (
           <div
             aria-label="Légende de la carte"
-            className="pointer-events-none absolute top-[calc(max(14px,env(safe-area-inset-top))+46px)] right-[max(14px,env(safe-area-inset-right))] z-10 hidden items-center gap-3 rounded-full border border-[#1F1B16]/10 bg-[#FAF6EE]/92 px-3 py-1.5 text-[11px] font-medium text-[#5C544B] shadow-sm backdrop-blur-md md:inline-flex"
+            className="pointer-events-none absolute top-[calc(max(14px,env(safe-area-inset-top))+46px)] right-[max(14px,env(safe-area-inset-right))] z-10 hidden items-center gap-3 rounded-full border border-[#1F1B16]/10 bg-[#FAF6EE]/92 px-3 py-1.5 text-[11px] font-medium text-[#5C544B] shadow-sm backdrop-blur-md select-none md:inline-flex"
           >
             {effectiveHasDirectSun ? (
               <>
@@ -902,7 +965,7 @@ export function App() {
 
         {/* Desktop Bottom-Center Floating SunDock over the 3D Map */}
         {!walkingLoop && (
-          <div className="pointer-events-none absolute right-4 bottom-5 left-[412px] z-10 hidden justify-center md:flex">
+          <div className="pointer-events-none absolute right-[max(16px,env(safe-area-inset-right))] bottom-[max(20px,env(safe-area-inset-bottom))] left-[calc(max(14px,env(safe-area-inset-left))+398px)] z-10 hidden justify-center select-none md:flex">
             <SunDock
               day={activeDay}
               minutesOfDay={minutesOfDay}
@@ -943,13 +1006,21 @@ export function App() {
         )}
       </main>
 
+      {/* Subtle iOS Status-Bar Scrim under env(safe-area-inset-top) */}
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none fixed inset-x-0 top-0 z-30 h-[env(safe-area-inset-top)] bg-gradient-to-b ${
+          isNightTheme ? 'from-[#1E293B]/80 to-transparent' : 'from-[#FAF6EE]/85 to-transparent'
+        }`}
+      />
+
       {/* ==================== MOBILE (<md) OPTION C OVERLAYS ==================== */}
       {!walkingLoop && (
         <>
           {/* Mobile Top Floating Header Cluster (Brand + Day + 3D/Recenter + FilterChipsBar) */}
           <header
             aria-label="En-tête et filtres Lézarde"
-            className="pointer-events-none absolute top-[max(12px,env(safe-area-inset-top))] right-[max(12px,env(safe-area-inset-right))] left-[max(12px,env(safe-area-inset-left))] z-20 flex flex-col gap-1.5 md:hidden"
+            className="pointer-events-none absolute top-[max(12px,env(safe-area-inset-top))] right-[max(12px,env(safe-area-inset-right))] left-[max(12px,env(safe-area-inset-left))] z-20 flex flex-col gap-1.5 select-none md:hidden"
           >
             {/* Row 1: Brand + Day Pill on left, Map Actions on right */}
             <div className="flex items-center justify-between gap-2">
@@ -969,7 +1040,7 @@ export function App() {
               <TopHud
                 inline
                 is3D={is3D}
-                canInstallPwa={Boolean(installPrompt)}
+                canInstallPwa={Boolean(installPrompt) || isIosInstallable}
                 onToggle3D={handleToggle3D}
                 onRecenter={handleRecenter}
                 onInstallPwa={() => void handleInstallPwa()}
@@ -988,7 +1059,7 @@ export function App() {
           </header>
 
           {/* Mobile Bottom Floating Stack (SunDock + Swipeable RouteDeck) */}
-          <div className="pointer-events-none absolute right-0 bottom-0 left-0 z-20 flex flex-col gap-2 pb-[max(12px,env(safe-area-inset-bottom))] md:hidden">
+          <div className="pointer-events-none absolute right-[env(safe-area-inset-right)] bottom-0 left-[env(safe-area-inset-left)] z-20 flex flex-col gap-2 pb-[max(12px,env(safe-area-inset-bottom))] select-none md:hidden">
             <div className="pointer-events-auto px-3">
               <SunDock
                 day={activeDay}
@@ -1066,6 +1137,9 @@ export function App() {
           </div>
         </aside>
       )}
+
+      {/* iOS Safari Install Guide Dialog */}
+      <IosInstallDialog open={iosInstallOpen} onOpenChange={setIosInstallOpen} />
 
       {/* Screen-reader live region */}
       <div className="sr-only" aria-live="polite" aria-atomic="true">

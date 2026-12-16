@@ -15,7 +15,7 @@ export function WalkHud({ loop, gpsStatus, metricsText, followGps, onFollow, onS
   return (
     <section
       aria-label="Balade en direct"
-      className="absolute bottom-[max(18px,env(safe-area-inset-bottom))] left-1/2 z-20 w-[min(calc(100dvw-24px),440px)] -translate-x-1/2 rounded-3xl bg-[#1F1B16]/95 px-4 py-3.5 text-[#FAF6EE] shadow-2xl backdrop-blur-md"
+      className="absolute bottom-[max(18px,env(safe-area-inset-bottom))] left-1/2 z-20 w-[min(calc(100dvw-max(24px,env(safe-area-inset-left)+env(safe-area-inset-right))),440px)] -translate-x-1/2 rounded-3xl bg-[#1F1B16]/95 px-4 py-3.5 text-[#FAF6EE] shadow-2xl backdrop-blur-md select-none"
     >
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0 flex-1">

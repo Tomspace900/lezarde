@@ -22,7 +22,7 @@ export function TopHud({
   className = '',
 }: TopHudProps) {
   const controls = (
-    <div className="pointer-events-auto flex items-center gap-1.5">
+    <div className="pointer-events-auto flex items-center gap-1.5 select-none">
       {canInstallPwa && (
         <button
           type="button"

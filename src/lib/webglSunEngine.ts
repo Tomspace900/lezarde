@@ -1217,8 +1217,14 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
   let shadowMapSize = SHADOW_MAP_SIZE_DESKTOP;
   let maxShadowCacheEntries = SHADOW_CACHE_MAX_DESKTOP;
   let canvasEl: HTMLCanvasElement | null = null;
-  const handleContextLost = (): void => {
+  let isContextLost = false;
+  const handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    isContextLost = true;
     disposeShadowCache();
+  };
+  const handleContextRestored = (): void => {
+    isContextLost = false;
   };
 
   let shadowsWanted = false;
@@ -1578,8 +1584,10 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
 
     onAdd(map, gl) {
       mapRef = map;
+      isContextLost = gl.isContextLost();
       canvasEl = map.getCanvas();
       canvasEl.addEventListener('webglcontextlost', handleContextLost);
+      canvasEl.addEventListener('webglcontextrestored', handleContextRestored);
 
       renderer = new THREE.WebGLRenderer({
         canvas: canvasEl,
@@ -1617,7 +1625,7 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
     },
 
     render(gl, matrixOrOptions) {
-      if (!renderer) return;
+      if (!renderer || isContextLost || gl.isContextLost()) return;
 
       const rawMatrix = extractProjectionMatrix(matrixOrOptions as MapLibreRenderArg);
       if (!rawMatrix) return;
@@ -1714,19 +1722,24 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
 
     onRemove() {
       canvasEl?.removeEventListener('webglcontextlost', handleContextLost);
+      canvasEl?.removeEventListener('webglcontextrestored', handleContextRestored);
       canvasEl = null;
+      isContextLost = false;
       disposeShadowCache();
 
-      buildingsMesh.geometry.dispose();
-      buildingsMaterial.dispose();
-      edgesMesh.geometry.dispose();
-      edgesMaterial.dispose();
-      shadowPlaneGeometry.dispose();
-      shadowPlaneMaterial.dispose();
-      veilGeometry.dispose();
-      veilMaterial.dispose();
-
-      renderer?.dispose();
+      try {
+        buildingsMesh.geometry.dispose();
+        buildingsMaterial.dispose();
+        edgesMesh.geometry.dispose();
+        edgesMaterial.dispose();
+        shadowPlaneGeometry.dispose();
+        shadowPlaneMaterial.dispose();
+        veilGeometry.dispose();
+        veilMaterial.dispose();
+        renderer?.dispose();
+      } catch {
+        // Context may already be lost on iOS backgrounding
+      }
       renderer = null;
       mapRef = null;
       currentBuildingsPack = null;

@@ -94,6 +94,7 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const [mapReady, setMapReady] = useState(false);
+  const [glRestoreCount, setGlRestoreCount] = useState(0);
 
   const startMarkerRef = useRef<maplibregl.Marker | null>(null);
   const endMarkerRef = useRef<maplibregl.Marker | null>(null);
@@ -207,6 +208,21 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     });
     map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
     mapRef.current = map;
+
+    map.on('webglcontextlost', () => {
+      // Allow clean re-initialization when the browser restores the WebGL context (common on iOS Safari)
+      sunLayerMetaKeyRef.current = null;
+    });
+
+    map.on('webglcontextrestored', () => {
+      if (map.getLayer('lezarde-webgl-sun')) {
+        map.removeLayer('lezarde-webgl-sun');
+      }
+      sunLayerRef.current = null;
+      sunLayerMetaKeyRef.current = null;
+      setGlRestoreCount((c) => c + 1);
+      map.triggerRepaint();
+    });
 
     map.on('load', () => {
       setMapReady(true);
@@ -382,7 +398,7 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     const map = mapRef.current;
     if (!map || !mapReady || !meta) return;
 
-    const metaKey = `${meta.center.lat}:${meta.center.lon}`;
+    const metaKey = `${meta.center.lat}:${meta.center.lon}:${glRestoreCount}`;
     if (sunLayerRef.current && sunLayerMetaKeyRef.current === metaKey) return;
 
     if (map.getLayer('lezarde-webgl-sun')) {
@@ -400,7 +416,7 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     if (latestBuildingsRef.current) {
       layer.setBuildings(latestBuildingsRef.current);
     }
-  }, [mapReady, meta]);
+  }, [mapReady, meta, glRestoreCount]);
 
   // 4b. Sync IGN 3D buildings into merged GPU BufferGeometry
   useEffect(() => {
@@ -533,5 +549,11 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     }
   }, [mapReady, userGpsPos, walkingLoop, followGps, is3D]);
 
-  return <div ref={containerRef} className="h-full w-full" />;
+  return (
+    <div
+      ref={containerRef}
+      data-walking={walkingLoop ? 'true' : 'false'}
+      className="h-full w-full"
+    />
+  );
 });
