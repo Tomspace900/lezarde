@@ -1,0 +1,250 @@
+export type StopCategory = 'none' | 'cafe' | 'restaurant' | 'bakery' | 'bar' | 'park';
+export type RouteMode = 'loop' | 'point-to-point';
+export type SkyCondition = 'sunny' | 'partly-cloudy' | 'overcast' | 'rain' | 'night';
+export type WeatherSlotTier = 'recommended' | 'possible' | 'least-bad' | 'unfavorable';
+
+export interface SolarWeatherState {
+  skyCondition: SkyCondition;
+  hasDirectSun: boolean;
+  sunshineFactor: number;
+  cloudCover: number;
+  rainMm: number;
+  rainProb: number;
+  weatherLabel: string;
+  weatherIcon: string;
+  temp: number;
+  summaryText: string;
+}
+
+export interface WeatherDayVerdict {
+  status: 'sunny' | 'mixed' | 'overcast' | 'rain';
+  headline: string;
+  subline?: string;
+  canWalkInSun: boolean;
+}
+
+export interface LatLon {
+  lat: number;
+  lon: number;
+}
+
+export interface StartPoint extends LatLon {
+  label: string;
+}
+
+export interface CityBbox {
+  south: number;
+  north: number;
+  west: number;
+  east: number;
+}
+
+export interface DatasetMeta {
+  city: string;
+  zone?: string;
+  center: LatLon;
+  bbox: CityBbox;
+  metersPerDegLat: number;
+  metersPerDegLon: number;
+  fetchedAt: string;
+}
+
+export interface ConfigResponse {
+  defaultStart: StartPoint;
+  meta: DatasetMeta;
+}
+
+export interface SunPosition {
+  altitude: number;
+  altitudeDeg: number;
+  azimuth: number;
+  azimuthDeg: number;
+  sunDir: [number, number];
+  isDay: boolean;
+}
+
+export interface WeatherHourSlot {
+  time: string;
+  date: string;
+  hour: number;
+  label: string;
+  temp: number;
+  feelsLike: number;
+  cloudCover: number;
+  directRadiation: number;
+  sunshineMin: number;
+  rainProb: number;
+  rainMm: number;
+  wind: number;
+  weatherLabel: string;
+  weatherIcon: string;
+  sunAltitudeDeg: number;
+  sunAzimuthDeg: number;
+  isDay: boolean;
+  skyCondition: SkyCondition;
+  sunshineFactor: number;
+  walkScore: number;
+  tier: WeatherSlotTier;
+}
+
+export interface BestWindow {
+  startHour: number;
+  endHour: number;
+  time: string;
+  score: number;
+  temp: number;
+  weatherLabel: string;
+  weatherIcon: string;
+  cloudCover: number;
+}
+
+export interface PossibleWindow {
+  startHour: number;
+  endHour: number;
+}
+
+export interface LeastBadSlot {
+  hour: number;
+  time: string;
+  label: string;
+  temp: number;
+  rainMm: number;
+  rainProb: number;
+  weatherLabel: string;
+  weatherIcon: string;
+  reason: string;
+}
+
+export interface WeatherDay {
+  date: string;
+  label: string;
+  sunrise: string | null;
+  sunset: string | null;
+  hours: WeatherHourSlot[];
+  bestWindow: BestWindow | null;
+  possibleWindow: PossibleWindow | null;
+  leastBadSlot: LeastBadSlot | null;
+  verdict: WeatherDayVerdict;
+}
+
+export interface WeatherResponse {
+  fetchedAt: string;
+  days: WeatherDay[];
+}
+
+export interface RouteSpot {
+  name: string;
+  type: string;
+  sunPct: number;
+  lon: number;
+  lat: number;
+}
+
+export interface RouteStop {
+  name: string;
+  category: Exclude<StopCategory, 'none'>;
+  icon: string;
+  label: string;
+  cuisine: string | null;
+  lon: number;
+  lat: number;
+  sunPct: number;
+  outdoor: boolean;
+  detourMeters: number;
+}
+
+export interface RouteSegment {
+  inSun: boolean;
+  coords: [number, number][];
+}
+
+export interface RouteLoop {
+  id: string;
+  mode: RouteMode;
+  rank: number;
+  title: string;
+  badge?: string;
+  distanceMeters: number;
+  durationMin: number;
+  sunPct: number;
+  skyCondition: SkyCondition;
+  hasDirectSun: boolean;
+  pleasantPct: number;
+  busyPct: number;
+  overlapPct: number;
+  spots: RouteSpot[];
+  stop: RouteStop | null;
+  segments: RouteSegment[];
+  fullCoords: [number, number][];
+  gmapsUrl: string;
+}
+
+export interface RoutesResponse {
+  mode: RouteMode;
+  time: string;
+  sun: {
+    altitudeDeg: number;
+    azimuthDeg: number;
+    sunDir: [number, number];
+    isDay: boolean;
+  };
+  weather: SolarWeatherState;
+  elapsedMs: number;
+  start: LatLon;
+  destination?: LatLon;
+  targetDist: number;
+  evaluatedCount: number;
+  validCount: number;
+  loops: RouteLoop[];
+  error?: string;
+}
+
+export interface BuildingsBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minLon: number;
+  maxLon: number;
+  minLat: number;
+  maxLat: number;
+}
+
+/**
+ * Number of metadata values before the flat [x0, y0, x1, y1, ...] local-meter ring coordinates
+ * in each `CompactBuilding` entry (generic OSM Simple 3D Buildings LoD1/LoD2 format).
+ */
+export const BUILDING_HEADER_SIZE = 8;
+
+/**
+ * RoofShape enum (OSM S3DB):
+ * 0=flat, 1=pyramidal/cone, 2=gabled, 3=hipped, 4=dome/onion, 5=skillion, 6=mansard, 7=round
+ */
+export type RoofShapeCode = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+
+/**
+ * RoofMaterial enum:
+ * 0=default, 1=slate, 2=terracotta/tiles, 3=metal/zinc/copper, 4=stone
+ */
+export type RoofMaterialCode = 0 | 1 | 2 | 3 | 4;
+
+/**
+ * Flat building entry:
+ * [heightM, minHeightM, roofShape, roofHeightM, roofDirDeg, roofMaterial, roofColorHex, wallColorHex, x0, y0, ...]
+ * - roofDirDeg: -1 = auto along principal axis, -2 = auto across principal axis, 0..359 = explicit compass degrees
+ */
+export type CompactBuilding = number[];
+
+export interface BuildingsPack {
+  schemaVersion?: number;
+  bounds: BuildingsBounds;
+  count: number;
+  buildings: CompactBuilding[];
+}
+
+export interface GeocodeResult {
+  label: string;
+  lon: number;
+  lat: number;
+  city?: string;
+}

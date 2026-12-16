@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Production build & PWA artifacts
+dist/
+
+# Cached city open-data datasets (rebuild with `npm run fetch-data && npm run enrich:3d`)
+data/
+
+# Environment & deployment
+.env
+.env.*
+!.env.example
+.vercel
+
+# OS & editor junk
+.DS_Store
+*.log
+*.swp

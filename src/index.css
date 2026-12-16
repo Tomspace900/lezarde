@@ -1,0 +1,151 @@
+@import "tailwindcss";
+@import "maplibre-gl/dist/maplibre-gl.css";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Fraunces", Georgia, "Times New Roman", serif;
+
+  /* Pierre Blonde & Midi Doré */
+  --color-limestone: #FAF6EE;
+  --color-stone-soft: #F3ECE0;
+  --color-stone-warm: #EAE0CF;
+  --color-stone-deep: #DCD0BC;
+  --color-sun: #E8921A;
+  --color-sun-glow: #FBBF24;
+  --color-sun-tint: #FEF3C7;
+  --color-shade: #4A5D73;
+  --color-park: #4D7C5F;
+  --color-ink: #1F1B16;
+  --color-ink-muted: #5C544B;
+}
+
+@layer base {
+  html,
+  body {
+    height: 100dvh;
+    width: 100dvw;
+    overflow: hidden;
+    overscroll-behavior: none;
+    overflow-wrap: break-word;
+    background-color: #FAF6EE;
+    color: #1F1B16;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  :where(button, input, a):focus-visible {
+    outline: 3px solid #E8921A;
+    outline-offset: 2px;
+  }
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* MapLibre custom DOM markers — Pierre Blonde & Midi Doré */
+.bs-start-marker {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  background: #1F1B16;
+  color: #FAF6EE;
+  font-size: 11px;
+  font-weight: 700;
+  border: 3px solid #FFFFFF;
+  box-shadow: 0 2px 10px rgba(31, 27, 22, 0.32);
+  cursor: grab;
+}
+
+.bs-end-marker {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 9999px;
+  background: #E8921A;
+  color: #FFFFFF;
+  font-size: 11px;
+  font-weight: 700;
+  border: 3px solid #FFFFFF;
+  box-shadow: 0 2px 10px rgba(232, 146, 26, 0.45);
+  cursor: grab;
+}
+
+.bs-picked-marker {
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: #E8921A;
+  border: 3px solid #FFFFFF;
+  box-shadow: 0 0 0 6px rgba(251, 191, 36, 0.34), 0 2px 8px rgba(31, 27, 22, 0.25);
+}
+
+.bs-gps-marker {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #4A5D73;
+  border: 3px solid #FFFFFF;
+  box-shadow: 0 0 0 7px rgba(74, 93, 115, 0.28), 0 2px 8px rgba(31, 27, 22, 0.22);
+}
+
+.bs-stop-marker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  background: #FEF3C7;
+  border: 1.5px solid #E8921A;
+  color: #1F1B16;
+  font-size: 0.74rem;
+  font-weight: 700;
+  box-shadow: 0 3px 10px rgba(31, 27, 22, 0.16);
+  white-space: nowrap;
+}
+
+.bs-spot-marker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 9999px;
+  background: rgba(250, 246, 238, 0.95);
+  border: 1px solid #FBBF24;
+  color: #1F1B16;
+  font-size: 0.71rem;
+  font-weight: 600;
+  box-shadow: 0 2px 6px rgba(31, 27, 22, 0.12);
+  white-space: nowrap;
+}
+
+.bs-spot-pct {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: #B45309;
+  font-weight: 700;
+}
+
+.bs-stop-marker--muted {
+  background: rgba(250, 246, 238, 0.96);
+  border-color: #4A5D73;
+  color: #1F1B16;
+}
+
+.bs-spot-marker--muted {
+  border-color: rgba(74, 93, 115, 0.45);
+  color: #1F1B16;
+}
