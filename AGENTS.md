@@ -18,7 +18,7 @@ Project-wide instructions for coding agents working on **Lézarde** (`Ta pause a
   - `src/lib/webglSunEngine.ts`, `src/lib/tileMath.ts` — Custom Three.js WebGL 3D building (`z=15` GPU pool) & GPU shadow layer mounted in MapLibre
   - `src/index.css` — Tailwind v4 `@theme` design tokens and MapLibre DOM marker styles
   - `api/` — Thin Vercel Serverless Function entrypoints (`config.ts`, `weather.ts`, `geocode.ts`, `reverse.ts`, `buildings.ts`, `routes.ts`)
-  - `server/` — `engine.ts` (shared Web Standard API handlers), `index.ts` (local HTTP server), `tiles.ts`, `tileCache.ts` (4-tier LRU + Vercel Runtime Cache + Vercel Blob / disk), `buildingTiles.ts` (`z=15` IGN + OpenFreeMap + S3DB), `networkTiles.ts` (`z=14` Overpass + OpenFreeMap fallback), `overpass.ts`, `geocode.ts`, `router.ts` (`WalkRouter`), `shadows.ts`, `sun.ts`, `weather.ts`
+  - `server/` — `engine.ts` (shared Web Standard API handlers), `index.ts` (local HTTP server), `tiles.ts`, `tileCache.ts` (multi-tier LRU + Vercel Runtime Cache / disk), `buildingTiles.ts` (`z=15` IGN + OpenFreeMap + S3DB), `networkTiles.ts` (`z=14` Overpass + OpenFreeMap fallback), `overpass.ts`, `geocode.ts`, `router.ts` (`WalkRouter`), `shadows.ts`, `sun.ts`, `weather.ts`
   - `shared/types.ts` — Shared TypeScript contracts between client and server
   - `vercel.json` — Vercel Fluid Compute, `cdg1` region, PWA headers & SPA routing
 

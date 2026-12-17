@@ -3,15 +3,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { getCache, waitUntil } from '@vercel/functions';
-import { get as blobGet, put as blobPut } from '@vercel/blob';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOCAL_CACHE_DIR = path.join(__dirname, '..', 'data', 'tile-cache');
 
 const IS_VERCEL = Boolean(process.env.VERCEL);
-const HAS_BLOB = Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
-const BLOB_ACCESS: 'public' | 'private' =
-  process.env.BLOB_ACCESS === 'private' ? 'private' : 'public';
 
 const MEMORY_CACHE_MAX = 36;
 const RUNTIME_CACHE_MAX_BYTES = 1_600_000; // stay safely under Vercel Runtime Cache 2 MB item limit
@@ -61,21 +57,6 @@ function safeFilePath(key: string): string {
   return path.join(LOCAL_CACHE_DIR, `${normalized}.json.gz`);
 }
 
-function blobPathname(key: string): string {
-  return `lezarde-tiles/${key}.json.gz`;
-}
-
-async function readStreamToBuffer(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) chunks.push(value);
-  }
-  return Buffer.concat(chunks);
-}
-
 interface StoredEnvelope<T> {
   cachedAt: number;
   ttlSeconds: number;
@@ -102,34 +83,7 @@ async function readPersistent<T>(key: string): Promise<T | null> {
     }
   }
 
-  // L3A: Vercel Blob (persistent worldwide storage across all regions & deploys)
-  if (HAS_BLOB) {
-    try {
-      const result = await blobGet(blobPathname(key), { access: BLOB_ACCESS });
-      if (result && result.statusCode === 200 && result.stream) {
-        const compressed = await readStreamToBuffer(result.stream);
-        const parsed = JSON.parse(gunzipSync(compressed).toString('utf8')) as StoredEnvelope<T>;
-        if (parsed && parsed.data !== undefined && now - parsed.cachedAt < parsed.ttlSeconds * 1000) {
-          // Warm L2 Runtime Cache in background for subsequent regional requests
-          if (runtimeCache && compressed.byteLength * 1.35 < RUNTIME_CACHE_MAX_BYTES) {
-            const b64 = compressed.toString('base64');
-            const remTtl = Math.max(60, Math.round(parsed.ttlSeconds - (now - parsed.cachedAt) / 1000));
-            const warm = runtimeCache.set(key, b64, { ttl: remTtl, tags: ['tiles'] }).catch(() => {});
-            if (IS_VERCEL) waitUntil(warm);
-          }
-          return parsed.data;
-        }
-      }
-    } catch (err) {
-      // Missing blob throws or returns null depending on access; treat quietly as cache miss
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.toLowerCase().includes('not found') && !msg.includes('404')) {
-        console.warn(`[TileCache] Blob read failed (${key}):`, msg);
-      }
-    }
-  }
-
-  // L3B: Local filesystem cache (development / `npm start` outside Vercel)
+  // L3: Local filesystem cache (development / `npm start` outside Vercel)
   if (!IS_VERCEL) {
     try {
       const file = safeFilePath(key);
@@ -167,18 +121,6 @@ async function writePersistent<T>(key: string, data: T, ttlSeconds: number): Pro
           name: key,
         })
         .catch((err) => console.warn(`[TileCache] Runtime Cache write failed (${key}):`, err))
-    );
-  }
-
-  if (HAS_BLOB) {
-    tasks.push(
-      blobPut(blobPathname(key), compressed, {
-        access: BLOB_ACCESS,
-        addRandomSuffix: false,
-        allowOverwrite: true,
-        contentType: 'application/gzip',
-        cacheControlMaxAge: ttlSeconds,
-      }).catch((err) => console.warn(`[TileCache] Blob write failed (${key}):`, err))
     );
   }
 

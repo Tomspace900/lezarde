@@ -795,7 +795,7 @@ out skel qt;`;
   }
 }
 
-// Short in-memory negative cache so transient Overpass S3DB timeouts are NOT persisted for 2h to Blob
+// Short in-memory negative cache so transient Overpass S3DB timeouts are NOT persisted for 2h to cache
 const s3dbNegativeUntil = new Map<string, number>();
 
 async function getCachedParentS3db(z14Tile: TileCoord): Promise<OverpassResponse | null> {
