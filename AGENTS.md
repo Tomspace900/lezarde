@@ -22,7 +22,7 @@ Project-wide instructions for coding agents working on **Lézarde** (`Ta pause a
   - `shared/types.ts` — Shared TypeScript contracts between client and server
   - `vercel.json` — Vercel Fluid Compute, `cdg1` region, PWA headers & SPA routing
 
-## 3. Commands
+## 3. Commands & Deployment Workflow
 
 ```bash
 npm run build        # Strict typecheck (tsc --noEmit) + Vite & PWA production build
@@ -30,6 +30,9 @@ npm start            # Run API server + built PWA on http://localhost:3456 (on-d
 npm run dev:server   # Watch-mode TypeScript API server on :3456
 npm run dev:web      # Vite dev server on :5173 (proxies /api -> :3456)
 ```
+
+- **Local verification only**: Always run and test changes locally via `npm start` (or `npm run dev:server` + `npm run dev:web`).
+- **Never deploy to Vercel manually**: Do **not** run `vercel`, `vercel deploy`, or `vercel --prod` from the CLI. Work proceeds as a sequence of issue-scoped commits on `main`; pushing `main` to GitHub triggers the Vercel production deployment automatically.
 
 ## 4. Design System & UX Invariants
 
@@ -52,5 +55,5 @@ npm run dev:web      # Vite dev server on :5173 (proxies /api -> :3456)
 ## 6. Definition of Done
 
 1. **Clean build**: `npm run build` (`tsc --noEmit && vite build`) passes with 0 errors and 0 TypeScript warnings.
-2. **Browser verification**: For any UI, layout, or 3D/map change, verify in a real browser across both **Desktop** and **Mobile** viewports with **0 console errors**.
-3. **Commit discipline**: Before any commit, run the full cleanup & commit workflow (`/cleanup` then `/commit`). Never commit `data/`, secrets, or personal info.
+2. **Local browser verification**: For any UI, layout, or 3D/map change, verify locally against the local server in a real browser across both **Desktop** and **Mobile** viewports with **0 console errors**.
+3. **Commit & deploy discipline**: Before any commit, run `/cleanup` then `/commit`. Never commit `data/`, secrets, or personal info, and never run manual Vercel CLI deploys — pushing `main` triggers deployment.
