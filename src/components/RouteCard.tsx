@@ -1,4 +1,4 @@
-import { Compass, DownloadSimple, Sun } from '@phosphor-icons/react';
+import { DownloadSimple, NavigationArrow, Sun } from '@phosphor-icons/react';
 import type { RouteLoop } from '../../shared/types';
 import { downloadLoopGpx } from '../lib/gpx';
 import { GoogleMapsPin, StopIcon, WeatherIcon } from './Icons';
@@ -7,6 +7,8 @@ interface RouteCardProps {
   loop: RouteLoop;
   isSelected: boolean;
   isDay: boolean;
+  canStartWalk: boolean;
+  walkDisabledReason?: string;
   variant?: 'stack' | 'carousel';
   onSelect: () => void;
   onStartWalk: () => void;
@@ -25,6 +27,8 @@ export function RouteCard({
   loop,
   isSelected,
   isDay,
+  canStartWalk,
+  walkDisabledReason,
   variant = 'stack',
   onSelect,
   onStartWalk,
@@ -75,11 +79,19 @@ export function RouteCard({
     <article
       aria-label={`${loop.title}, ${loop.durationMin} minutes`}
       aria-current={isSelected ? 'true' : undefined}
+      tabIndex={!showDetails ? 0 : undefined}
+      role={!showDetails ? 'button' : undefined}
       onClick={(e) => {
         if ((e.target as HTMLElement).closest('a, button')) return;
         onSelect();
       }}
-      className={`flex cursor-pointer flex-col rounded-2xl border transition ${
+      onKeyDown={(e) => {
+        if (!showDetails && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          onSelect();
+        }
+      }}
+      className={`flex cursor-pointer flex-col rounded-2xl border transition focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[#E8921A] ${
         isCarousel
           ? isSelected
             ? hasDirectSun
@@ -193,18 +205,36 @@ export function RouteCard({
         <div className="mt-0.5 flex items-center gap-1.5">
           <button
             type="button"
+            disabled={!canStartWalk}
+            title={!canStartWalk ? walkDisabledReason : undefined}
+            aria-label={
+              !canStartWalk && walkDisabledReason
+                ? `${hasDirectSun ? 'Partir lézarder' : 'Partir marcher'} — ${walkDisabledReason}`
+                : undefined
+            }
             onClick={(e) => {
               e.stopPropagation();
+              if (!canStartWalk) return;
               onStartWalk();
             }}
-            className={`inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[#1F1B16] px-3.5 text-[13px] font-bold text-[#FAF6EE] transition hover:bg-[#332C24] ${
+            className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl px-3.5 text-[13px] font-bold transition ${
               isCarousel ? 'min-h-10' : 'min-h-11'
+            } ${
+              canStartWalk
+                ? 'cursor-pointer bg-[#1F1B16] text-[#FAF6EE] hover:bg-[#332C24]'
+                : 'cursor-not-allowed border border-[#1F1B16]/10 bg-[#EAE0CF]/75 text-[#5C544B]/65'
             }`}
           >
-            <Compass
+            <NavigationArrow
               weight="duotone"
               size={16}
-              className={hasDirectSun ? 'shrink-0 text-[#FBBF24]' : 'shrink-0 text-[#94A3B8]'}
+              className={
+                !canStartWalk
+                  ? 'shrink-0 text-[#5C544B]/55'
+                  : hasDirectSun
+                    ? 'shrink-0 text-[#FBBF24]'
+                    : 'shrink-0 text-[#94A3B8]'
+              }
               aria-hidden="true"
             />
             {hasDirectSun ? 'Partir lézarder' : 'Partir marcher'}

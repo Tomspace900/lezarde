@@ -1,6 +1,6 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { Flag, MapPin, X } from '@phosphor-icons/react';
-import type { MapPickedLocation } from './BordeauxMap';
+import type { MapPickedLocation } from './WalkMap';
 
 interface MapClickMenuProps {
   point: MapPickedLocation;
@@ -17,13 +17,29 @@ export function MapClickMenu({
   onSetDestination,
   onClose,
 }: MapClickMenuProps) {
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
+    // Close cleanly when tapping any UI outside the popup (map canvas clicks are handled by WalkMap
+    // so clicking elsewhere on the map dismisses this popup without spawning a new one).
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (!target) return;
+      if (menuRef.current?.contains(target)) return;
+      if (target.closest('.maplibregl-canvas-container')) return;
+      onClose();
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    };
   }, [onClose]);
+
   const menuW = 232;
   const menuH = 128;
   const minLeft = window.innerWidth >= 768 ? 404 : 12;
@@ -35,6 +51,7 @@ export function MapClickMenu({
 
   return (
     <div
+      ref={menuRef}
       role="dialog"
       aria-label="Actions pour ce point sur la carte"
       style={{ left, top, width: menuW }}
@@ -58,7 +75,7 @@ export function MapClickMenu({
           onClick={onSetStart}
           className="flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-xl bg-[#1F1B16] px-3 text-xs font-semibold text-[#FAF6EE] transition hover:bg-[#332C24]"
         >
-          <MapPin weight="duotone" size={15} className="shrink-0 text-[#FBBF24]" aria-hidden="true" />
+          <MapPin weight="fill" size={15} className="shrink-0 text-[#FAF6EE]" aria-hidden="true" />
           Partir d’ici
         </button>
 
@@ -67,8 +84,8 @@ export function MapClickMenu({
           onClick={onSetDestination}
           className="flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-xl border border-[#DCD0BC] bg-white px-3 text-xs font-semibold text-[#1F1B16] transition hover:border-[#E8921A] hover:bg-[#FEF3C7]/60"
         >
-          <Flag weight="duotone" size={15} className="shrink-0 text-[#E8921A]" aria-hidden="true" />
-          Aller ici (trajet A → B)
+          <Flag weight="fill" size={15} className="shrink-0 text-[#E8921A]" aria-hidden="true" />
+          Aller ici
         </button>
       </div>
     </div>

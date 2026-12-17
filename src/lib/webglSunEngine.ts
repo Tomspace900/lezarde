@@ -3,7 +3,8 @@ import * as THREE from 'three';
 import {
   BUILDING_HEADER_SIZE,
   type BuildingsPack,
-  type DatasetMeta,
+  type BuildingsTilePack,
+  type LatLon,
   type SkyCondition,
   type SunPosition,
 } from '../../shared/types';
@@ -19,6 +20,9 @@ export interface WebGLSunLayer extends maplibregl.CustomLayerInterface {
   type: 'custom';
   renderingMode: '3d';
   setBuildings: (pack: BuildingsPack | null) => void;
+  setFocusArea: (center: LatLon, radiusMeters: number) => void;
+  upsertTile: (pack: BuildingsTilePack) => void;
+  hasTile: (tileKey: string) => boolean;
   setEnvironment: (params: SunEnvironmentParams) => void;
 }
 
@@ -420,7 +424,10 @@ function triangulateAndPushSlopedCap(
  *   Y = +height  (Up meters, 0 ground -> +h roof)
  *   Z = -y_local (South meters)
  */
-function buildMergedBuildingsGeometry(pack: BuildingsPack): MergedBuildingsResult | null {
+function buildMergedBuildingsGeometry(pack: {
+  schemaVersion?: number;
+  buildings: number[][];
+}): MergedBuildingsResult | null {
   const { buildings } = pack;
   if (!buildings || buildings.length === 0) return null;
 
@@ -1082,18 +1089,33 @@ function extractProjectionMatrix(arg: MapLibreRenderArg): ArrayLike<number> | nu
   return null;
 }
 
-export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
-  const originMerc = maplibregl.MercatorCoordinate.fromLngLat(
-    [meta.center.lon, meta.center.lat],
-    0
-  );
-  const meterScale = originMerc.meterInMercatorCoordinateUnits();
+export function createWebGLSunLayer(): WebGLSunLayer {
+  const modelMatrix = new THREE.Matrix4();
+  let hasOrigin = false;
+  let anchorLat = 0;
+  let anchorLon = 0;
+  let anchorMetersPerDegLon = 111319.49;
+  const ANCHOR_METERS_PER_DEG_LAT = 111132.92;
 
-  // Maps Three.js (X=East, Y=Up, Z=South) meters -> MapLibre Mercator coordinates with det(M * L) > 0
-  const modelMatrix = new THREE.Matrix4()
-    .makeTranslation(originMerc.x, originMerc.y, originMerc.z)
-    .scale(new THREE.Vector3(meterScale, -meterScale, meterScale))
-    .multiply(new THREE.Matrix4().makeRotationX(Math.PI / 2));
+  function updateModelMatrixFromOrigin(lat: number, lon: number): void {
+    anchorLat = lat;
+    anchorLon = lon;
+    anchorMetersPerDegLon = 111319.49 * Math.max(0.05, Math.cos((lat * Math.PI) / 180));
+    const originMerc = maplibregl.MercatorCoordinate.fromLngLat([lon, lat], 0);
+    const meterScale = originMerc.meterInMercatorCoordinateUnits();
+    // Maps Three.js (X=East, Y=Up, Z=South) meters -> MapLibre Mercator coordinates with det(M * L) > 0
+    modelMatrix
+      .makeTranslation(originMerc.x, originMerc.y, originMerc.z)
+      .scale(new THREE.Vector3(meterScale, -meterScale, meterScale))
+      .multiply(new THREE.Matrix4().makeRotationX(Math.PI / 2));
+    hasOrigin = true;
+  }
+
+  function geoToSceneXZ(lat: number, lon: number): [number, number] {
+    const x = (lon - anchorLon) * anchorMetersPerDegLon;
+    const z = -((lat - anchorLat) * ANCHOR_METERS_PER_DEG_LAT);
+    return [x, z];
+  }
 
   const mapMatrix = new THREE.Matrix4();
   const camera = new THREE.Camera();
@@ -1141,7 +1163,19 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
   veilMesh.frustumCulled = false;
   scene.add(veilMesh);
 
-  // Real GPU shadow-receiving ground plane
+  // Shared circular radial fade uniforms (smooth circular horizon dissolve, zero harsh square edge)
+  const fadeUniforms = {
+    uFadeCenter: { value: new THREE.Vector2(0, 0) },
+    uFadeStart: { value: 1120 },
+    uFadeEnd: { value: 1520 },
+    uEdgeFadeStart: { value: 760 },
+    uEdgeFadeEnd: { value: 1180 },
+    uShadowFadeStart: { value: 920 },
+    uShadowFadeEnd: { value: 1380 },
+    uHorizonColor: { value: new THREE.Color(0xfaf6ee) },
+  };
+
+  // Real GPU shadow-receiving ground plane (with smooth circular radial fade hooked on #include <fog_fragment>)
   const shadowPlaneGeometry = new THREE.PlaneGeometry(1, 1);
   shadowPlaneGeometry.rotateX(-Math.PI / 2);
   const shadowPlaneMaterial = new THREE.ShadowMaterial({
@@ -1150,6 +1184,26 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
     transparent: true,
     depthWrite: false,
   });
+  shadowPlaneMaterial.onBeforeCompile = (shader) => {
+    shader.uniforms.uFadeCenter = fadeUniforms.uFadeCenter;
+    shader.uniforms.uShadowFadeStart = fadeUniforms.uShadowFadeStart;
+    shader.uniforms.uShadowFadeEnd = fadeUniforms.uShadowFadeEnd;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 vShadowWorldXZ;')
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\nvec4 swPos = modelMatrix * vec4(transformed, 1.0);\nvShadowWorldXZ = swPos.xz;'
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        '#include <common>\nuniform vec2 uFadeCenter;\nuniform float uShadowFadeStart;\nuniform float uShadowFadeEnd;\nvarying vec2 vShadowWorldXZ;'
+      )
+      .replace(
+        '#include <fog_fragment>',
+        'float shDist = length(vShadowWorldXZ - uFadeCenter);\nfloat shFade = 1.0 - smoothstep(uShadowFadeStart, uShadowFadeEnd, shDist);\ngl_FragColor.a *= shFade;\n#include <fog_fragment>'
+      );
+  };
   const shadowPlane = new THREE.Mesh(shadowPlaneGeometry, shadowPlaneMaterial);
   shadowPlane.position.set(0, 0.06, 0);
   shadowPlane.scale.set(2800, 1, 2800);
@@ -1159,7 +1213,7 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
   shadowPlane.frustumCulled = false;
   scene.add(shadowPlane);
 
-  // Single merged 3D LoD1 + LoD2 buildings mesh (polygonOffset keeps architectural edge lines crisp)
+  // Shared 3D LoD1 + LoD2 buildings material (world-space circular horizon tint + 4x4 Bayer dissolve)
   const buildingsMaterial = new THREE.MeshLambertMaterial({
     vertexColors: true,
     side: THREE.FrontSide,
@@ -1167,6 +1221,59 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
   });
+  buildingsMaterial.onBeforeCompile = (shader) => {
+    shader.uniforms.uFadeCenter = fadeUniforms.uFadeCenter;
+    shader.uniforms.uFadeStart = fadeUniforms.uFadeStart;
+    shader.uniforms.uFadeEnd = fadeUniforms.uFadeEnd;
+    shader.uniforms.uHorizonColor = fadeUniforms.uHorizonColor;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 vBldgWorldXZ;')
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\nvec4 bwPos = modelMatrix * vec4(transformed, 1.0);\nvBldgWorldXZ = bwPos.xz;'
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+uniform vec2 uFadeCenter;
+uniform float uFadeStart;
+uniform float uFadeEnd;
+uniform vec3 uHorizonColor;
+varying vec2 vBldgWorldXZ;
+float lezardeBayer4(vec2 p) {
+  vec2 c = mod(floor(p), 4.0);
+  int idx = int(c.x) + int(c.y) * 4;
+  if (idx == 0) return 0.0625;
+  if (idx == 1) return 0.5625;
+  if (idx == 2) return 0.1875;
+  if (idx == 3) return 0.6875;
+  if (idx == 4) return 0.8125;
+  if (idx == 5) return 0.3125;
+  if (idx == 6) return 0.9375;
+  if (idx == 7) return 0.4375;
+  if (idx == 8) return 0.25;
+  if (idx == 9) return 0.75;
+  if (idx == 10) return 0.125;
+  if (idx == 11) return 0.625;
+  if (idx == 12) return 1.0;
+  if (idx == 13) return 0.5;
+  if (idx == 14) return 0.875;
+  return 0.375;
+}`
+      )
+      .replace(
+        '#include <dithering_fragment>',
+        `float bDist = length(vBldgWorldXZ - uFadeCenter);
+float bFade = smoothstep(uFadeStart, uFadeEnd, bDist);
+if (bFade > 0.001) {
+  gl_FragColor.rgb = mix(gl_FragColor.rgb, uHorizonColor, bFade * 0.72);
+  float ditherBand = smoothstep(0.28, 1.0, bFade);
+  if (ditherBand > 0.01 && ditherBand >= lezardeBayer4(gl_FragCoord.xy)) discard;
+}
+#include <dithering_fragment>`
+      );
+  };
   const buildingsMesh = new THREE.Mesh(new THREE.BufferGeometry(), buildingsMaterial);
   buildingsMesh.castShadow = true;
   buildingsMesh.receiveShadow = true;
@@ -1175,18 +1282,61 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
   buildingsMesh.frustumCulled = false;
   scene.add(buildingsMesh);
 
-  // Single merged architectural edge lines (rooflines, spire ridges, sharp corners)
+  // Architectural edge lines (world-space circular fade before the building horizon)
   const edgesMaterial = new THREE.LineBasicMaterial({
     color: 0x4a3f33,
     transparent: true,
     opacity: 0.16,
     depthWrite: false,
   });
+  edgesMaterial.onBeforeCompile = (shader) => {
+    shader.uniforms.uFadeCenter = fadeUniforms.uFadeCenter;
+    shader.uniforms.uEdgeFadeStart = fadeUniforms.uEdgeFadeStart;
+    shader.uniforms.uEdgeFadeEnd = fadeUniforms.uEdgeFadeEnd;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 vEdgeWorldXZ;')
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\nvec4 ewPos = modelMatrix * vec4(transformed, 1.0);\nvEdgeWorldXZ = ewPos.xz;'
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        '#include <common>\nuniform vec2 uFadeCenter;\nuniform float uEdgeFadeStart;\nuniform float uEdgeFadeEnd;\nvarying vec2 vEdgeWorldXZ;'
+      )
+      .replace(
+        '#include <fog_fragment>',
+        'float eDist = length(vEdgeWorldXZ - uFadeCenter);\nfloat eFade = 1.0 - smoothstep(uEdgeFadeStart, uEdgeFadeEnd, eDist);\ngl_FragColor.a *= eFade;\n#include <fog_fragment>'
+      );
+  };
   const edgesMesh = new THREE.LineSegments(new THREE.BufferGeometry(), edgesMaterial);
   edgesMesh.visible = false;
   edgesMesh.renderOrder = 3;
   edgesMesh.frustumCulled = false;
   scene.add(edgesMesh);
+
+  // Incremental z=15 per-tile GPU mesh pool (avoids full unload/reload when shifting start point!)
+  interface TileGpuEntry {
+    key: string;
+    group: THREE.Group;
+    mesh: THREE.Mesh;
+    edges: THREE.LineSegments;
+    centerX: number;
+    centerZ: number;
+    addedAt: number;
+    revealDelayMs: number;
+    revealed: boolean;
+    inRenderRange: boolean;
+    hasGeom: boolean;
+  }
+  const TILE_REVEAL_MS = 340;
+  const tilesGroup = new THREE.Group();
+  scene.add(tilesGroup);
+  const tilePool = new Map<string, TileGpuEntry>();
+  let baseTilePoolSize = 48;
+  let maxTilePoolSize = 48;
+  let activeCircleRadius = 1650;
+  let animatingReveal = false;
 
   // Mutable state
   let mapRef: maplibregl.Map | null = null;
@@ -1196,21 +1346,230 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
   let activeGl: WebGLRenderingContext | null = null;
   let activePrevDepthRange: Float32Array | null = null;
 
-  // Hook Three.js native shadow pass so shadow depth writes use [0, 1] depthRange
-  // (matching shadowCoord.z without MapLibre's depthRangeFor3D offset) while the
-  // main 3D scene pass immediately restores MapLibre's depthRange.
-  buildingsMesh.onBeforeShadow = () => {
+  const onBeforeShadowHook = (): void => {
     if (activeGl) {
       activeGl.depthMask(true);
       activeGl.clearDepth(1.0);
       activeGl.depthRange(0, 1);
     }
   };
-  buildingsMesh.onAfterShadow = () => {
+  const onAfterShadowHook = (): void => {
     if (activeGl && activePrevDepthRange) {
       activeGl.depthRange(activePrevDepthRange[0], activePrevDepthRange[1]);
     }
   };
+  buildingsMesh.onBeforeShadow = onBeforeShadowHook;
+  buildingsMesh.onAfterShadow = onAfterShadowHook;
+
+  function disposeTilePool(): void {
+    for (const entry of tilePool.values()) {
+      tilesGroup.remove(entry.group);
+      entry.mesh.geometry.dispose();
+      entry.edges.geometry.dispose();
+    }
+    tilePool.clear();
+  }
+
+  function evictFarthestTilesIfNeeded(): void {
+    while (tilePool.size > maxTilePoolSize) {
+      let farthestKey: string | null = null;
+      let farthestDistSq = -1;
+      for (const [k, entry] of tilePool.entries()) {
+        const dx = entry.centerX - focusX;
+        const dz = entry.centerZ - focusZ;
+        const d2 = dx * dx + dz * dz;
+        if (d2 > farthestDistSq) {
+          farthestDistSq = d2;
+          farthestKey = k;
+        }
+      }
+      if (!farthestKey) break;
+      const entry = tilePool.get(farthestKey);
+      if (entry) {
+        tilesGroup.remove(entry.group);
+        entry.mesh.geometry.dispose();
+        entry.edges.geometry.dispose();
+        tilePool.delete(farthestKey);
+      }
+    }
+  }
+
+  function syncTileVisibilityAndShadows(): void {
+    const renderLimit = activeCircleRadius + 680;
+    const shadowLimit = shadowHalfSpan + 520;
+    for (const entry of tilePool.values()) {
+      if (!entry.hasGeom) continue;
+      const dist = Math.hypot(entry.centerX - focusX, entry.centerZ - focusZ);
+      entry.inRenderRange = dist <= renderLimit;
+      entry.mesh.castShadow = dist <= shadowLimit;
+      if (entry.revealed) {
+        entry.mesh.visible = entry.inRenderRange;
+        entry.edges.visible = entry.inRenderRange;
+      } else if (!entry.inRenderRange) {
+        entry.mesh.visible = false;
+        entry.edges.visible = false;
+      }
+    }
+  }
+
+  function applyFocusFraming(cx: number, cz: number, circleR: number): void {
+    focusX = cx;
+    focusZ = cz;
+    activeCircleRadius = circleR;
+
+    fadeUniforms.uFadeCenter.value.set(focusX, focusZ);
+    fadeUniforms.uFadeStart.value = Math.max(500, circleR * 0.72);
+    fadeUniforms.uFadeEnd.value = Math.max(650, circleR * 0.99);
+    fadeUniforms.uEdgeFadeStart.value = Math.max(400, circleR * 0.5);
+    fadeUniforms.uEdgeFadeEnd.value = Math.max(550, circleR * 0.78);
+
+    shadowHalfSpan = Math.min(1480, Math.max(1050, circleR * 0.78));
+    // Fade ground shadows smoothly to 0 BEFORE reaching the orthographic shadow frustum OR the building rim
+    const shadowOuter = Math.min(shadowHalfSpan * 0.92, circleR * 0.9);
+    fadeUniforms.uShadowFadeStart.value = shadowOuter * 0.58;
+    fadeUniforms.uShadowFadeEnd.value = shadowOuter;
+
+    sunLight.shadow.camera.left = -shadowHalfSpan;
+    sunLight.shadow.camera.right = shadowHalfSpan;
+    sunLight.shadow.camera.top = shadowHalfSpan;
+    sunLight.shadow.camera.bottom = -shadowHalfSpan;
+    sunLight.shadow.camera.updateProjectionMatrix();
+
+    const groundExtent = shadowHalfSpan * 2.4;
+    shadowPlane.position.set(focusX, 0.06, focusZ);
+    shadowPlane.scale.set(groundExtent, 1, groundExtent);
+    shadowPlane.visible = hasBuildings && shadowsWanted && shadowPlaneMaterial.opacity > 0.01;
+
+    veilMesh.position.set(focusX, 0.02, focusZ);
+    syncTileVisibilityAndShadows();
+    updateSunRigPosition();
+  }
+
+  function setFocusArea(center: LatLon, radiusMeters: number): void {
+    // Only reset the scene anchor & tile pool if jumping to a distant city (> 15 km away)
+    const distFromAnchor = hasOrigin
+      ? Math.hypot(
+          (center.lon - anchorLon) * anchorMetersPerDegLon,
+          (center.lat - anchorLat) * ANCHOR_METERS_PER_DEG_LAT
+        )
+      : Infinity;
+
+    if (!hasOrigin || distFromAnchor > 15_000) {
+      disposeTilePool();
+      disposeShadowCache();
+      updateModelMatrixFromOrigin(center.lat, center.lon);
+      hasBuildings = buildingsMesh.visible;
+    }
+
+    const [cx, cz] = geoToSceneXZ(center.lat, center.lon);
+    const movedFocus = Math.hypot(cx - focusX, cz - focusZ);
+    if (movedFocus > 35 || Math.abs(radiusMeters - fadeUniforms.uFadeEnd.value / 0.99) > 40) {
+      // Shadow maps are centered on focusX/focusZ -> invalidate cached shadow targets on significant shift
+      disposeShadowCache();
+    }
+
+    // Scale tile pool cap with latitude so high-latitude cities (London, Stockholm, Oslo) never thrash outer tiles
+    const tileSideMeters = Math.max(250, 1222.992 * Math.max(0.12, Math.cos((center.lat * Math.PI) / 180)));
+    const neededTileEstimate = Math.ceil((Math.PI * (radiusMeters + tileSideMeters * 0.72) ** 2) / (tileSideMeters * tileSideMeters));
+    maxTilePoolSize = Math.max(baseTilePoolSize, neededTileEstimate + 14);
+
+    applyFocusFraming(cx, cz, radiusMeters);
+    evictFarthestTilesIfNeeded();
+
+    if (currentEnv) {
+      applyEnvironment(currentEnv);
+    } else {
+      mapRef?.triggerRepaint();
+    }
+  }
+
+  function upsertTile(pack: BuildingsTilePack): void {
+    if (!hasOrigin) {
+      updateModelMatrixFromOrigin(pack.origin.lat, pack.origin.lon);
+    }
+    if (tilePool.has(pack.tileKey)) {
+      return;
+    }
+
+    // Hide legacy monolithic mesh when streaming per-tile meshes
+    if (buildingsMesh.visible) {
+      buildingsMesh.visible = false;
+      edgesMesh.visible = false;
+    }
+
+    const [dx, dz] = geoToSceneXZ(pack.origin.lat, pack.origin.lon);
+    // Ignore stale tile belonging to a previous city far from current anchor
+    if (Math.hypot(dx, dz) > 25_000) return;
+
+    const merged = buildMergedBuildingsGeometry(pack);
+    const hasGeom = Boolean(merged);
+    const distFromFocus = Math.hypot(dx - focusX, dz - focusZ);
+    const inRenderRange = distFromFocus <= activeCircleRadius + 680;
+    const inShadowRange = distFromFocus <= shadowHalfSpan + 520;
+    // Gentle center-outward stagger so inner tiles bloom first and outer rings follow organically
+    const revealDelayMs = hasGeom ? Math.min(180, Math.round((distFromFocus / 1600) * 180)) : 0;
+
+    const group = new THREE.Group();
+    group.position.set(dx, 0, dz);
+    // Start at subtle near-ground height so newly streamed tiles glide upward smoothly instead of popping
+    group.scale.set(1, hasGeom ? 0.01 : 1, 1);
+
+    const mesh = new THREE.Mesh(
+      merged ? merged.meshGeometry : new THREE.BufferGeometry(),
+      buildingsMaterial
+    );
+    mesh.castShadow = hasGeom && inShadowRange;
+    mesh.receiveShadow = hasGeom;
+    mesh.visible = hasGeom && inRenderRange && revealDelayMs === 0;
+    mesh.renderOrder = 2;
+    mesh.frustumCulled = false;
+    mesh.onBeforeShadow = onBeforeShadowHook;
+    mesh.onAfterShadow = onAfterShadowHook;
+
+    const edges = new THREE.LineSegments(
+      merged ? merged.edgeGeometry : new THREE.BufferGeometry(),
+      edgesMaterial
+    );
+    edges.visible = false;
+    edges.renderOrder = 3;
+    edges.frustumCulled = false;
+
+    group.add(mesh);
+    group.add(edges);
+    tilesGroup.add(group);
+
+    tilePool.set(pack.tileKey, {
+      key: pack.tileKey,
+      group,
+      mesh,
+      edges,
+      centerX: dx,
+      centerZ: dz,
+      addedAt: performance.now(),
+      revealDelayMs,
+      revealed: !hasGeom,
+      inRenderRange,
+      hasGeom,
+    });
+    evictFarthestTilesIfNeeded();
+
+    // Empty water/park tiles require no shadow invalidation or repaint
+    if (!hasGeom) {
+      return;
+    }
+
+    animatingReveal = true;
+    hasBuildings = true;
+    shadowPlane.visible = shadowsWanted && shadowPlaneMaterial.opacity > 0.01;
+
+    // Defer full shadow-cache rebake until the post-reveal pass at full building height
+    // (if shadows haven't been rendered yet at all, trigger one initial pass so ground isn't bare)
+    if (sunLight.shadow.map === null && currentEnv) {
+      applyEnvironment(currentEnv);
+    } else {
+      mapRef?.triggerRepaint();
+    }
+  }
 
   // GPU Shadow-Map LRU Cache (keyed by quantized sun direction for the current building pack)
   const shadowCache = new Map<string, ShadowCacheEntry>();
@@ -1446,6 +1805,12 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
     veilMaterial.opacity = veilOpacity;
     veilMesh.visible = veilOpacity > 0.005;
 
+    // Harmonize horizon fade tint with time of day & weather (warm limestone day -> cool slate night)
+    fadeUniforms.uHorizonColor.value
+      .setHex(0xf6f1e7)
+      .lerp(tmpSkyColor, skyCondition === 'night' ? 0.55 : 0.18)
+      .lerp(VEIL_NIGHT_COLOR, nightFactor * 0.65);
+
     updateSunRigPosition();
 
     if (!nextCastShadow || !hasBuildings) {
@@ -1545,29 +1910,18 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
     buildingsMesh.visible = true;
     edgesMesh.visible = true;
 
-    const { bounds } = pack;
-    focusX = (bounds.minX + bounds.maxX) * 0.5;
-    focusZ = -((bounds.minY + bounds.maxY) * 0.5);
+    if (pack.origin) {
+      updateModelMatrixFromOrigin(pack.origin.lat, pack.origin.lon);
+    }
 
+    const { bounds } = pack;
+    const cx = (bounds.minX + bounds.maxX) * 0.5;
+    const cz = -((bounds.minY + bounds.maxY) * 0.5);
     const spanX = bounds.maxX - bounds.minX;
     const spanY = bounds.maxY - bounds.minY;
-    shadowHalfSpan = Math.min(1250, Math.max(950, Math.max(spanX, spanY) * 0.56));
+    const circleR = pack.radius ?? Math.max(spanX, spanY) * 0.5;
 
-    // Tightly frame the loaded building pack with the orthographic shadow camera
-    sunLight.shadow.camera.left = -shadowHalfSpan;
-    sunLight.shadow.camera.right = shadowHalfSpan;
-    sunLight.shadow.camera.top = shadowHalfSpan;
-    sunLight.shadow.camera.bottom = -shadowHalfSpan;
-    sunLight.shadow.camera.updateProjectionMatrix();
-
-    const groundExtent = shadowHalfSpan * 2.6;
-    shadowPlane.position.set(focusX, 0.06, focusZ);
-    shadowPlane.scale.set(groundExtent, 1, groundExtent);
-    shadowPlane.visible = shadowsWanted && shadowPlaneMaterial.opacity > 0.01;
-
-    veilMesh.position.set(focusX, 0.02, focusZ);
-
-    updateSunRigPosition();
+    applyFocusFraming(cx, cz, circleR);
     lastShadowRenderTime = 0;
 
     if (currentEnv) {
@@ -1609,10 +1963,13 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
       if (isCoarse || maxTex < 2048) {
         shadowMapSize = SHADOW_MAP_SIZE_MOBILE;
         maxShadowCacheEntries = SHADOW_CACHE_MAX_MOBILE;
+        baseTilePoolSize = 36;
       } else {
         shadowMapSize = SHADOW_MAP_SIZE_DESKTOP;
         maxShadowCacheEntries = SHADOW_CACHE_MAX_DESKTOP;
+        baseTilePoolSize = 48;
       }
+      maxTilePoolSize = Math.max(maxTilePoolSize, baseTilePoolSize);
 
       disposeShadowCache();
       sunLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
@@ -1625,7 +1982,8 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
     },
 
     render(gl, matrixOrOptions) {
-      if (!renderer || isContextLost || gl.isContextLost()) return;
+      if (!renderer || !hasOrigin || isContextLost || gl.isContextLost()) return;
+      if (mapRef && mapRef.getZoom() < 12.2) return;
 
       const rawMatrix = extractProjectionMatrix(matrixOrOptions as MapLibreRenderArg);
       if (!rawMatrix) return;
@@ -1633,11 +1991,49 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
       mapMatrix.fromArray(rawMatrix);
       camera.projectionMatrix.copy(mapMatrix).multiply(modelMatrix);
 
+      // Animate smooth center-outward ease-out bloom of newly arrived z=15 tiles (no hard chunk pop!)
+      let stillAnimating = false;
+      if (animatingReveal) {
+        const nowPerf = performance.now();
+        for (const entry of tilePool.values()) {
+          if (!entry.hasGeom || entry.revealed) continue;
+          const elapsed = nowPerf - entry.addedAt - entry.revealDelayMs;
+          if (elapsed <= 0) {
+            entry.mesh.visible = false;
+            entry.edges.visible = false;
+            stillAnimating = true;
+            continue;
+          }
+          const rawT = Math.min(1, elapsed / TILE_REVEAL_MS);
+          const eased = 1 - (1 - rawT) * (1 - rawT) * (1 - rawT);
+          entry.group.scale.y = 0.01 + 0.99 * eased;
+          entry.mesh.visible = entry.inRenderRange;
+          if (rawT >= 0.35) {
+            entry.edges.visible = entry.inRenderRange;
+          }
+          if (rawT < 1) {
+            stillAnimating = true;
+          } else {
+            entry.group.scale.y = 1;
+            entry.revealed = true;
+            entry.mesh.visible = entry.inRenderRange;
+            entry.edges.visible = entry.inRenderRange;
+          }
+        }
+        animatingReveal = stillAnimating;
+        // Once all revealing tiles reach full height (scale.y === 1), rebake shadow map cleanly at full height
+        if (!stillAnimating && shadowsWanted && hasBuildings) {
+          disposeShadowCache();
+          pendingShadowPass = true;
+        }
+      }
+
       // Save MapLibre GL state before handing control to Three.js
       const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
       const prevViewport = gl.getParameter(gl.VIEWPORT) as Int32Array;
       const prevDepthRange = gl.getParameter(gl.DEPTH_RANGE) as Float32Array;
       const prevScissorTest = gl.isEnabled(gl.SCISSOR_TEST);
+      const prevPolygonOffset = gl.isEnabled(gl.POLYGON_OFFSET_FILL);
 
       renderer.resetState();
 
@@ -1718,6 +2114,15 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
       } else {
         gl.disable(gl.SCISSOR_TEST);
       }
+      if (prevPolygonOffset) {
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+      } else {
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+      }
+
+      if (stillAnimating) {
+        mapRef?.triggerRepaint();
+      }
     },
 
     onRemove() {
@@ -1728,6 +2133,7 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
       disposeShadowCache();
 
       try {
+        disposeTilePool();
         buildingsMesh.geometry.dispose();
         buildingsMaterial.dispose();
         edgesMesh.geometry.dispose();
@@ -1747,6 +2153,18 @@ export function createWebGLSunLayer(meta: DatasetMeta): WebGLSunLayer {
 
     setBuildings(pack) {
       applyBuildings(pack);
+    },
+
+    setFocusArea(center, radiusMeters) {
+      setFocusArea(center, radiusMeters);
+    },
+
+    upsertTile(pack) {
+      upsertTile(pack);
+    },
+
+    hasTile(tileKey) {
+      return tilePool.has(tileKey);
     },
 
     setEnvironment(params) {

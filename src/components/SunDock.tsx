@@ -11,6 +11,7 @@ interface SunDockProps {
   weatherSlot: WeatherHourSlot | undefined;
   skyCondition: SkyCondition;
   hasDirectSun: boolean;
+  timezoneLabel?: string;
   onSelectMinutes: (mins: number, immediate?: boolean) => void;
   className?: string;
 }
@@ -43,6 +44,7 @@ export function SunDock({
   weatherSlot,
   skyCondition,
   hasDirectSun,
+  timezoneLabel,
   onSelectMinutes,
   className = '',
 }: SunDockProps) {
@@ -97,6 +99,15 @@ export function SunDock({
           <span className="shrink-0 text-[13px] font-bold tabular-nums text-[#1F1B16]">
             {formatMinutes(minutesOfDay)}
           </span>
+
+          {timezoneLabel && (
+            <span
+              title="Heure locale de la ville affichée"
+              className="hidden shrink-0 text-[10px] font-semibold text-[#5C544B] sm:inline"
+            >
+              {timezoneLabel}
+            </span>
+          )}
 
           <span
             className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap ${
@@ -181,6 +192,8 @@ export function SunDock({
             </div>
 
             <Slider.Thumb
+              aria-label="Heure de la balade"
+              aria-valuetext={formatMinutes(clampedMinutes)}
               className={`h-5 w-5 rounded-full border-[3px] border-white shadow-md ring-1 ring-[#1F1B16]/15 transition-transform hover:scale-110 active:scale-110 focus-visible:outline-3 focus-visible:outline-offset-2 ${
                 hasDirectSun
                   ? 'bg-[#E8921A] focus-visible:outline-[#E8921A]'

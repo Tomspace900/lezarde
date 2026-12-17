@@ -7,6 +7,7 @@ import {
   ArrowsClockwise,
   ArrowsDownUp,
   CaretDown,
+  Flag,
   GpsFix,
   MapPin,
   Path,
@@ -50,6 +51,7 @@ interface FilterChipsBarProps {
   onDestInputChange: (val: string) => void;
   onSelectDest: (item: GeocodeResult) => void;
   onClearDest: () => void;
+  onExitPointToPoint: () => void;
   onSwapEndpoints: () => void;
   onDurationChange: (min: number) => void;
   onStopChange: (stop: StopCategory) => void;
@@ -74,6 +76,7 @@ export function FilterChipsBar({
   onDestInputChange,
   onSelectDest,
   onClearDest,
+  onExitPointToPoint,
   onSwapEndpoints,
   onDurationChange,
   onStopChange,
@@ -88,7 +91,7 @@ export function FilterChipsBar({
   const isLocOpen = locationOpen !== undefined ? locationOpen : internalLocOpen;
   const setLocOpen = onLocationOpenChange ?? setInternalLocOpen;
 
-  const shortStart = isStartGps ? 'Votre position' : shortenAddress(start.label);
+  const shortStart = isStartGps ? 'Ma position' : shortenAddress(start.label);
   const shortDest = destination ? shortenAddress(destination.label) : null;
 
   const locationChipText =
@@ -96,7 +99,7 @@ export function FilterChipsBar({
       ? shortStart
       : shortDest
         ? `${shortStart} → ${shortDest}`
-        : 'A → Choisir B';
+        : 'Choisir une arrivée';
 
   const activeStopOption = STOP_OPTIONS.find((s) => s.id === stopType) ?? null;
 
@@ -107,16 +110,30 @@ export function FilterChipsBar({
 
   const needsDestHighlight = mode === 'point-to-point' && !destination;
 
-  const locationChipIcon = isStartGps ? (
+  const locationChipIcon = needsDestHighlight ? (
+    <Flag weight="fill" size={15} className="shrink-0 text-[#E8921A]" aria-hidden="true" />
+  ) : isStartGps ? (
     <GpsFix weight="fill" size={15} className="shrink-0 text-[#2563EB]" aria-hidden="true" />
   ) : (
-    <MapPin
-      weight="duotone"
-      size={15}
-      className={`shrink-0 ${needsDestHighlight ? 'text-[#9A5508]' : 'text-[#1F1B16]'}`}
-      aria-hidden="true"
-    />
+    <MapPin weight="fill" size={15} className="shrink-0 text-[#1F1B16]" aria-hidden="true" />
   );
+
+  const handleLocationOpenChange = (nextOpen: boolean) => {
+    setLocOpen(nextOpen);
+    if (!nextOpen) {
+      if (isStartGps) {
+        if (startInput.length > 0) onStartInputChange('');
+      } else if (startInput.trim() !== start.label) {
+        onStartInputChange(start.label);
+      }
+      const committedDest = destination?.label ?? '';
+      if (destInput.trim() !== committedDest) {
+        onDestInputChange(committedDest);
+      }
+    }
+  };
+
+  const hasActiveDestination = mode === 'point-to-point' && destination !== null;
 
   return (
     <div
@@ -125,19 +142,43 @@ export function FilterChipsBar({
       aria-label="Paramètres de la balade"
     >
       {/* Chip 1 — Départ / Trajet */}
-      <Popover.Root open={isLocOpen} onOpenChange={setLocOpen}>
-        <Popover.Trigger
-          className={`inline-flex min-h-8.5 min-w-0 max-w-full shrink cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold transition ${
-            needsDestHighlight
-              ? 'border-[#E8921A] bg-[#FEF3C7] text-[#9A5508] shadow-xs'
-              : baseChipClass
-          }`}
-          aria-label="Choisir le départ, la destination ou le mode de trajet"
-        >
-          {locationChipIcon}
-          <span className="truncate">{locationChipText}</span>
-          <CaretDown weight="bold" size={13} className="shrink-0 opacity-60" aria-hidden="true" />
-        </Popover.Trigger>
+      <Popover.Root open={isLocOpen} onOpenChange={handleLocationOpenChange}>
+        {hasActiveDestination ? (
+          <div
+            className={`inline-flex min-h-8.5 min-w-0 max-w-full shrink items-center overflow-hidden rounded-full border text-xs font-semibold transition ${baseChipClass}`}
+          >
+            <Popover.Trigger
+              className="inline-flex min-h-8.5 min-w-0 flex-1 cursor-pointer items-center gap-1.5 pr-1.5 pl-2.5 transition hover:bg-[#1F1B16]/4"
+              aria-label="Modifier le départ ou l’arrivée"
+            >
+              {locationChipIcon}
+              <span className="truncate">{locationChipText}</span>
+              <CaretDown weight="bold" size={13} className="shrink-0 opacity-60" aria-hidden="true" />
+            </Popover.Trigger>
+            <button
+              type="button"
+              onClick={onExitPointToPoint}
+              aria-label="Retirer l’arrivée et revenir en boucle"
+              title="Retirer l’arrivée"
+              className="inline-flex min-h-8.5 w-7 shrink-0 cursor-pointer items-center justify-center border-l border-[#1F1B16]/12 text-[#5C544B] transition hover:bg-[#F3ECE0] hover:text-[#1F1B16]"
+            >
+              <X weight="bold" size={13} aria-hidden="true" />
+            </button>
+          </div>
+        ) : (
+          <Popover.Trigger
+            className={`inline-flex min-h-8.5 min-w-0 max-w-full shrink cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold transition ${
+              needsDestHighlight
+                ? 'border-[#E8921A] bg-[#FEF3C7] text-[#9A5508] shadow-xs'
+                : baseChipClass
+            }`}
+            aria-label="Choisir le départ, la destination ou le mode de trajet"
+          >
+            {locationChipIcon}
+            <span className="truncate">{locationChipText}</span>
+            <CaretDown weight="bold" size={13} className="shrink-0 opacity-60" aria-hidden="true" />
+          </Popover.Trigger>
+        )}
 
         <Popover.Portal>
           <Popover.Positioner
@@ -169,7 +210,7 @@ export function FilterChipsBar({
                       value="point-to-point"
                       className="inline-flex min-h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-semibold text-[#5C544B] transition hover:text-[#1F1B16] data-[active]:bg-white data-[active]:text-[#1F1B16] data-[active]:shadow-xs"
                     >
-                      <Path weight="duotone" size={16} aria-hidden="true" />
+                      <Path weight="bold" size={15} aria-hidden="true" />
                       Point A → B
                     </Tabs.Tab>
                   </Tabs.List>
@@ -181,11 +222,18 @@ export function FilterChipsBar({
                     <div className="min-w-0 flex-1">
                       <AddressInput
                         id={`start-address-${variant}`}
-                        badge={mode === 'point-to-point' ? 'A' : '●'}
-                        badgeColorClass="bg-[#1F1B16] text-[#FAF6EE]"
+                        leadingIcon="start"
+                        showRoleIconWhenFocused={mode === 'point-to-point'}
+                        isGpsActive={isStartGps}
                         value={startInput}
                         committedLabel={start.label}
-                        placeholder="D’où tu pars ?"
+                        placeholder={
+                          mode === 'point-to-point'
+                            ? 'Départ (adresse ou ma position)…'
+                            : 'Ville, adresse ou lieu…'
+                        }
+                        biasLat={start.lat}
+                        biasLon={start.lon}
                         onChange={onStartInputChange}
                         onSelect={(item) => {
                           onSelectStart(item);
@@ -203,7 +251,7 @@ export function FilterChipsBar({
                         type="button"
                         onClick={onSwapEndpoints}
                         aria-label="Inverser départ et destination"
-                        title="Inverser A et B"
+                        title="Inverser départ et destination"
                         className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-[#1F1B16]/12 bg-white text-[#5C544B] transition hover:bg-[#F3ECE0] hover:text-[#1F1B16]"
                       >
                         <ArrowsDownUp weight="bold" size={16} aria-hidden="true" />
@@ -214,11 +262,14 @@ export function FilterChipsBar({
                   {mode === 'point-to-point' && (
                     <AddressInput
                       id={`dest-address-${variant}`}
-                      badge="B"
-                      badgeColorClass="bg-[#E8921A] text-white"
+                      leadingIcon="dest"
+                      showRoleIconWhenFocused
                       value={destInput}
                       committedLabel={destination?.label ?? ''}
-                      placeholder="Où tu veux aller ? (ou clic carte)"
+                      placeholder="Arrivée (adresse ou clic carte)…"
+                      biasLat={start.lat}
+                      biasLon={start.lon}
+                      autoFocus={!destination}
                       onChange={onDestInputChange}
                       onSelect={(item) => {
                         onSelectDest(item);

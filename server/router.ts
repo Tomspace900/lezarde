@@ -6,8 +6,8 @@ import type {
   SolarWeatherState,
   StopCategory,
   SunPosition,
-} from '../shared/types.ts';
-import type { ShadowEngine } from './shadows.ts';
+} from '../shared/types.js';
+import type { ShadowEngine } from './shadows.js';
 
 export interface RawWay {
   id: number;
@@ -214,7 +214,7 @@ class MinHeap {
   }
 }
 
-export class BordeauxRouter {
+export class WalkRouter {
   readonly meta: DatasetMeta;
   private readonly shadowEngine: ShadowEngine;
   private readonly spots: RawSpot[] = [];
@@ -459,26 +459,25 @@ export class BordeauxRouter {
     let isPlazaEdge = false;
     const lname = (name ?? '').toLowerCase();
 
+    const waterfrontPattern =
+      /^(quai |berges |promenade |esplanade |passeio |ribeira |lungomare |malecón |paseo marítimo )|\b(waterfront|embankment|riverside|seafront|lakeside|front de mer|corniche)\b/i;
+
     if (
-      (lname.startsWith('quai ') ||
-        lname.includes('promenade des quais') ||
-        lname.includes("miroir d'eau") ||
-        lname.includes('parc aux angéliques')) &&
+      waterfrontPattern.test(lname) &&
       hw !== 'primary' &&
       hw !== 'secondary' &&
       hw !== 'tertiary'
     ) {
       score = Math.max(score, 0.98);
       isWaterfront = true;
-      spotTag = name || 'Quais de la Garonne';
+      spotTag = name || 'Bord de l’eau';
     }
 
+    const plazaOrParkPattern =
+      /^(place |esplanade |square |jardin |parc |plaza |praça |praca |piazza |platz |parque |jardim |giardino |park |garden )/i;
+
     if (
-      (lname.startsWith('place ') ||
-        lname.startsWith('esplanade ') ||
-        lname.startsWith('square ') ||
-        lname.startsWith('jardin ') ||
-        lname.startsWith('parc ')) &&
+      plazaOrParkPattern.test(lname) &&
       hw !== 'primary' &&
       hw !== 'secondary'
     ) {
@@ -513,40 +512,9 @@ export class BordeauxRouter {
   }
 
   private anchorSpots(): AnchoredSpot[] {
-    const curated: Omit<RawSpot, 'xy'>[] = [
-      { id: 'cur-stmichel', name: 'Place Saint-Michel', type: 'plaza', lat: 44.8344, lon: -0.5653, radius: 55 },
-      { id: 'cur-victoire', name: 'Place de la Victoire', type: 'plaza', lat: 44.8307, lon: -0.5727, radius: 50 },
-      { id: 'cur-meynard', name: 'Place Meynard', type: 'plaza', lat: 44.8342, lon: -0.5662, radius: 40 },
-      { id: 'cur-quais-salinieres', name: 'Quai des Salinières', type: 'quai', lat: 44.8364, lon: -0.5653, radius: 60 },
-      { id: 'cur-quais-monnaie', name: 'Quai de la Monnaie', type: 'quai', lat: 44.8342, lon: -0.5621, radius: 60 },
-      { id: 'cur-quais-stecroix', name: 'Quai Sainte-Croix', type: 'quai', lat: 44.8313, lon: -0.5582, radius: 60 },
-      { id: 'cur-bourse', name: 'Place de la Bourse & Miroir d’Eau', type: 'plaza', lat: 44.8414, lon: -0.5698, radius: 65 },
-      { id: 'cur-parlement', name: 'Place du Parlement', type: 'plaza', lat: 44.8404, lon: -0.5721, radius: 38 },
-      { id: 'cur-camille', name: 'Place Camille Jullian', type: 'plaza', lat: 44.8386, lon: -0.5724, radius: 35 },
-      { id: 'cur-lafargue', name: 'Place Fernand Lafargue', type: 'plaza', lat: 44.8362, lon: -0.5718, radius: 32 },
-      { id: 'cur-stecroix', name: 'Square Dom Bedos', type: 'park', lat: 44.8313, lon: -0.5608, radius: 55 },
-      { id: 'cur-peyberland', name: 'Place Pey-Berland', type: 'plaza', lat: 44.8378, lon: -0.5774, radius: 55 },
-      { id: 'cur-quinconces', name: 'Esplanade des Quinconces', type: 'plaza', lat: 44.8453, lon: -0.5738, radius: 90 },
-      { id: 'cur-capucins', name: 'Place des Capucins', type: 'plaza', lat: 44.8309, lon: -0.5679, radius: 35 },
-      { id: 'cur-stprojet', name: 'Place Saint-Projet', type: 'plaza', lat: 44.8383, lon: -0.5742, radius: 28 },
-      { id: 'cur-palais', name: 'Place du Palais', type: 'plaza', lat: 44.8383, lon: -0.5693, radius: 34 },
-      { id: 'cur-birhakeim', name: 'Place Bir-Hakeim', type: 'plaza', lat: 44.8367, lon: -0.5656, radius: 40 },
-      { id: 'cur-jardinpublic', name: 'Jardin Public', type: 'park', lat: 44.8485, lon: -0.5784, radius: 130 },
-      { id: 'cur-chartrons', name: 'Place du Marché des Chartrons', type: 'plaza', lat: 44.8517, lon: -0.5715, radius: 48 },
-      { id: 'cur-quai-chartrons', name: 'Quai des Chartrons', type: 'quai', lat: 44.8528, lon: -0.5653, radius: 65 },
-      { id: 'cur-picard', name: 'Place Picard', type: 'plaza', lat: 44.8555, lon: -0.5698, radius: 40 },
-      { id: 'cur-bassins', name: 'Bassins à Flot', type: 'quai', lat: 44.8632, lon: -0.5565, radius: 75 },
-      { id: 'cur-stseurin', name: 'Place des Martyrs de la Résistance', type: 'plaza', lat: 44.8427, lon: -0.5858, radius: 42 },
-      { id: 'cur-stalingrad', name: 'Place Stalingrad', type: 'plaza', lat: 44.8405, lon: -0.5597, radius: 55 },
-      { id: 'cur-botanique', name: 'Jardin Botanique', type: 'park', lat: 44.846, lon: -0.5596, radius: 90 },
-      { id: 'cur-angeliques', name: 'Parc aux Angéliques', type: 'park', lat: 44.8492, lon: -0.5578, radius: 95 },
-      { id: 'cur-darwin', name: 'Darwin & Quai des Queyries', type: 'quai', lat: 44.8498, lon: -0.5608, radius: 60 },
-    ];
-
-    const all: RawSpot[] = [
-      ...curated.map((s) => ({ ...s, xy: this.toLocal(s.lon, s.lat), curated: true })),
-      ...this.spots.filter((s) => s.name && s.radius >= 20 && !/^cour /i.test(s.name)),
-    ];
+    const all: RawSpot[] = this.spots
+      .filter((s) => s.name && s.radius >= 18 && !/^cour /i.test(s.name))
+      .sort((a, b) => b.radius - a.radius);
 
     const seen = new Set<string>();
     const result: AnchoredSpot[] = [];
@@ -760,7 +728,7 @@ export class BordeauxRouter {
 
     if (startIdx === -1) {
       return {
-        error: 'Point de départ hors de la zone Bordeaux couverte.',
+        error: 'Aucun réseau piéton trouvé autour de ce point de départ.',
         elapsedMs: Math.round(performance.now() - t0),
         start: { lon: startLon, lat: startLat },
         targetDist: 0,
@@ -1383,7 +1351,7 @@ export class BordeauxRouter {
 
     if (startIdx === -1 || endIdx === -1) {
       return {
-        error: 'Départ ou destination hors de la zone Bordeaux couverte.',
+        error: 'Aucun chemin piéton connecté trouvé entre ce départ et cette destination.',
         elapsedMs: Math.round(performance.now() - t0),
         start: { lon: startLon, lat: startLat },
         destination: { lon: endLon, lat: endLat },
@@ -1796,14 +1764,30 @@ export class BordeauxRouter {
 function shortenSpotName(name: string): string {
   return name
     .replace(/^Place du Marché des /i, '')
-    .replace(/^Place des Martyrs de la /i, 'Saint-Seurin / ')
     .replace(/^Place de la /i, '')
+    .replace(/^Place de l['’]/i, '')
     .replace(/^Place des /i, '')
     .replace(/^Place du /i, '')
+    .replace(/^Place de /i, '')
     .replace(/^Place /i, '')
     .replace(/^Esplanade des /i, '')
-    .replace(/ & Miroir d’Eau/i, '')
-    .replace(/ & Quai des Queyries/i, '');
+    .replace(/^Esplanade de la /i, '')
+    .replace(/^Praça dos /i, '')
+    .replace(/^Praça das /i, '')
+    .replace(/^Praça do /i, '')
+    .replace(/^Praça da /i, '')
+    .replace(/^Praça de /i, '')
+    .replace(/^Praça /i, '')
+    .replace(/^Plaza de la /i, '')
+    .replace(/^Plaza de los /i, '')
+    .replace(/^Plaza del /i, '')
+    .replace(/^Plaza de /i, '')
+    .replace(/^Plaza /i, '')
+    .replace(/^Piazza della /i, '')
+    .replace(/^Piazza dei /i, '')
+    .replace(/^Piazza del /i, '')
+    .replace(/^Piazza di /i, '')
+    .replace(/^Piazza /i, '');
 }
 
 function polygonArea(pts: [number, number][]): number {

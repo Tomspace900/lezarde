@@ -1,4 +1,4 @@
-import type { SunPosition } from '../shared/types.ts';
+import type { SunPosition } from '../shared/types.js';
 
 const RAD = Math.PI / 180;
 const DAY_MS = 1000 * 60 * 60 * 24;
@@ -41,30 +41,79 @@ export function getSunPosition(date: Date, lat: number, lon: number): SunPositio
   };
 }
 
-function getTimeZoneOffsetMinutes(date: Date, timeZone: string): number {
-  const dtf = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  });
+const dtfCache = new Map<string, Intl.DateTimeFormat>();
+
+function getDateTimeFormatter(timeZone: string): Intl.DateTimeFormat {
+  const cached = dtfCache.get(timeZone);
+  if (cached) return cached;
+  let fmt: Intl.DateTimeFormat;
+  try {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+  } catch {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'UTC',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+  }
+  if (dtfCache.size > 64) {
+    const first = dtfCache.keys().next().value;
+    if (first) dtfCache.delete(first);
+  }
+  dtfCache.set(timeZone, fmt);
+  return fmt;
+}
+
+export function getTimeZoneOffsetMinutes(date: Date, timeZone: string): number {
+  const dtf = getDateTimeFormatter(timeZone);
   const parts = Object.fromEntries(dtf.formatToParts(date).map((p) => [p.type, p.value]));
   const asUtc = Date.UTC(
     Number(parts.year),
     Number(parts.month) - 1,
     Number(parts.day),
-    Number(parts.hour),
+    Number(parts.hour) % 24,
     Number(parts.minute),
     Number(parts.second)
   );
   return Math.round((asUtc - date.getTime()) / 60000);
 }
 
-export function parseParisDateTime(isoLocal: string): Date {
+export function getDateHourInTimeZone(date: Date, timeZone: string): { dateStr: string; hour: number } {
+  const dtf = getDateTimeFormatter(timeZone);
+  const parts = Object.fromEntries(dtf.formatToParts(date).map((p) => [p.type, p.value]));
+  const hour = Number(parts.hour) % 24;
+  return {
+    dateStr: `${parts.year}-${parts.month}-${parts.day}`,
+    hour,
+  };
+}
+
+export function formatLocalNowISO(timeZone: string, now = new Date()): string {
+  const dtf = getDateTimeFormatter(timeZone);
+  const p = Object.fromEntries(dtf.formatToParts(now).map((part) => [part.type, part.value]));
+  const hh = String(Number(p.hour) % 24).padStart(2, '0');
+  return `${p.year}-${p.month}-${p.day}T${hh}:${p.minute}`;
+}
+
+/**
+ * Parses an ISO-like wall-clock string (`YYYY-MM-DDTHH:mm`) in the target IANA time zone.
+ * If the string already contains an explicit offset (`Z` or `+HH:MM`), it is parsed directly.
+ */
+export function parseLocalDateTime(isoLocal: string, timeZone = 'UTC'): Date {
   if (/[zZ]|[+-]\d{2}:\d{2}$/.test(isoLocal)) {
     return new Date(isoLocal);
   }
@@ -72,8 +121,18 @@ export function parseParisDateTime(isoLocal: string): Date {
   if (!m) return new Date(isoLocal);
   const [, Y, Mo, D, H, Mi, S = '00'] = m;
   const guessUtc = Date.UTC(Number(Y), Number(Mo) - 1, Number(D), Number(H), Number(Mi), Number(S));
-  const off1 = getTimeZoneOffsetMinutes(new Date(guessUtc), 'Europe/Paris');
+  const off1 = getTimeZoneOffsetMinutes(new Date(guessUtc), timeZone);
   const adjusted = new Date(guessUtc - off1 * 60000);
-  const off2 = getTimeZoneOffsetMinutes(adjusted, 'Europe/Paris');
+  const off2 = getTimeZoneOffsetMinutes(adjusted, timeZone);
   return new Date(guessUtc - off2 * 60000);
+}
+
+/**
+ * Estimates a rough IANA Etc/GMT timezone from longitude when Open-Meteo is unreachable.
+ */
+export function fallbackTimeZoneFromLon(lon: number): string {
+  const offsetHours = Math.max(-12, Math.min(14, Math.round(lon / 15)));
+  if (offsetHours === 0) return 'UTC';
+  // POSIX Etc/GMT signs are inverted relative to UTC offsets
+  return offsetHours > 0 ? `Etc/GMT-${offsetHours}` : `Etc/GMT+${Math.abs(offsetHours)}`;
 }

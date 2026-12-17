@@ -12,24 +12,23 @@ Project-wide instructions for coding agents working on **Lézarde** (`Ta pause a
 ## 2. Tech Stack & Project Map
 
 - **Frontend**: React 19, strict TypeScript (`strict`, `noUnusedLocals`, `noUnusedParameters`), Tailwind CSS v4 (`@tailwindcss/vite`), Base UI (`@base-ui/react`), Phosphor Icons (`@phosphor-icons/react`), MapLibre GL JS v4, Three.js, `vite-plugin-pwa`.
-- **Backend**: Typed Node ESM server (`tsx`), zero-key public data sources (IGN BD TOPO, OpenStreetMap / Overpass, Open-Meteo, OpenFreeMap).
+- **Backend**: Typed Node ESM server (`tsx`) & Vercel Serverless Functions (`Fluid Compute`), zero-key public data sources (IGN BD TOPO, OpenFreeMap MVT, OpenStreetMap / Overpass, BAN, Photon Komoot, Open-Meteo).
 - **Key paths**:
-  - `src/App.tsx`, `src/components/` — Mobile-first React UI and controls
-  - `src/lib/webglSunEngine.ts` — Custom Three.js WebGL 3D building & GPU shadow layer mounted in MapLibre
+  - `src/App.tsx`, `src/components/` — Mobile-first React UI (`WalkMap.tsx`, `AddressInput.tsx`, `FilterChipsBar.tsx`, `SunDock.tsx`, `RouteDeck.tsx`, `RouteCard.tsx`, `TopHud.tsx`, `MapClickMenu.tsx`)
+  - `src/lib/webglSunEngine.ts`, `src/lib/tileMath.ts` — Custom Three.js WebGL 3D building (`z=15` GPU pool) & GPU shadow layer mounted in MapLibre
   - `src/index.css` — Tailwind v4 `@theme` design tokens and MapLibre DOM marker styles
-  - `server/` — `index.ts` (HTTP/API), `router.ts` (routing), `shadows.ts` (solar shadow engine), `sun.ts` (ephemeris), `weather.ts` (Open-Meteo)
+  - `api/` — Thin Vercel Serverless Function entrypoints (`config.ts`, `weather.ts`, `geocode.ts`, `reverse.ts`, `buildings.ts`, `routes.ts`)
+  - `server/` — `engine.ts` (shared Web Standard API handlers), `index.ts` (local HTTP server), `tiles.ts`, `tileCache.ts` (4-tier LRU + Vercel Runtime Cache + Vercel Blob / disk), `buildingTiles.ts` (`z=15` IGN + OpenFreeMap + S3DB), `networkTiles.ts` (`z=14` Overpass + OpenFreeMap fallback), `overpass.ts`, `geocode.ts`, `router.ts` (`WalkRouter`), `shadows.ts`, `sun.ts`, `weather.ts`
   - `shared/types.ts` — Shared TypeScript contracts between client and server
-  - `scripts/` — Data ingestion (`fetch-bordeaux-data.mjs`, `enrich-osm-3d.mjs`) outputting to gitignored `data/`
+  - `vercel.json` — Vercel Fluid Compute, `cdg1` region, PWA headers & SPA routing
 
 ## 3. Commands
 
 ```bash
 npm run build        # Strict typecheck (tsc --noEmit) + Vite & PWA production build
-npm start            # Run API server + built PWA on http://localhost:3456
+npm start            # Run API server + built PWA on http://localhost:3456 (on-demand tiles)
 npm run dev:server   # Watch-mode TypeScript API server on :3456
 npm run dev:web      # Vite dev server on :5173 (proxies /api -> :3456)
-npm run fetch-data   # Download IGN BD TOPO buildings + OSM pedestrian graph into data/
-npm run enrich:3d    # Merge OSM Simple 3D Buildings (LoD2) volumes/roofs into data/
 ```
 
 ## 4. Design System & UX Invariants

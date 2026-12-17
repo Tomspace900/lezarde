@@ -111,9 +111,9 @@ export default defineConfig({
             urlPattern: /\/api\/buildings.*/i,
             handler: 'CacheFirst',
             options: {
-              cacheName: 'lezarde-ign-buildings',
+              cacheName: 'lezarde-buildings-tiles',
               cacheableResponse: { statuses: [0, 200] },
-              expiration: { maxEntries: 12, maxAgeSeconds: 60 * 60 * 24 * 7 },
+              expiration: { maxEntries: 120, maxAgeSeconds: 60 * 60 * 24 * 7 },
             },
           },
           {

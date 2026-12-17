@@ -8,10 +8,18 @@ import type {
   WeatherDayVerdict,
   WeatherHourSlot,
   WeatherResponse,
-} from '../shared/types.ts';
-import { getSunPosition, parseParisDateTime } from './sun.ts';
+} from '../shared/types.js';
+import {
+  fallbackTimeZoneFromLon,
+  getDateHourInTimeZone,
+  getSunPosition,
+  parseLocalDateTime,
+} from './sun.js';
 
 interface OpenMeteoPayload {
+  timezone?: string;
+  timezone_abbreviation?: string;
+  utc_offset_seconds?: number;
   hourly: {
     time: string[];
     temperature_2m: number[];
@@ -58,15 +66,6 @@ function weatherCellKey(lat: number, lon: number): string {
   const qLon = (Math.round(lon * 20) / 20).toFixed(2);
   return `${qLat},${qLon}`;
 }
-
-const PARIS_HOUR_DTF = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Europe/Paris',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  hourCycle: 'h23',
-});
 
 const WMO_LABELS: Record<number, { label: string; icon: string }> = {
   0: { label: 'Ciel dégagé', icon: '☀️' },
@@ -422,13 +421,6 @@ export function classifyHourWeather(input: RawWeatherHourInput): SolarWeatherSta
   };
 }
 
-function getParisDateHour(date: Date): { dateStr: string; hour: number } {
-  const parts = PARIS_HOUR_DTF.formatToParts(date);
-  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
-  const hour = Number(map.hour) % 24;
-  return { dateStr: `${map.year}-${map.month}-${map.day}`, hour };
-}
-
 async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> {
   const key = weatherCellKey(lat, lon);
   const now = Date.now();
@@ -446,11 +438,12 @@ async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> 
     const url =
       `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
       `&hourly=temperature_2m,apparent_temperature,cloud_cover,direct_radiation,sunshine_duration,precipitation_probability,precipitation,wind_speed_10m,weather_code` +
-      `&daily=sunrise,sunset&timezone=Europe%2FParis&forecast_days=2`;
+      `&daily=sunrise,sunset&timezone=auto&forecast_days=2`;
 
     const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
     if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
     const raw = (await res.json()) as OpenMeteoPayload;
+    const timeZone = raw.timezone || fallbackTimeZoneFromLon(lon);
 
   const h = raw.hourly;
   const days = new Map<string, WeatherHourSlot[]>();
@@ -460,7 +453,7 @@ async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> 
     const timeStr = h.time[i];
     const [dateStr, hhmm] = timeStr.split('T');
     const hour = Number(hhmm.slice(0, 2));
-    const slotDate = parseParisDateTime(`${dateStr}T${hhmm.slice(0, 2)}:30`);
+    const slotDate = parseLocalDateTime(`${dateStr}T${hhmm.slice(0, 2)}:30`, timeZone);
     const sun = getSunPosition(slotDate, lat, lon);
 
     const cloud = h.cloud_cover[i] ?? 50;
@@ -622,6 +615,9 @@ async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> 
 
     const result: WeatherResponse = {
       fetchedAt: new Date().toISOString(),
+      timezone: timeZone,
+      timezoneAbbreviation: raw.timezone_abbreviation,
+      utcOffsetSeconds: raw.utc_offset_seconds,
       days: dayList,
     };
     const entry: CacheEntry = { fetchedAt: Date.now(), data: result, rawHourly };
@@ -643,61 +639,101 @@ async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> 
   }
 }
 
-export async function getBordeauxWeather(lat: number, lon: number): Promise<WeatherResponse> {
+export async function getLocalWeather(lat: number, lon: number): Promise<WeatherResponse> {
   const entry = await fetchWeatherEntry(lat, lon);
   return entry.data;
 }
 
-export async function getWeatherSlotForTime(
+export async function getWeatherAndTimezoneForTime(
   lat: number,
   lon: number,
-  timeStr: string
-): Promise<SolarWeatherState> {
-  const date = parseParisDateTime(timeStr);
-  const sun = getSunPosition(date, lat, lon);
+  timeStr: string,
+  hintTimeZone?: string
+): Promise<{ weather: SolarWeatherState; timezone: string; date: Date }> {
+  let timeZone = hintTimeZone || fallbackTimeZoneFromLon(lon);
+  let entry: CacheEntry | null = null;
 
   try {
-    const entry = await fetchWeatherEntry(lat, lon);
-    const { dateStr, hour } = getParisDateHour(date);
-    const lookupKey = `${dateStr}T${String(hour).padStart(2, '0')}:00`;
-    const rawSlot = entry.rawHourly.get(lookupKey);
-    if (rawSlot) {
-      // Re-classify with the exact minute's sun.isDay (accurate around sunrise/sunset)
-      return classifyHourWeather({
-        ...rawSlot,
-        isDay: sun.isDay,
-      });
+    entry = await fetchWeatherEntry(lat, lon);
+    if (entry.data.timezone) {
+      timeZone = entry.data.timezone;
     }
   } catch (err) {
     console.warn('[Weather] Open-Meteo unavailable, falling back to geometric sun:', err);
   }
 
+  const date = parseLocalDateTime(timeStr, timeZone);
+  if (!Number.isFinite(date.getTime())) {
+    return {
+      weather: {
+        skyCondition: 'night',
+        hasDirectSun: false,
+        sunshineFactor: 0,
+        cloudCover: 0,
+        rainMm: 0,
+        rainProb: 0,
+        weatherLabel: 'Nuit',
+        weatherIcon: '🌙',
+        temp: 12,
+        summaryText: 'Date invalide',
+      },
+      timezone: timeZone,
+      date,
+    };
+  }
+  const sun = getSunPosition(date, lat, lon);
+
+  if (entry) {
+    const { dateStr, hour } = getDateHourInTimeZone(date, timeZone);
+    const lookupKey = `${dateStr}T${String(hour).padStart(2, '0')}:00`;
+    const rawSlot = entry.rawHourly.get(lookupKey);
+    if (rawSlot) {
+      // Re-classify with the exact minute's sun.isDay (accurate around sunrise/sunset)
+      return {
+        weather: classifyHourWeather({
+          ...rawSlot,
+          isDay: sun.isDay,
+        }),
+        timezone: timeZone,
+        date,
+      };
+    }
+  }
+
   // Fallback when Open-Meteo is unreachable or requested date is outside the 2-day forecast
   if (!sun.isDay) {
     return {
-      skyCondition: 'night',
-      hasDirectSun: false,
-      sunshineFactor: 0,
-      cloudCover: 0,
-      rainMm: 0,
-      rainProb: 0,
-      weatherLabel: 'Nuit',
-      weatherIcon: '🌙',
-      temp: 12,
-      summaryText: 'Soleil couché — nuit',
+      weather: {
+        skyCondition: 'night',
+        hasDirectSun: false,
+        sunshineFactor: 0,
+        cloudCover: 0,
+        rainMm: 0,
+        rainProb: 0,
+        weatherLabel: 'Nuit',
+        weatherIcon: '🌙',
+        temp: 12,
+        summaryText: 'Soleil couché — nuit',
+      },
+      timezone: timeZone,
+      date,
     };
   }
 
   return {
-    skyCondition: 'sunny',
-    hasDirectSun: true,
-    sunshineFactor: 1,
-    cloudCover: 0,
-    rainMm: 0,
-    rainProb: 0,
-    weatherLabel: 'Estimation solaire',
-    weatherIcon: '☀️',
-    temp: 15,
-    summaryText: 'Prévision météo indisponible — estimation solaire géométrique',
+    weather: {
+      skyCondition: 'sunny',
+      hasDirectSun: true,
+      sunshineFactor: 1,
+      cloudCover: 0,
+      rainMm: 0,
+      rainProb: 0,
+      weatherLabel: 'Estimation solaire',
+      weatherIcon: '☀️',
+      temp: 15,
+      summaryText: 'Prévision météo indisponible — estimation solaire géométrique',
+    },
+    timezone: timeZone,
+    date,
   };
 }

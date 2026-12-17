@@ -34,31 +34,70 @@ export function getSunPositionClient(date: Date, lat: number, lon: number): SunP
   };
 }
 
-const PARIS_DTF = new Intl.DateTimeFormat('en-US', {
-  timeZone: 'Europe/Paris',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-  hourCycle: 'h23',
-});
+const dtfCache = new Map<string, Intl.DateTimeFormat>();
 
-export function getParisTodayDate(): string {
-  const p = Object.fromEntries(PARIS_DTF.formatToParts(new Date()).map((x) => [x.type, x.value]));
+function getFormatter(timeZone: string): Intl.DateTimeFormat {
+  const cached = dtfCache.get(timeZone);
+  if (cached) return cached;
+  let fmt: Intl.DateTimeFormat;
+  try {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+  } catch {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'UTC',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+  }
+  dtfCache.set(timeZone, fmt);
+  return fmt;
+}
+
+export function getBrowserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Paris';
+  } catch {
+    return 'Europe/Paris';
+  }
+}
+
+export function getTodayDateInTimeZone(timeZone: string): string {
+  const fmt = getFormatter(timeZone);
+  const p = Object.fromEntries(fmt.formatToParts(new Date()).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day}`;
 }
 
-export function getParisInstant(dateStr: string, minutes: number): Date {
+export function getInstantInTimeZone(dateStr: string, minutes: number, timeZone: string): Date {
   const [Y, Mo, D] = dateStr.split('-').map(Number);
   const hh = Math.floor(minutes / 60);
   const mm = minutes % 60;
   const guessUtc = Date.UTC(Y, Mo - 1, D, hh, mm, 0);
+  const fmt = getFormatter(timeZone);
   const offsetOf = (dt: Date) => {
-    const p = Object.fromEntries(PARIS_DTF.formatToParts(dt).map((x) => [x.type, x.value]));
+    const p = Object.fromEntries(fmt.formatToParts(dt).map((x) => [x.type, x.value]));
     return Math.round(
-      (Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute), Number(p.second)) -
+      (Date.UTC(
+        Number(p.year),
+        Number(p.month) - 1,
+        Number(p.day),
+        Number(p.hour) % 24,
+        Number(p.minute),
+        Number(p.second)
+      ) -
         dt.getTime()) /
         60000
     );

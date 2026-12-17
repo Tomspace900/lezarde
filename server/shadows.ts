@@ -1,4 +1,4 @@
-import type { DatasetMeta, SunPosition } from '../shared/types.ts';
+import type { DatasetMeta, SunPosition } from '../shared/types.js';
 
 export interface RawBuilding {
   h: number;
@@ -204,28 +204,6 @@ export class ShadowEngine {
       if (this.isPointInSun(px, py, sun)) sunny++;
     }
     return valid > 0 ? sunny / valid : 0;
-  }
-
-  getBuildingsInBox(minX: number, minY: number, maxX: number, maxY: number): RawBuilding[] {
-    const cx0 = Math.floor(minX / CELL_SIZE);
-    const cx1 = Math.floor(maxX / CELL_SIZE);
-    const cy0 = Math.floor(minY / CELL_SIZE);
-    const cy1 = Math.floor(maxY / CELL_SIZE);
-    const stamp = this.nextStamp();
-    const out: RawBuilding[] = [];
-    for (let cx = cx0; cx <= cx1; cx++) {
-      for (let cy = cy0; cy <= cy1; cy++) {
-        const cell = this.grid.get((cx + 10000) * 20000 + (cy + 10000));
-        if (!cell) continue;
-        for (let i = 0; i < cell.length; i++) {
-          const idx = cell[i];
-          if (this._stamp[idx] === stamp) continue;
-          this._stamp[idx] = stamp;
-          out.push(this.buildings[idx]);
-        }
-      }
-    }
-    return out;
   }
 }
 

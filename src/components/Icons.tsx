@@ -106,6 +106,119 @@ export function StopIcon({ category, size = 15, className = '' }: StopIconProps)
   }
 }
 
+interface SunLoaderProps {
+  variant?: 'card' | 'compact' | 'inline';
+  label?: string;
+  sublabel?: string;
+  showBar?: boolean;
+  className?: string;
+}
+
+/**
+ * Lézarde Design System loader: warm rotating Phosphor Sun inside a soft golden halo,
+ * optionally paired with an indeterminate sunlit progress bar.
+ */
+export function SunLoader({
+  variant = 'card',
+  label,
+  sublabel,
+  showBar = true,
+  className = '',
+}: SunLoaderProps) {
+  if (variant === 'inline') {
+    return (
+      <span className={`inline-flex items-center gap-1.5 ${className}`.trim()}>
+        <Sun
+          weight="duotone"
+          size={15}
+          aria-hidden="true"
+          className="lezarde-sun-spin shrink-0 text-[#E8921A]"
+        />
+        {label && <span>{label}</span>}
+      </span>
+    );
+  }
+
+  if (variant === 'compact') {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className={`flex items-center gap-3 rounded-2xl border border-[#FBBF24]/45 bg-[#FAF6EE]/96 px-3.5 py-3 shadow-lg backdrop-blur-xl ${className}`.trim()}
+      >
+        <div className="relative flex h-9 w-9 shrink-0 items-center justify-center">
+          <span
+            aria-hidden="true"
+            className="lezarde-halo-pulse absolute inset-0 rounded-full bg-[#FEF3C7] ring-1 ring-[#FBBF24]/55"
+          />
+          <Sun
+            weight="duotone"
+            size={21}
+            aria-hidden="true"
+            className="lezarde-sun-spin relative text-[#E8921A]"
+          />
+        </div>
+
+        <div className="min-w-0 flex-1">
+          {label && (
+            <p className="truncate text-[13px] font-semibold text-[#1F1B16]">{label}</p>
+          )}
+          {sublabel && (
+            <p className="mt-0.5 truncate text-[11px] font-medium text-[#5C544B]">{sublabel}</p>
+          )}
+          {showBar && (
+            <div
+              aria-hidden="true"
+              className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#EAE0CF]"
+            >
+              <div className="lezarde-progress-bar h-full w-2/5 rounded-full bg-gradient-to-r from-[#E8921A] via-[#FBBF24] to-[#E8921A]" />
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className={`flex flex-col items-center gap-3 rounded-2xl border border-[#FBBF24]/45 bg-white/95 px-5 py-6 text-center shadow-xs ${className}`.trim()}
+    >
+      <div className="relative flex h-12 w-12 items-center justify-center">
+        <span
+          aria-hidden="true"
+          className="lezarde-halo-pulse absolute inset-0 rounded-full bg-[#FEF3C7] ring-1 ring-[#FBBF24]/60"
+        />
+        <Sun
+          weight="duotone"
+          size={28}
+          aria-hidden="true"
+          className="lezarde-sun-spin relative text-[#E8921A]"
+        />
+      </div>
+
+      <div className="flex flex-col gap-0.5">
+        {label && (
+          <p className="font-display text-[15px] font-semibold text-[#1F1B16]">{label}</p>
+        )}
+        {sublabel && (
+          <p className="text-xs font-medium text-[#5C544B]">{sublabel}</p>
+        )}
+      </div>
+
+      {showBar && (
+        <div
+          aria-hidden="true"
+          className="h-1.5 w-full max-w-[230px] overflow-hidden rounded-full bg-[#EAE0CF]"
+        >
+          <div className="lezarde-progress-bar h-full w-2/5 rounded-full bg-gradient-to-r from-[#E8921A] via-[#FBBF24] to-[#E8921A]" />
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface GoogleMapsPinProps {
   className?: string;
 }
@@ -145,6 +258,13 @@ export function GoogleMapsPin({ className = 'h-4 w-auto shrink-0' }: GoogleMapsP
 /** Crisp Phosphor-matched inline SVGs for MapLibre DOM markers (zero emojis) */
 export const SUN_MARKER_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="#E8921A" viewBox="0 0 256 256" aria-hidden="true" style="flex-shrink:0"><path d="M120,40V16a8,8,0,0,1,16,0V40a8,8,0,0,1-16,0Zm8,24a64,64,0,1,0,64,64A64.07,64.07,0,0,0,128,64ZM58.34,69.66A8,8,0,0,0,69.66,58.34l-16-16A8,8,0,0,0,42.34,53.66Zm0,116.68-16,16a8,8,0,0,0,11.32,11.32l16-16a8,8,0,0,0-11.32-11.32ZM192,72a8,8,0,0,0,5.66-2.34l16-16a8,8,0,0,0-11.32-11.32l-16,16A8,8,0,0,0,192,72Zm5.66,114.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32-11.32ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Zm80,80a8,8,0,0,0-8,8v24a8,8,0,0,0,16,0V216A8,8,0,0,0,128,208Zm112-88H216a8,8,0,0,0,0,16h24a8,8,0,0,0,0-16Z"/></svg>';
+
+/** Stylized teardrop map pins for Start (ink) and Destination (sun orange with flag) */
+export const START_PIN_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="40" viewBox="0 0 32 40" aria-hidden="true" style="display:block;overflow:visible"><path d="M16 2C8.82 2 3 7.82 3 15c0 9.1 10.65 20.66 12.22 22.3a1.08 1.08 0 0 0 1.56 0C18.35 35.66 29 24.1 29 15 29 7.82 23.18 2 16 2Z" fill="#1F1B16" stroke="#FFFFFF" stroke-width="2.5" stroke-linejoin="round"/><circle cx="16" cy="14.5" r="4.6" fill="#FAF6EE"/></svg>';
+
+export const DEST_FLAG_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="40" viewBox="0 0 32 40" aria-hidden="true" style="display:block;overflow:visible"><path d="M16 2C8.82 2 3 7.82 3 15c0 9.1 10.65 20.66 12.22 22.3a1.08 1.08 0 0 0 1.56 0C18.35 35.66 29 24.1 29 15 29 7.82 23.18 2 16 2Z" fill="#E8921A" stroke="#FFFFFF" stroke-width="2.5" stroke-linejoin="round"/><path d="M12.2 20.4V9.8" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round"/><path d="M12.2 10.5c2.2-1.2 4.6 1 7.4-.2v5.6c-2.8 1.2-5.2-1-7.4.2Z" fill="#FFFFFF"/></svg>';
 
 export const STOP_MARKER_SVGS: Record<Exclude<StopCategory, 'none'>, string> = {
   cafe: '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256" aria-hidden="true" style="flex-shrink:0"><path d="M208,88v48a88,88,0,0,1-51.3,80H83.3A88,88,0,0,1,32,136V88Z" opacity="0.2"/><path d="M80,56V24a8,8,0,0,1,16,0V56a8,8,0,0,1-16,0Zm40,8a8,8,0,0,0,8-8V24a8,8,0,0,0-16,0V56A8,8,0,0,0,120,64Zm32,0a8,8,0,0,0,8-8V24a8,8,0,0,0-16,0V56A8,8,0,0,0,152,64Zm96,56v8a40,40,0,0,1-37.51,39.91,96.59,96.59,0,0,1-27,40.09H208a8,8,0,0,1,0,16H32a8,8,0,0,1,0-16H56.54A96.3,96.3,0,0,1,24,136V88a8,8,0,0,1,8-8H208A40,40,0,0,1,248,120ZM200,96H40v40a80.27,80.27,0,0,0,45.12,72h69.76A80.27,80.27,0,0,0,200,136Zm32,24a24,24,0,0,0-16-22.62V136a95.78,95.78,0,0,1-1.2,15A24,24,0,0,0,232,128Z"/></svg>',

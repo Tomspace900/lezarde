@@ -15,6 +15,7 @@
   --color-sun-tint: #FEF3C7;
   --color-shade: #4A5D73;
   --color-park: #4D7C5F;
+  --color-gps: #2563EB;
   --color-ink: #1F1B16;
   --color-ink-muted: #5C544B;
 }
@@ -38,7 +39,7 @@
     text-wrap: balance;
   }
 
-  :where(button, input, a):focus-visible {
+  :where(button, input, a, [role="button"]):focus-visible {
     outline: 3px solid #E8921A;
     outline-offset: 2px;
   }
@@ -51,9 +52,61 @@
   display: none;
 }
 
+/* Lézarde Design System — SunLoader animations */
+@keyframes lezarde-sun-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes lezarde-halo-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+}
+
+@keyframes lezarde-progress-slide {
+  0% {
+    transform: translateX(-115%);
+  }
+  100% {
+    transform: translateX(265%);
+  }
+}
+
+.lezarde-sun-spin {
+  animation: lezarde-sun-spin 6.5s linear infinite;
+}
+
+.lezarde-halo-pulse {
+  animation: lezarde-halo-pulse 2.2s ease-in-out infinite;
+}
+
+.lezarde-progress-bar {
+  animation: lezarde-progress-slide 1.45s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lezarde-sun-spin,
+  .lezarde-halo-pulse,
+  .lezarde-progress-bar {
+    animation: none;
+  }
+}
+
 /* MapLibre custom DOM markers — Pierre Blonde & Midi Doré */
-.bs-start-marker,
-.bs-end-marker,
+.bs-start-pin,
+.bs-start-gps,
+.bs-end-pin,
 .bs-picked-marker,
 .bs-gps-marker,
 .bs-stop-marker,
@@ -63,54 +116,65 @@
   -webkit-touch-callout: none;
 }
 
-.bs-start-marker {
+.bs-start-pin {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 9999px;
-  background: #1F1B16;
-  color: #FAF6EE;
-  font-size: 11px;
-  font-weight: 700;
-  border: 3px solid #FFFFFF;
-  box-shadow: 0 2px 10px rgba(31, 27, 22, 0.32);
+  width: 32px;
+  height: 40px;
+  filter: drop-shadow(0 3px 6px rgba(31, 27, 22, 0.34));
   cursor: grab;
 }
 
-.bs-end-marker {
+.bs-start-gps {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 20px;
+  height: 20px;
   border-radius: 9999px;
-  background: #E8921A;
-  color: #FFFFFF;
-  font-size: 11px;
-  font-weight: 700;
+  background: #2563EB;
   border: 3px solid #FFFFFF;
-  box-shadow: 0 2px 10px rgba(232, 146, 26, 0.45);
+  box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.24), 0 2px 8px rgba(31, 27, 22, 0.24);
   cursor: grab;
+}
+
+.bs-end-pin {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  width: 32px;
+  height: 40px;
+  filter: drop-shadow(0 3px 6px rgba(232, 146, 26, 0.42));
+  cursor: pointer;
+}
+
+.bs-end-pin:hover svg {
+  transform: scale(1.07);
+}
+
+.bs-end-pin svg {
+  transition: transform 140ms ease;
+  transform-origin: center bottom;
 }
 
 .bs-picked-marker {
   width: 16px;
   height: 16px;
   border-radius: 9999px;
-  background: #E8921A;
+  background: #1F1B16;
   border: 3px solid #FFFFFF;
-  box-shadow: 0 0 0 6px rgba(251, 191, 36, 0.34), 0 2px 8px rgba(31, 27, 22, 0.25);
+  box-shadow: 0 0 0 6px rgba(232, 146, 26, 0.3), 0 2px 8px rgba(31, 27, 22, 0.28);
 }
 
 .bs-gps-marker {
   width: 18px;
   height: 18px;
   border-radius: 9999px;
-  background: #4A5D73;
+  background: #2563EB;
   border: 3px solid #FFFFFF;
-  box-shadow: 0 0 0 7px rgba(74, 93, 115, 0.28), 0 2px 8px rgba(31, 27, 22, 0.22);
+  box-shadow: 0 0 0 7px rgba(37, 99, 235, 0.26), 0 2px 8px rgba(31, 27, 22, 0.24);
 }
 
 .bs-stop-marker {

@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
-import { CaretRight, MapPin, Sun } from '@phosphor-icons/react';
+import { CaretRight, Flag, Sun } from '@phosphor-icons/react';
 import type { RouteLoop, RouteMode, SkyCondition, StartPoint, WeatherDay } from '../../shared/types';
-import { WeatherIcon } from './Icons';
+import { SunLoader, WeatherIcon } from './Icons';
 import { RouteCard } from './RouteCard';
 
 interface RouteDeckProps {
@@ -14,13 +14,17 @@ interface RouteDeckProps {
   selectedLoopId: string | null;
   isDay: boolean;
   hasDirectSun: boolean;
+  canStartWalk: boolean;
+  walkDisabledReason?: string;
   loading: boolean;
+  coldLoading?: boolean;
   error?: string;
   showRainyRoutes: boolean;
   onShowRainyRoutes: () => void;
   onSwitchDay: () => void;
   onSelectLoop: (id: string) => void;
   onStartWalk: (loop: RouteLoop) => void;
+  onRetry?: () => void;
   onOpenLocationPicker?: () => void;
 }
 
@@ -41,13 +45,17 @@ export function RouteDeck({
   selectedLoopId,
   isDay,
   hasDirectSun,
+  canStartWalk,
+  walkDisabledReason,
   loading,
+  coldLoading = false,
   error,
   showRainyRoutes,
   onShowRainyRoutes,
   onSwitchDay,
   onSelectLoop,
   onStartWalk,
+  onRetry,
   onOpenLocationPicker,
 }: RouteDeckProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
@@ -77,6 +85,14 @@ export function RouteDeck({
       programmaticScrollRef.current = false;
     };
   }, [layout, showVerdictCard, selectedLoopId, loops.length]);
+
+  // Cancel pending mobile scroll-snap timer whenever loops or selectedLoopId changes
+  useEffect(() => {
+    if (scrollTimerRef.current) {
+      window.clearTimeout(scrollTimerRef.current);
+      scrollTimerRef.current = null;
+    }
+  }, [loops, selectedLoopId]);
 
   useEffect(() => {
     return () => {
@@ -110,7 +126,66 @@ export function RouteDeck({
     }, 90);
   };
 
-  // 1. Honest Rainy / Overcast Editorial Verdict Mode
+  // 1. Missing destination in point-to-point mode
+  if (mode === 'point-to-point' && !destination) {
+    const destHint = (
+      <>
+        Choisis ton arrivée dans le menu{' '}
+        <strong className="inline-flex items-center gap-0.5 align-baseline text-[#1F1B16]">
+          <Flag weight="fill" size={14} className="inline shrink-0 self-center text-[#E8921A]" aria-hidden="true" />
+          Trajet
+        </strong>{' '}
+        ou clique sur la carte puis <strong className="text-[#1F1B16]">« Aller ici »</strong>.
+      </>
+    );
+
+    return (
+      <div className={layout === 'mobile' ? 'px-3' : ''}>
+        <div className="rounded-2xl border border-dashed border-[#E8921A]/55 bg-[#FAF6EE]/95 px-3.5 py-3 text-center text-xs text-[#5C544B] shadow-md backdrop-blur-xl md:bg-[#FEF3C7]/45 md:shadow-none">
+          {onOpenLocationPicker ? (
+            <button
+              type="button"
+              onClick={onOpenLocationPicker}
+              className="cursor-pointer text-xs leading-relaxed text-[#5C544B] hover:text-[#1F1B16]"
+            >
+              {destHint}
+            </button>
+          ) : (
+            <p className="leading-relaxed">{destHint}</p>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // 2. Loading state (shown BEFORE verdict card so moving the start point ALWAYS gives immediate feedback)
+  if (loading && loops.length === 0) {
+    const loadingTitle = coldLoading
+      ? 'Exploration du quartier…'
+      : mode === 'point-to-point'
+        ? 'Calcul du trajet idéal…'
+        : hasDirectSun
+          ? 'Recherche des rues au soleil…'
+          : 'Calcul des parcours calmes…';
+    const loadingSub = coldLoading
+      ? 'Chargement des rues et de l’ensoleillement local'
+      : hasDirectSun
+        ? 'Analyse des ombres portées en temps réel'
+        : 'Sélection des rues piétonnes les plus agréables';
+
+    return (
+      <div className={layout === 'mobile' ? 'px-3' : ''}>
+        <SunLoader
+          variant={layout === 'mobile' ? 'compact' : 'card'}
+          label={loadingTitle}
+          sublabel={loadingSub}
+          showBar
+        />
+      </div>
+    );
+  }
+
+  // 3. Honest Rainy / Overcast Editorial Verdict Mode
   if (showVerdictCard && day) {
     const verdictSky: SkyCondition = day.verdict.status === 'rain' ? 'rain' : 'overcast';
     const headline = roundTempsInText(day.verdict.headline);
@@ -174,57 +249,21 @@ export function RouteDeck({
     );
   }
 
-  // 2. Missing destination in A -> B mode
-  if (mode === 'point-to-point' && !destination) {
-    const destHint = (
-      <>
-        Choisis ta destination dans le menu{' '}
-        <strong className="inline-flex items-center gap-0.5 align-baseline text-[#1F1B16]">
-          <MapPin weight="duotone" size={13} className="inline shrink-0 self-center" aria-hidden="true" />
-          Trajet
-        </strong>{' '}
-        ou clique sur la carte puis <strong className="text-[#1F1B16]">« Aller ici »</strong>.
-      </>
-    );
-
-    return (
-      <div className={layout === 'mobile' ? 'px-3' : ''}>
-        <div className="rounded-2xl border border-dashed border-[#E8921A]/55 bg-[#FAF6EE]/95 px-3.5 py-3 text-center text-xs text-[#5C544B] shadow-md backdrop-blur-xl md:bg-[#FEF3C7]/45 md:shadow-none">
-          {onOpenLocationPicker ? (
-            <button
-              type="button"
-              onClick={onOpenLocationPicker}
-              className="cursor-pointer text-xs leading-relaxed text-[#5C544B] hover:text-[#1F1B16]"
-            >
-              {destHint}
-            </button>
-          ) : (
-            <p className="leading-relaxed">{destHint}</p>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  // 3. Loading state
-  if (loading && loops.length === 0) {
-    return (
-      <div className={layout === 'mobile' ? 'px-3' : ''}>
-        <div className="rounded-2xl border border-dashed border-[#DCD0BC] bg-[#FAF6EE]/94 px-4 py-4 text-center text-xs font-medium text-[#5C544B] shadow-md backdrop-blur-xl md:bg-white/85 md:shadow-none">
-          {hasDirectSun
-            ? 'On cherche les rues les plus ensoleillées…'
-            : 'On cherche les rues les plus calmes…'}
-        </div>
-      </div>
-    );
-  }
-
   // 4. Error / Empty state
   if (error || loops.length === 0) {
     return (
       <div className={layout === 'mobile' ? 'px-3' : ''}>
-        <div className="rounded-2xl border border-dashed border-[#DCD0BC] bg-[#FAF6EE]/94 px-4 py-4 text-center text-xs text-[#5C544B] shadow-md backdrop-blur-xl md:bg-white/85 md:shadow-none">
-          {error ?? 'Aucune balade trouvée ici. Essaie une autre durée ou un autre point de départ.'}
+        <div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-[#DCD0BC] bg-[#FAF6EE]/94 px-4 py-4 text-center text-xs text-[#5C544B] shadow-md backdrop-blur-xl md:bg-white/85 md:shadow-none">
+          <p>{error ?? 'Aucune balade trouvée ici. Essaie une autre durée ou un autre point de départ.'}</p>
+          {error && onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="inline-flex min-h-8 cursor-pointer items-center justify-center rounded-full border border-[#1F1B16]/15 bg-white px-3.5 text-xs font-semibold text-[#1F1B16] shadow-xs transition hover:border-[#E8921A] hover:bg-[#FEF3C7]/50"
+            >
+              Réessayer
+            </button>
+          )}
         </div>
       </div>
     );
@@ -243,7 +282,8 @@ export function RouteDeck({
             <div
               key={loop.id}
               ref={(el) => {
-                cardRefs.current[loop.id] = el;
+                if (el) cardRefs.current[loop.id] = el;
+                else delete cardRefs.current[loop.id];
               }}
               className="w-[86dvw] max-w-[360px] shrink-0 snap-center"
             >
@@ -251,6 +291,8 @@ export function RouteDeck({
                 loop={loop}
                 isSelected={loop.id === selectedLoopId}
                 isDay={isDay}
+                canStartWalk={canStartWalk}
+                walkDisabledReason={walkDisabledReason}
                 variant="carousel"
                 onSelect={() => onSelectLoop(loop.id)}
                 onStartWalk={() => onStartWalk(loop)}
@@ -259,43 +301,45 @@ export function RouteDeck({
           ))}
         </div>
 
-        {/* Pagination Dots + subtle background-refresh pulse */}
+        {/* Pagination Dots + subtle background-refresh indicator */}
         {(loops.length > 1 || loading) && (
-          <div
-            className="flex items-center justify-center gap-1.5 pt-1.5"
-            role="tablist"
-            aria-label="Choisir un itinéraire"
-          >
-            {loops.length > 1 &&
-              loops.map((loop, idx) => {
-                const active = loop.id === selectedLoopId;
-                return (
-                  <button
-                    key={loop.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    aria-label={`Itinéraire ${idx + 1} : ${loop.title}`}
-                    onClick={() => onSelectLoop(loop.id)}
-                    className="inline-flex h-5 cursor-pointer items-center justify-center px-0.5"
-                  >
-                    <span
-                      className={`block h-1.5 rounded-full transition-all duration-200 ${
-                        active
-                          ? hasDirectSun
-                            ? 'w-5 bg-[#E8921A] shadow-xs'
-                            : 'w-5 bg-[#4A5D73] shadow-xs'
-                          : 'w-1.5 bg-[#1F1B16]/28 hover:bg-[#1F1B16]/50'
-                      }`}
-                    />
-                  </button>
-                );
-              })}
+          <div className="flex items-center justify-center gap-1.5 pt-1.5">
+            {loops.length > 1 && (
+              <div
+                className="flex items-center justify-center gap-1.5"
+                role="tablist"
+                aria-label="Choisir un itinéraire"
+              >
+                {loops.map((loop, idx) => {
+                  const active = loop.id === selectedLoopId;
+                  return (
+                    <button
+                      key={loop.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      aria-label={`Itinéraire ${idx + 1} : ${loop.title}`}
+                      onClick={() => onSelectLoop(loop.id)}
+                      className="inline-flex h-5 cursor-pointer items-center justify-center px-0.5"
+                    >
+                      <span
+                        className={`block h-1.5 rounded-full transition-all duration-200 ${
+                          active
+                            ? hasDirectSun
+                              ? 'w-5 bg-[#E8921A] shadow-xs'
+                              : 'w-5 bg-[#4A5D73] shadow-xs'
+                            : 'w-1.5 bg-[#1F1B16]/28 hover:bg-[#1F1B16]/50'
+                        }`}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             {loading && (
-              <span
-                aria-label="Actualisation des itinéraires"
-                className="ml-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[#E8921A]"
-              />
+              <span aria-label="Actualisation des itinéraires" className="ml-1 inline-flex items-center">
+                <SunLoader variant="inline" />
+              </span>
             )}
           </div>
         )}
@@ -316,16 +360,15 @@ export function RouteDeck({
               ? 'Tes balades au soleil'
               : 'Balades calmes (sans soleil)'
             : hasDirectSun
-              ? 'Tes trajets A → B'
-              : 'Trajets A → B (sans soleil)'}
+              ? 'Tes trajets au soleil'
+              : 'Trajets calmes (sans soleil)'}
         </h2>
         {loading && (
           <span
             aria-label="Actualisation des itinéraires"
-            className="inline-flex items-center gap-1.5 text-[10px] font-medium text-[#5C544B]"
+            className="inline-flex items-center text-[10px] font-medium text-[#5C544B]"
           >
-            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[#E8921A]" />
-            Mise à jour
+            <SunLoader variant="inline" label="Mise à jour" />
           </span>
         )}
       </div>
@@ -337,6 +380,8 @@ export function RouteDeck({
             loop={loop}
             isSelected={loop.id === selectedLoopId}
             isDay={isDay}
+            canStartWalk={canStartWalk}
+            walkDisabledReason={walkDisabledReason}
             variant="stack"
             onSelect={() => onSelectLoop(loop.id)}
             onStartWalk={() => onStartWalk(loop)}

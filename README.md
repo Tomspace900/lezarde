@@ -12,10 +12,8 @@ Application web progressive (PWA) mobile-first pour trouver **ta pause au soleil
 
 ```bash
 npm install
-npm run fetch-data   # Télécharge bâtiments IGN BD TOPO + réseau piéton OSM dans data/
-npm run enrich:3d    # Fusionne les volumes/toitures OSM Simple 3D Buildings (LoD2)
 npm run build        # Typecheck strict + build Vite + Service Worker PWA
-npm start            # Lance le serveur API + PWA sur http://localhost:3456
+npm start            # Lance le serveur API + PWA sur http://localhost:3456 (tuiles à la volée)
 ```
 
 Mode développement :
@@ -29,12 +27,13 @@ npm run dev:web      # Vite sur :5173 (proxy /api -> :3456)
 
 ## Architecture
 
-- **Frontend** : React 19, TypeScript strict, Tailwind CSS v4, **Base UI** (`@base-ui/react`), **Phosphor Icons**, MapLibre GL JS v4 + moteur custom **Three.js WebGL** (`src/lib/webglSunEngine.ts` : géométrie fusionnée LoD1/LoD2 S3DB, ombres GPU `PCFShadowMap`, cache LRU GPU de shadow maps, arêtes architecturales, éclairage physique jour / heure dorée / couvert / pluie / nuit).
-- **Backend** : Node TypeScript (`server/index.ts`, `server/router.ts`, `server/shadows.ts`, `server/sun.ts`, `server/weather.ts`), types partagés (`shared/types.ts`).
-- **Données (100 % gratuit, sans clé API)** :
-  - **IGN BD TOPO WFS** + **OSM Simple 3D Buildings** (`scripts/fetch-bordeaux-data.mjs`, `scripts/enrich-osm-3d.mjs`) : bâtiments 3D LoD1/LoD2 avec vraies flèches et toitures.
-  - **OpenStreetMap (Overpass)** : réseau piéton élagué (2-core), places, parcs et arrêts (cafés, restaurants, boulangeries, bars).
-  - **Open-Meteo** : météo horaire, rayonnement direct et détection des meilleurs créneaux solaires.
+- **Frontend** : React 19, TypeScript strict, Tailwind CSS v4, **Base UI** (`@base-ui/react`), **Phosphor Icons**, MapLibre GL JS v4 + moteur custom **Three.js WebGL** (`src/lib/webglSunEngine.ts` : streaming incrémental de tuiles 3D `z=15` LoD1/LoD2 S3DB avec fondu radial d'horizon, ombres GPU `PCFShadowMap`, cache LRU GPU de shadow maps, arêtes architecturales, éclairage physique jour / heure dorée / couvert / pluie / nuit).
+- **Backend & Déploiement** : Vercel Serverless Functions (`api/*.ts`, Fluid Compute) + serveur local ESM (`server/index.ts`, `server/engine.ts`, `server/buildingTiles.ts`, `server/networkTiles.ts`, `server/tileCache.ts`, `server/geocode.ts`, `server/router.ts`, `server/shadows.ts`, `server/sun.ts`, `server/weather.ts`), cache multi-niveaux (RAM + Vercel Runtime Cache + Vercel Blob / disque local).
+- **Données mondiales (100 % gratuit, sans clé API)** :
+  - **IGN BD TOPO WFS** (France) + **OpenFreeMap MVT** (Monde) + **OSM Simple 3D Buildings** : bâtiments 3D LoD1/LoD2 par tuiles `z=15` à la volée.
+  - **OpenStreetMap (Overpass multi-miroirs + fallback OpenFreeMap MVT)** : réseau piéton par tuiles `z=14`, places, parcs et arrêts (cafés, restaurants, boulangeries, bars).
+  - **BAN + Photon (Komoot)** : géocodage et reverse-géocodage mondial avec scoring unifié.
+  - **Open-Meteo (`timezone=auto`)** : météo horaire, fuseau horaire local réel, rayonnement direct et détection des meilleurs créneaux solaires.
   - **OpenFreeMap Positron** : fond de carte vectoriel mondial.
 
 ## Roadmap (suivie dans les GitHub Issues)

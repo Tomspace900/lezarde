@@ -2,7 +2,7 @@ import { useEffect, useImperativeHandle, useRef, useState, forwardRef } from 're
 import maplibregl from 'maplibre-gl';
 import type {
   BuildingsPack,
-  DatasetMeta,
+  BuildingsTilePack,
   LatLon,
   RouteLoop,
   RouteMode,
@@ -11,12 +11,15 @@ import type {
   SunPosition,
 } from '../../shared/types';
 import { createWebGLSunLayer, type SunEnvironmentParams, type WebGLSunLayer } from '../lib/webglSunEngine';
-import { STOP_MARKER_SVGS, SUN_MARKER_SVG } from './Icons';
+import { DEST_FLAG_SVG, START_PIN_SVG, STOP_MARKER_SVGS, SUN_MARKER_SVG } from './Icons';
 
-export interface BordeauxMapHandle {
+export interface WalkMapHandle {
   fitActiveRoute: () => void;
   flyToPoint: (lat: number, lon: number, zoom?: number) => void;
-  set3DView: (enabled: boolean) => void;
+  resetNorth: () => void;
+  setBuildingFocus: (center: LatLon, radiusMeters: number, minBoundsSpanMeters?: number) => void;
+  upsertBuildingTile: (pack: BuildingsTilePack) => void;
+  hasBuildingTile: (tileKey: string) => boolean;
 }
 
 export interface MapPickedLocation {
@@ -26,18 +29,17 @@ export interface MapPickedLocation {
   y: number;
 }
 
-interface BordeauxMapProps {
+interface WalkMapProps {
   mode: RouteMode;
   start: StartPoint;
+  isStartGps?: boolean;
   destination: StartPoint | null;
   pickedPoint: MapPickedLocation | null;
-  meta: DatasetMeta | null;
-  buildingsPack: BuildingsPack | null;
+  buildingsPack?: BuildingsPack | null;
   sun: SunPosition;
   hasDirectSun?: boolean;
   skyCondition?: SkyCondition;
   sunshineFactor?: number;
-  is3D: boolean;
   loops: RouteLoop[];
   selectedLoopId: string | null;
   fitTrigger?: number;
@@ -48,7 +50,10 @@ interface BordeauxMapProps {
   onPickMapPoint: (pt: MapPickedLocation | null) => void;
   onDragStartPin: (lat: number, lon: number) => void;
   onDragEndPin: (lat: number, lon: number) => void;
+  onClickEndPin?: () => void;
   onUserDragMap: () => void;
+  onBearingChange?: (bearingDeg: number) => void;
+  onGlRestore?: () => void;
 }
 
 function emptyFC(): GeoJSON.FeatureCollection {
@@ -62,21 +67,22 @@ function createStaticSvgFragment(svgMarkup: string): DocumentFragment {
 }
 
 const DEFAULT_PITCH_3D = 46;
-const DEFAULT_BEARING_3D = 20;
+const DEFAULT_BEARING_3D = 0;
 
-export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(function BordeauxMap(
+type StartMarkerVariant = 'gps' | 'pin';
+
+export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
   {
     mode,
     start,
+    isStartGps = false,
     destination,
     pickedPoint,
-    meta,
     buildingsPack,
     sun,
     hasDirectSun = true,
     skyCondition,
     sunshineFactor,
-    is3D,
     loops,
     selectedLoopId,
     fitTrigger = 0,
@@ -87,7 +93,10 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     onPickMapPoint,
     onDragStartPin,
     onDragEndPin,
+    onClickEndPin,
     onUserDragMap,
+    onBearingChange,
+    onGlRestore,
   },
   ref
 ) {
@@ -97,15 +106,21 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
   const [glRestoreCount, setGlRestoreCount] = useState(0);
 
   const startMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const startMarkerVariantRef = useRef<StartMarkerVariant | null>(null);
   const endMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const isDraggingEndRef = useRef(false);
+  const endDragTimerRef = useRef<number | null>(null);
+  const flyBoundsHandlerRef = useRef<(() => void) | null>(null);
   const pickedMarkerRef = useRef<maplibregl.Marker | null>(null);
   const gpsMarkerRef = useRef<maplibregl.Marker | null>(null);
   const poiMarkersRef = useRef<maplibregl.Marker[]>([]);
 
   const sunLayerRef = useRef<WebGLSunLayer | null>(null);
-  const sunLayerMetaKeyRef = useRef<string | null>(null);
+  const sunLayerVersionRef = useRef<number>(-1);
   const lastFittedTriggerRef = useRef<number>(-1);
-  const latestBuildingsRef = useRef<BuildingsPack | null>(buildingsPack);
+  const latestBuildingsRef = useRef<BuildingsPack | null>(buildingsPack ?? null);
+  const pendingFocusRef = useRef<{ center: LatLon; radius: number } | null>(null);
+  const pendingTilesRef = useRef<Map<string, BuildingsTilePack>>(new Map());
   const resolvedSkyCondition: SkyCondition =
     skyCondition ?? (!sun.isDay ? 'night' : hasDirectSun ? 'sunny' : 'overcast');
   const resolvedSunshineFactor =
@@ -115,7 +130,7 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     skyCondition: resolvedSkyCondition,
     sunshineFactor: resolvedSunshineFactor,
   });
-  latestBuildingsRef.current = buildingsPack;
+  latestBuildingsRef.current = buildingsPack ?? null;
   latestEnvRef.current = {
     sun,
     skyCondition: resolvedSkyCondition,
@@ -127,18 +142,24 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     onPickMapPoint,
     onDragStartPin,
     onDragEndPin,
+    onClickEndPin,
     onUserDragMap,
+    onBearingChange,
+    onGlRestore,
     walkingLoop,
-    is3D,
+    pickedPoint,
   });
   cbRef.current = {
     onSelectLoop,
     onPickMapPoint,
     onDragStartPin,
     onDragEndPin,
+    onClickEndPin,
     onUserDragMap,
+    onBearingChange,
+    onGlRestore,
     walkingLoop,
-    is3D,
+    pickedPoint,
   };
 
   const getFitPadding = () => {
@@ -160,33 +181,107 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     map.fitBounds(bounds, {
       padding: getFitPadding(),
       maxZoom: 16.4,
-      pitch: cbRef.current.is3D ? DEFAULT_PITCH_3D : 0,
-      bearing: cbRef.current.is3D ? DEFAULT_BEARING_3D : 0,
+      pitch: DEFAULT_PITCH_3D,
+      bearing: DEFAULT_BEARING_3D,
       duration: 480,
     });
+  };
+
+  const computeSoftBounds = (lat: number, lon: number, spanMeters = 1850): maplibregl.LngLatBoundsLike => {
+    const dLat = spanMeters / 111132.92;
+    const dLon = spanMeters / (111319.49 * Math.max(0.05, Math.cos((lat * Math.PI) / 180)));
+    return [
+      [Math.max(-180, lon - dLon), Math.max(-85, lat - dLat)],
+      [Math.min(180, lon + dLon), Math.min(85, lat + dLat)],
+    ];
   };
 
   useImperativeHandle(ref, () => ({
     fitActiveRoute: () => {
       const active = loops.find((l) => l.id === selectedLoopId) ?? loops[0];
-      fitLoopBounds(active);
+      if (active) {
+        fitLoopBounds(active);
+      } else {
+        mapRef.current?.flyTo({
+          center: [start.lon, start.lat],
+          zoom: 15.6,
+          pitch: DEFAULT_PITCH_3D,
+          bearing: DEFAULT_BEARING_3D,
+        });
+      }
     },
-    flyToPoint: (lat: number, lon: number, zoom = 16) => {
-      mapRef.current?.flyTo({
-        center: [lon, lat],
-        zoom,
-        pitch: cbRef.current.is3D ? DEFAULT_PITCH_3D : 0,
-        bearing: cbRef.current.is3D ? DEFAULT_BEARING_3D : 0,
-      });
+    flyToPoint: (lat: number, lon: number, zoom = 15.8) => {
+      const map = mapRef.current;
+      if (!map) return;
+      if (flyBoundsHandlerRef.current) {
+        map.off('moveend', flyBoundsHandlerRef.current);
+        flyBoundsHandlerRef.current = null;
+      }
+      const cur = map.getCenter();
+      const approxDist = Math.hypot(
+        (lat - cur.lat) * 111132,
+        (lon - cur.lng) * 111320 * Math.max(0.05, Math.cos((lat * Math.PI) / 180))
+      );
+      map.setMaxBounds(null);
+      if (approxDist > 12_000) {
+        // Instant clean jump when switching to a different city
+        map.jumpTo({
+          center: [lon, lat],
+          zoom,
+          pitch: DEFAULT_PITCH_3D,
+          bearing: DEFAULT_BEARING_3D,
+        });
+        map.setMaxBounds(computeSoftBounds(lat, lon));
+      } else {
+        // Apply soft bounds after flyTo settles so mid-city flight is never snapped mid-air
+        const applyAfterFlight = () => {
+          flyBoundsHandlerRef.current = null;
+          const focus = pendingFocusRef.current;
+          if (focus) {
+            map.setMaxBounds(computeSoftBounds(focus.center.lat, focus.center.lon, Math.max(1850, focus.radius * 1.08)));
+          } else {
+            map.setMaxBounds(computeSoftBounds(lat, lon));
+          }
+        };
+        flyBoundsHandlerRef.current = applyAfterFlight;
+        map.once('moveend', applyAfterFlight);
+        map.flyTo({
+          center: [lon, lat],
+          zoom,
+          pitch: DEFAULT_PITCH_3D,
+          bearing: DEFAULT_BEARING_3D,
+        });
+      }
     },
-    set3DView: (enabled: boolean) => {
+    resetNorth: () => {
       const map = mapRef.current;
       if (!map || !mapReady) return;
       map.easeTo({
-        pitch: enabled ? DEFAULT_PITCH_3D : 0,
-        bearing: enabled ? DEFAULT_BEARING_3D : 0,
-        duration: 450,
+        bearing: 0,
+        pitch: DEFAULT_PITCH_3D,
+        duration: 420,
       });
+    },
+    setBuildingFocus: (center: LatLon, radiusMeters: number, minBoundsSpanMeters = 1850) => {
+      pendingFocusRef.current = { center, radius: Math.max(radiusMeters, minBoundsSpanMeters / 1.08) };
+      sunLayerRef.current?.setFocusArea(center, radiusMeters);
+      const map = mapRef.current;
+      if (map && !flyBoundsHandlerRef.current) {
+        map.setMaxBounds(
+          computeSoftBounds(center.lat, center.lon, Math.max(minBoundsSpanMeters, radiusMeters * 1.08))
+        );
+      }
+    },
+    upsertBuildingTile: (pack: BuildingsTilePack) => {
+      if (sunLayerRef.current) {
+        sunLayerRef.current.upsertTile(pack);
+      } else {
+        pendingTilesRef.current.set(pack.tileKey, pack);
+      }
+    },
+    hasBuildingTile: (tileKey: string) => {
+      if (sunLayerRef.current) return sunLayerRef.current.hasTile(tileKey);
+      return pendingTilesRef.current.has(tileKey);
     },
   }));
 
@@ -199,10 +294,11 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
       style: 'https://tiles.openfreemap.org/styles/positron',
       center: [start.lon, start.lat],
       zoom: 15.6,
-      pitch: is3D ? DEFAULT_PITCH_3D : 0,
-      bearing: is3D ? DEFAULT_BEARING_3D : 0,
+      pitch: DEFAULT_PITCH_3D,
+      bearing: DEFAULT_BEARING_3D,
       maxZoom: 18.8,
-      minZoom: 12.2,
+      minZoom: 14.1,
+      maxBounds: computeSoftBounds(start.lat, start.lon),
       antialias: true,
       attributionControl: false,
     });
@@ -210,8 +306,7 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     mapRef.current = map;
 
     map.on('webglcontextlost', () => {
-      // Allow clean re-initialization when the browser restores the WebGL context (common on iOS Safari)
-      sunLayerMetaKeyRef.current = null;
+      sunLayerVersionRef.current = -1;
     });
 
     map.on('webglcontextrestored', () => {
@@ -219,8 +314,9 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
         map.removeLayer('lezarde-webgl-sun');
       }
       sunLayerRef.current = null;
-      sunLayerMetaKeyRef.current = null;
+      sunLayerVersionRef.current = -1;
       setGlRestoreCount((c) => c + 1);
+      cbRef.current.onGlRestore?.();
       map.triggerRepaint();
     });
 
@@ -287,9 +383,13 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
         map.getCanvas().style.cursor = '';
       });
 
-      // Safe click: opens contextual menu instead of overwriting the current route!
       map.on('click', (e) => {
         if (cbRef.current.walkingLoop) return;
+        // If the map popup is already open, clicking elsewhere simply dismisses it without spawning a new one
+        if (cbRef.current.pickedPoint) {
+          cbRef.current.onPickMapPoint(null);
+          return;
+        }
         const hitAlt = map.queryRenderedFeatures(e.point, { layers: ['alt-routes-line'] });
         if (hitAlt.length > 0) return;
         cbRef.current.onPickMapPoint({
@@ -309,43 +409,80 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
         cbRef.current.onPickMapPoint(null);
       });
 
-      const el = document.createElement('div');
-      el.className = 'bs-start-marker';
-      el.textContent = mode === 'point-to-point' ? 'A' : '';
-      el.title = 'Point de départ (glisser pour déplacer)';
-      startMarkerRef.current = new maplibregl.Marker({ element: el, draggable: true })
-        .setLngLat([start.lon, start.lat])
-        .addTo(map);
-      startMarkerRef.current.on('dragend', () => {
-        const ll = startMarkerRef.current?.getLngLat();
-        if (ll) cbRef.current.onDragStartPin(ll.lat, ll.lng);
-      });
+      let lastReportedBearing = map.getBearing();
+      const emitBearing = () => {
+        const b = map.getBearing();
+        if (Math.abs(b - lastReportedBearing) > 0.05) {
+          lastReportedBearing = b;
+          cbRef.current.onBearingChange?.(b);
+        }
+      };
+      map.on('rotate', emitBearing);
+      map.on('move', emitBearing);
     });
 
     return () => {
       setMapReady(false);
+      if (endDragTimerRef.current) {
+        window.clearTimeout(endDragTimerRef.current);
+        endDragTimerRef.current = null;
+      }
+      if (flyBoundsHandlerRef.current) {
+        map.off('moveend', flyBoundsHandlerRef.current);
+        flyBoundsHandlerRef.current = null;
+      }
+      isDraggingEndRef.current = false;
       startMarkerRef.current = null;
+      startMarkerVariantRef.current = null;
       endMarkerRef.current = null;
       pickedMarkerRef.current = null;
       gpsMarkerRef.current = null;
       poiMarkersRef.current = [];
       lastFittedTriggerRef.current = -1;
       sunLayerRef.current = null;
-      sunLayerMetaKeyRef.current = null;
+      sunLayerVersionRef.current = -1;
       map.remove();
       mapRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 2. Sync Start (A) & Destination (B) markers
+  // 2. Sync Start (Pin / GPS) & Destination (Clickable Orange Flag) markers
   useEffect(() => {
-    const marker = startMarkerRef.current;
-    if (marker) {
-      marker.setLngLat([start.lon, start.lat]);
-      marker.getElement().textContent = mode === 'point-to-point' ? 'A' : '';
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    const desiredVariant: StartMarkerVariant = isStartGps ? 'gps' : 'pin';
+
+    if (!startMarkerRef.current || startMarkerVariantRef.current !== desiredVariant) {
+      startMarkerRef.current?.remove();
+      const el = document.createElement('div');
+      let anchor: maplibregl.PositionAnchor = 'bottom';
+
+      if (desiredVariant === 'gps') {
+        el.className = 'bs-start-gps';
+        el.title = 'Ma position (glisser pour déplacer)';
+        anchor = 'center';
+      } else {
+        el.className = 'bs-start-pin';
+        el.appendChild(createStaticSvgFragment(START_PIN_SVG));
+        el.title = 'Point de départ (glisser pour déplacer)';
+        anchor = 'bottom';
+      }
+
+      const marker = new maplibregl.Marker({ element: el, draggable: true, anchor })
+        .setLngLat([start.lon, start.lat])
+        .addTo(map);
+      marker.on('dragend', () => {
+        const ll = marker.getLngLat();
+        cbRef.current.onDragStartPin(ll.lat, ll.lng);
+      });
+      startMarkerRef.current = marker;
+      startMarkerVariantRef.current = desiredVariant;
+    } else {
+      startMarkerRef.current.setLngLat([start.lon, start.lat]);
     }
-  }, [mapReady, start.lat, start.lon, mode]);
+  }, [mapReady, start.lat, start.lon, isStartGps]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -354,15 +491,39 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     if (mode === 'point-to-point' && destination) {
       if (!endMarkerRef.current) {
         const el = document.createElement('div');
-        el.className = 'bs-end-marker';
-        el.textContent = 'B';
-        el.title = 'Destination (glisser pour déplacer)';
-        endMarkerRef.current = new maplibregl.Marker({ element: el, draggable: true })
+        el.className = 'bs-end-pin';
+        el.setAttribute('role', 'button');
+        el.setAttribute('aria-label', 'Retirer l’arrivée et revenir en boucle');
+        el.title = 'Cliquer pour retirer l’arrivée (ou glisser pour déplacer)';
+        el.appendChild(createStaticSvgFragment(DEST_FLAG_SVG));
+        el.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (isDraggingEndRef.current || cbRef.current.walkingLoop) return;
+          cbRef.current.onClickEndPin?.();
+        });
+        el.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!cbRef.current.walkingLoop) cbRef.current.onClickEndPin?.();
+          }
+        });
+        endMarkerRef.current = new maplibregl.Marker({ element: el, draggable: true, anchor: 'bottom' })
           .setLngLat([destination.lon, destination.lat])
           .addTo(map);
+        // Set after addTo(map) so MapLibre does not overwrite aria-label with "Map marker"
+        el.setAttribute('aria-label', 'Retirer l’arrivée et revenir en boucle');
+        endMarkerRef.current.on('dragstart', () => {
+          isDraggingEndRef.current = true;
+        });
         endMarkerRef.current.on('dragend', () => {
           const ll = endMarkerRef.current?.getLngLat();
           if (ll) cbRef.current.onDragEndPin(ll.lat, ll.lng);
+          if (endDragTimerRef.current) window.clearTimeout(endDragTimerRef.current);
+          endDragTimerRef.current = window.setTimeout(() => {
+            isDraggingEndRef.current = false;
+            endDragTimerRef.current = null;
+          }, 80);
         });
       } else {
         endMarkerRef.current.setLngLat([destination.lon, destination.lat]);
@@ -370,6 +531,11 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     } else if (endMarkerRef.current) {
       endMarkerRef.current.remove();
       endMarkerRef.current = null;
+      isDraggingEndRef.current = false;
+      if (endDragTimerRef.current) {
+        window.clearTimeout(endDragTimerRef.current);
+        endDragTimerRef.current = null;
+      }
     }
   }, [mapReady, mode, destination]);
 
@@ -393,34 +559,43 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     }
   }, [mapReady, pickedPoint]);
 
-  // 4. Mount Three.js WebGL GPU Shadow & Physical Lighting Engine once map + meta are ready
+  // 4. Mount Three.js WebGL GPU Shadow & Physical Lighting Engine once map is ready
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || !meta) return;
+    if (!map || !mapReady) return;
 
-    const metaKey = `${meta.center.lat}:${meta.center.lon}:${glRestoreCount}`;
-    if (sunLayerRef.current && sunLayerMetaKeyRef.current === metaKey) return;
+    if (sunLayerRef.current && sunLayerVersionRef.current === glRestoreCount) return;
 
     if (map.getLayer('lezarde-webgl-sun')) {
       map.removeLayer('lezarde-webgl-sun');
     }
 
-    const layer = createWebGLSunLayer(meta);
+    const layer = createWebGLSunLayer();
     sunLayerRef.current = layer;
-    sunLayerMetaKeyRef.current = metaKey;
+    sunLayerVersionRef.current = glRestoreCount;
 
     const beforeId = map.getLayer('alt-routes-line') ? 'alt-routes-line' : undefined;
     map.addLayer(layer, beforeId);
 
     layer.setEnvironment(latestEnvRef.current);
-    if (latestBuildingsRef.current) {
+    if (pendingFocusRef.current) {
+      layer.setFocusArea(pendingFocusRef.current.center, pendingFocusRef.current.radius);
+    }
+    if (pendingTilesRef.current.size > 0) {
+      for (const pack of pendingTilesRef.current.values()) {
+        layer.upsertTile(pack);
+      }
+      pendingTilesRef.current.clear();
+    } else if (latestBuildingsRef.current) {
       layer.setBuildings(latestBuildingsRef.current);
     }
-  }, [mapReady, meta, glRestoreCount]);
+  }, [mapReady, glRestoreCount]);
 
-  // 4b. Sync IGN 3D buildings into merged GPU BufferGeometry
+  // 4b. Sync legacy monolithic 3D buildings pack (if provided)
   useEffect(() => {
-    sunLayerRef.current?.setBuildings(buildingsPack);
+    if (buildingsPack) {
+      sunLayerRef.current?.setBuildings(buildingsPack);
+    }
   }, [buildingsPack]);
 
   // 5. Sync physical sun, sky condition, weather shadows & night veil
@@ -481,7 +656,9 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     if (activeLoop.stop) {
       const el = document.createElement('div');
       el.className = showSun ? 'bs-stop-marker' : 'bs-stop-marker bs-stop-marker--muted';
-      const stopSvg = STOP_MARKER_SVGS[activeLoop.stop.category];
+      const stopSvg = Object.hasOwn(STOP_MARKER_SVGS, activeLoop.stop.category)
+        ? STOP_MARKER_SVGS[activeLoop.stop.category]
+        : undefined;
       if (stopSvg) el.appendChild(createStaticSvgFragment(stopSvg));
       const labelSpan = document.createElement('span');
       labelSpan.textContent = activeLoop.stop.name;
@@ -493,8 +670,10 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
       placedPts.push({ lat: activeLoop.stop.lat, lon: activeLoop.stop.lon });
     }
 
+    // Scale minimum separation between waypoint pills with route length so 50-min walks never stack labels
+    const minSpotDistM = Math.max(150, Math.min(340, Math.round(activeLoop.distanceMeters * 0.085)));
     for (const sp of activeLoop.spots.slice(0, 4)) {
-      if (isTooClose(sp.lat, sp.lon, 140)) continue;
+      if (isTooClose(sp.lat, sp.lon, minSpotDistM)) continue;
       const el = document.createElement('div');
       el.className = showSun ? 'bs-spot-marker' : 'bs-spot-marker bs-spot-marker--muted';
       if (showSun) {
@@ -523,15 +702,23 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mapReady, loops, selectedLoopId, hasDirectSun, fitTrigger]);
 
-  // 7. Live GPS marker
+  // 7. Live GPS marker (hidden outside walk mode when start marker is already the GPS dot to avoid double halo)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || !userGpsPos) return;
+    if (!map || !mapReady) return;
+
+    if (!userGpsPos || (!walkingLoop && isStartGps)) {
+      if (gpsMarkerRef.current) {
+        gpsMarkerRef.current.remove();
+        gpsMarkerRef.current = null;
+      }
+      return;
+    }
 
     if (!gpsMarkerRef.current) {
       const el = document.createElement('div');
       el.className = 'bs-gps-marker';
-      el.title = 'Votre position en direct';
+      el.title = 'Ma position en direct';
       gpsMarkerRef.current = new maplibregl.Marker({ element: el })
         .setLngLat([userGpsPos.lon, userGpsPos.lat])
         .addTo(map);
@@ -543,11 +730,11 @@ export const BordeauxMap = forwardRef<BordeauxMapHandle, BordeauxMapProps>(funct
       map.easeTo({
         center: [userGpsPos.lon, userGpsPos.lat],
         zoom: Math.max(map.getZoom(), 16.8),
-        pitch: is3D ? 52 : 0,
+        pitch: 52,
         duration: 600,
       });
     }
-  }, [mapReady, userGpsPos, walkingLoop, followGps, is3D]);
+  }, [mapReady, userGpsPos, walkingLoop, followGps, isStartGps]);
 
   return (
     <div

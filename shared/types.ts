@@ -40,7 +40,7 @@ export interface CityBbox {
 }
 
 export interface DatasetMeta {
-  city: string;
+  city?: string;
   zone?: string;
   center: LatLon;
   bbox: CityBbox;
@@ -51,7 +51,9 @@ export interface DatasetMeta {
 
 export interface ConfigResponse {
   defaultStart: StartPoint;
-  meta: DatasetMeta;
+  timezone?: string;
+  tileZoom: number;
+  detectedFromIp?: boolean;
 }
 
 export interface SunPosition {
@@ -129,6 +131,9 @@ export interface WeatherDay {
 
 export interface WeatherResponse {
   fetchedAt: string;
+  timezone: string;
+  timezoneAbbreviation?: string;
+  utcOffsetSeconds?: number;
   days: WeatherDay[];
 }
 
@@ -182,6 +187,7 @@ export interface RouteLoop {
 export interface RoutesResponse {
   mode: RouteMode;
   time: string;
+  timezone?: string;
   sun: {
     altitudeDeg: number;
     azimuthDeg: number;
@@ -196,6 +202,7 @@ export interface RoutesResponse {
   evaluatedCount: number;
   validCount: number;
   loops: RouteLoop[];
+  tileCache?: 'HIT' | 'PARTIAL' | 'MISS';
   error?: string;
 }
 
@@ -235,16 +242,45 @@ export type RoofMaterialCode = 0 | 1 | 2 | 3 | 4;
  */
 export type CompactBuilding = number[];
 
+export interface BuildingsOrigin {
+  lat: number;
+  lon: number;
+  metersPerDegLat: number;
+  metersPerDegLon: number;
+}
+
 export interface BuildingsPack {
   schemaVersion?: number;
+  origin: BuildingsOrigin;
   bounds: BuildingsBounds;
+  radius?: number;
   count: number;
   buildings: CompactBuilding[];
+  tileCache?: 'HIT' | 'PARTIAL' | 'MISS';
 }
+
+export interface BuildingsTilePack {
+  schemaVersion: 2;
+  tileKey: string;
+  z: number;
+  x: number;
+  y: number;
+  origin: BuildingsOrigin;
+  count: number;
+  buildings: CompactBuilding[];
+  tileCache?: 'HIT' | 'PARTIAL' | 'MISS';
+}
+
+export type GeocodePlaceKind = 'city' | 'street' | 'address' | 'poi';
 
 export interface GeocodeResult {
   label: string;
+  title?: string;
+  subtitle?: string;
+  kind?: GeocodePlaceKind;
   lon: number;
   lat: number;
   city?: string;
+  country?: string;
+  distanceMeters?: number;
 }
