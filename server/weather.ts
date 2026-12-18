@@ -626,7 +626,7 @@ async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> 
         subline:
           leastBadSlot && leastBadSublineDetail
             ? `Le moins pire : ${leastBadSlot.hour}h (${leastBadSublineDetail})`
-            : 'Parcours piétons proposés sans recherche de soleil',
+            : 'Parcours agréables proposés sans recherche de soleil',
       };
     } else {
       verdict = {

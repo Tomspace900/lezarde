@@ -148,8 +148,6 @@ interface ScoredLoop {
   distAccuracy: number;
   compactness: number;
   pleasantPct: number;
-  pedestrianPct: number;
-  pedestrianOutsideGreenPct: number;
   greenRatio: number;
   forestRatio: number;
   waterfrontRatio: number;
@@ -186,7 +184,6 @@ const HIGHWAY_PLEASANTNESS: Record<string, number> = {
 };
 
 const BUSY_HIGHWAYS = new Set(['primary', 'secondary']);
-const PEDESTRIAN_HIGHWAYS = new Set(['pedestrian', 'footway', 'path', 'track', 'steps', 'living_street']);
 
 const STOP_META: Record<Exclude<StopCategory, 'none'>, { label: string; icon: string }> = {
   cafe: { label: 'Café', icon: '☕' },
@@ -1788,8 +1785,6 @@ export class WalkRouter {
     let forestLen = 0;
     let waterfrontLen = 0;
     let pleasantLen = 0;
-    let pedestrianLen = 0;
-    let nonGreenPedestrianLen = 0;
     let busyLen = 0;
     let repeatedLen = 0;
     const edgeCounts = new Map<number, number>();
@@ -1824,12 +1819,6 @@ export class WalkRouter {
       if (edge.isForestEdge) forestLen += edge.len;
       if (edge.isWaterfront) waterfrontLen += edge.len;
       pleasantLen += edge.len * edge.pleasantness;
-      if (PEDESTRIAN_HIGHWAYS.has(edge.hw)) {
-        pedestrianLen += edge.len;
-        if (!edge.isParkEdge && !edge.isForestEdge) {
-          nonGreenPedestrianLen += edge.len;
-        }
-      }
       if (edge.isBusy) busyLen += edge.len;
       if (edge.spotTag) highlightSet.add(edge.spotTag);
 
@@ -1895,11 +1884,6 @@ export class WalkRouter {
     const waterfrontRatio = waterfrontLen / totalLen;
     const greenPct = Math.round(greenRatio * 100);
     const waterfrontPct = Math.round(waterfrontRatio * 100);
-    const pedestrianPct = Math.round((pedestrianLen / totalLen) * 100);
-    const pedestrianOutsideGreenPct = Math.min(
-      Math.max(0, 100 - greenPct),
-      Math.round((nonGreenPedestrianLen / totalLen) * 100)
-    );
     const sunOutsideGreenPct = hasDirectSun
       ? Math.min(Math.max(0, 100 - greenPct), Math.round((nonGreenSunLen / totalLen) * sunshineFactor * 100))
       : 0;
@@ -1946,8 +1930,6 @@ export class WalkRouter {
       distAccuracy,
       compactness,
       pleasantPct: Math.round(avgPleasant * 100),
-      pedestrianPct,
-      pedestrianOutsideGreenPct,
       greenRatio,
       forestRatio,
       waterfrontRatio,
@@ -2048,8 +2030,6 @@ export class WalkRouter {
       skyCondition: weather.skyCondition,
       hasDirectSun,
       pleasantPct: loop.pleasantPct,
-      pedestrianPct: loop.pedestrianPct,
-      pedestrianOutsideGreenPct: loop.pedestrianOutsideGreenPct,
       greenPct: loop.greenPct,
       waterfrontPct: loop.waterfrontPct,
       sunOutsideGreenPct: loop.sunOutsideGreenPct,
@@ -2297,7 +2277,7 @@ export class WalkRouter {
             ? 'Soleil & agréable'
             : 'Éclaircies & agréable'
         : isRain
-          ? 'Piéton & abrité'
+          ? 'Abrité'
           : 'Plus agréable';
       candidates.push({ ...rPrimary, badge: primaryBadge });
     }
@@ -2319,7 +2299,7 @@ export class WalkRouter {
       const used = new Set(rPrimary.edgeSeq);
       const pen = this.markCorridorPenalty(rPrimary.nodeSeq, startIdx, new Set([startIdx, endIdx]));
       const rAlt = this.dijkstra(startIdx, endIdx, primaryCost, used, pen);
-      if (rAlt) candidates.push({ ...rAlt, badge: 'Variante piétonne' });
+      if (rAlt) candidates.push({ ...rAlt, badge: 'Variante' });
     }
 
     // 5. Via top spots/stops in corridor
@@ -2376,8 +2356,6 @@ export class WalkRouter {
       let forestLen = 0;
       let waterfrontLen = 0;
       let pleasantLen = 0;
-      let pedestrianLen = 0;
-      let nonGreenPedestrianLen = 0;
       let busyLen = 0;
       const xyPoly: [number, number][] = [];
       const segments: RouteSegment[] = [];
@@ -2401,12 +2379,6 @@ export class WalkRouter {
         if (edge.isForestEdge) forestLen += edge.len;
         if (edge.isWaterfront) waterfrontLen += edge.len;
         pleasantLen += edge.len * edge.pleasantness;
-        if (PEDESTRIAN_HIGHWAYS.has(edge.hw)) {
-          pedestrianLen += edge.len;
-          if (!edge.isParkEdge && !edge.isForestEdge) {
-            nonGreenPedestrianLen += edge.len;
-          }
-        }
         if (edge.isBusy) busyLen += edge.len;
         if (edge.spotTag) highlightSet.add(edge.spotTag);
 
@@ -2468,11 +2440,6 @@ export class WalkRouter {
       const waterfrontRatio = waterfrontLen / totalLen;
       const greenPct = Math.round(greenRatio * 100);
       const waterfrontPct = Math.round(waterfrontRatio * 100);
-      const pedestrianPct = Math.round((pedestrianLen / totalLen) * 100);
-      const pedestrianOutsideGreenPct = Math.min(
-        Math.max(0, 100 - greenPct),
-        Math.round((nonGreenPedestrianLen / totalLen) * 100)
-      );
       const sunOutsideGreenPct = hasDirectSun
         ? Math.min(Math.max(0, 100 - greenPct), Math.round((nonGreenSunLen / totalLen) * sunshineFactor * 100))
         : 0;
@@ -2506,8 +2473,6 @@ export class WalkRouter {
         distAccuracy: 1,
         compactness: 1,
         pleasantPct: Math.round(avgPleasant * 100),
-        pedestrianPct,
-        pedestrianOutsideGreenPct,
         greenRatio,
         forestRatio,
         waterfrontRatio,
@@ -2616,8 +2581,6 @@ export class WalkRouter {
         skyCondition: weather.skyCondition,
         hasDirectSun,
         pleasantPct: item.pleasantPct,
-        pedestrianPct: item.pedestrianPct,
-        pedestrianOutsideGreenPct: item.pedestrianOutsideGreenPct,
         greenPct: item.greenPct,
         waterfrontPct: item.waterfrontPct,
         sunOutsideGreenPct: item.sunOutsideGreenPct,

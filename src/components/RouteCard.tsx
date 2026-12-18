@@ -3,7 +3,6 @@ import {
   CaretDown,
   Compass,
   DownloadSimple,
-  Footprints,
   NavigationArrow,
   Sun,
   Tree,
@@ -72,13 +71,7 @@ export function RouteCard({
     ? Math.max(0, Math.min(100 - greenPct, loop.sunOutsideGreenPct ?? Math.max(0, loop.sunPct - greenPct)))
     : 0;
   const shadeOutGreenPct = Math.max(0, 100 - greenPct - sunOutGreenPct);
-  const pedestrianPct = Math.max(0, Math.min(100, loop.pedestrianPct ?? 0));
-  const pedOutGreenPct = Math.max(
-    0,
-    Math.min(100 - greenPct, loop.pedestrianOutsideGreenPct ?? Math.max(0, pedestrianPct - greenPct))
-  );
-  const showPedestrianInBadge = !statusBadgeText && greenPct < 8;
-  const showBottomBar = hasDirectSun || greenPct >= 5 || pedOutGreenPct > 0;
+  const showBottomBar = hasDirectSun || greenPct >= 5;
 
   const badgeToneClass = (() => {
     const b = (loop.badge ?? '').toLowerCase();
@@ -90,7 +83,6 @@ export function RouteCard({
       b.includes('eau') ||
       b.includes('vent') ||
       b.includes('direct') ||
-      b.includes('piéton') ||
       b.includes('variante') ||
       !hasDirectSun
     ) {
@@ -177,17 +169,7 @@ export function RouteCard({
             <Tree weight="duotone" size={14} className="shrink-0 text-[#4D7C5F]" aria-hidden="true" />
             <span>{greenPct}%</span>
           </span>
-        ) : (
-          <span
-            title="Part du trajet sur rues piétonnes, allées et sentiers"
-            className={`inline-flex shrink-0 items-center gap-1 rounded-full bg-[#4A5D73]/12 font-bold tabular-nums text-[#334155] ${
-              showDetails ? 'px-2.5 py-0.5 text-[12.5px]' : 'px-2 py-0.5 text-[11.5px]'
-            }`}
-          >
-            <Footprints weight="duotone" size={13} className="shrink-0 text-[#4A5D73]" aria-hidden="true" />
-            <span>{pedestrianPct}% piéton</span>
-          </span>
-        )}
+        ) : null}
       </div>
 
       {/* Single-line Metrics */}
@@ -200,17 +182,6 @@ export function RouteCard({
             <span aria-hidden="true">·</span>
             <span title="Dénivelé positif cumulé" className="font-medium text-[#5C544B]">
               D+ {loop.elevationGainM} m
-            </span>
-          </>
-        )}
-        {!showPedestrianInBadge && (
-          <>
-            <span aria-hidden="true">·</span>
-            <span
-              title="Part du trajet sur rues piétonnes, allées et sentiers"
-              className="font-medium text-[#5C544B]"
-            >
-              {pedestrianPct}% piéton
             </span>
           </>
         )}
@@ -319,17 +290,9 @@ export function RouteCard({
               </>
             )
           ) : (
-            <>
-              {greenPct > 0 && (
-                <div className="h-full bg-[#4D7C5F]" style={{ width: `${greenPct}%` }} />
-              )}
-              {pedOutGreenPct > 0 && (
-                <div
-                  className="h-full bg-[#4A5D73]/75"
-                  style={{ width: `${pedOutGreenPct}%` }}
-                />
-              )}
-            </>
+            greenPct > 0 && (
+              <div className="h-full bg-[#4D7C5F]" style={{ width: `${greenPct}%` }} />
+            )
           )}
         </div>
       )}

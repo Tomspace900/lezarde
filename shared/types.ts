@@ -188,8 +188,6 @@ export interface RouteLoop {
   skyCondition: SkyCondition;
   hasDirectSun: boolean;
   pleasantPct: number;
-  pedestrianPct?: number;
-  pedestrianOutsideGreenPct?: number;
   greenPct?: number;
   waterfrontPct?: number;
   sunOutsideGreenPct?: number;

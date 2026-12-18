@@ -1167,7 +1167,7 @@ export function App() {
         ? loop.effectivePreference === 'shade'
           ? `${Math.max(0, 100 - loop.sunPct)}% à l’ombre`
           : `${loop.sunPct}% au soleil`
-        : 'Parcours piéton';
+        : 'En balade';
       setWalkMetrics(`${walkPrefix} · ${loop.durationMin} min (${km} km)`);
 
       await acquireWakeLock(sessionId);

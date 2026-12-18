@@ -8,7 +8,11 @@ export async function downloadLoopGpx(loop: RouteLoop): Promise<void> {
   const pts = loop.fullCoords
     .map(([lon, lat]) => `      <trkpt lat="${lat.toFixed(6)}" lon="${lon.toFixed(6)}"></trkpt>`)
     .join('\n');
-  const sunTag = loop.hasDirectSun ? `${loop.sunPct}% soleil` : `${loop.pedestrianPct ?? 0}% piéton`;
+  const sunTag = loop.hasDirectSun
+    ? `${loop.sunPct}% soleil`
+    : (loop.greenPct ?? 0) >= 8
+      ? `${loop.greenPct}% parcs`
+      : `${loop.durationMin} min`;
   const gpx = `<?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1" creator="Lézarde" xmlns="http://www.topografix.com/GPX/1/1">
   <trk>

@@ -149,7 +149,7 @@ export function RouteDeck({
       ? 'Chargement des rues et de l’ensoleillement local'
       : hasDirectSun
         ? 'Analyse des ombres portées en temps réel'
-        : 'Sélection des rues piétonnes et parcs les plus agréables';
+        : 'Sélection des parcs et rues les plus agréables';
 
     return (
       <div className={layout === 'mobile' ? 'px-3' : ''}>
@@ -199,8 +199,6 @@ export function RouteDeck({
         parts.push(`${pct}% ${isShade ? 'frais' : 'soleil'}`);
       } else if (greenPct >= 8) {
         parts.push(`${greenPct}% vert`);
-      } else {
-        parts.push(`${activeLoop.pedestrianPct ?? 0}% piéton`);
       }
       return parts.join(' · ');
     })();
