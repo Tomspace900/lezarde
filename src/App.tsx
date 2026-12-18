@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Tabs } from '@base-ui/react/tabs';
+import { Crosshair, DownloadSimple, Sun, Tree } from '@phosphor-icons/react';
 import type {
   BuildingsTilePack,
   ConfigResponse,
@@ -10,25 +11,28 @@ import type {
   SkyCondition,
   StartPoint,
   StopCategory,
+  SunPreference,
   WeatherDay,
   WeatherResponse,
 } from '../shared/types';
 import {
   getBrowserTimeZone,
   getInstantInTimeZone,
+  getNowInTimeZone,
   getSunPositionClient,
   getTodayDateInTimeZone,
 } from './lib/sun';
 import { getCircularBuildingTiles } from './lib/tileMath';
-import { computeLoopProgress } from './lib/gpx';
+import { computeWalkGuidance } from './lib/gpx';
 import { setWalkActiveForPwa } from './lib/pwaUpdate';
 import { WalkMap, type MapPickedLocation, type WalkMapHandle } from './components/WalkMap';
-import { TopHud } from './components/TopHud';
+import { CompassButton, TopHud } from './components/TopHud';
 import { SunDock } from './components/SunDock';
 import { FilterChipsBar } from './components/FilterChipsBar';
 import { RouteDeck } from './components/RouteDeck';
 import { WalkHud } from './components/WalkHud';
 import { MapClickMenu } from './components/MapClickMenu';
+import { MapAttribution } from './components/MapAttribution';
 import { IosInstallDialog } from './components/IosInstallDialog';
 import { SunLoader, WeatherIcon } from './components/Icons';
 
@@ -50,6 +54,53 @@ function detectIosNonStandalone(): boolean {
 }
 
 const LAST_START_STORAGE_KEY = 'lezarde:lastStart:v1';
+const SESSION_PREFS_STORAGE_KEY = 'lezarde:prefs:v1';
+const SESSION_PREFS_TTL_MS = 6 * 3600 * 1000;
+const VALID_DURATIONS = new Set([15, 25, 35, 50]);
+const VALID_STOPS = new Set<StopCategory>(['none', 'cafe', 'restaurant', 'bakery', 'bar', 'park']);
+const VALID_PREFS = new Set<SunPreference>(['auto', 'sun', 'shade']);
+
+interface SavedSessionPrefs {
+  durationMin: number;
+  stopType: StopCategory;
+  sunPreference: SunPreference;
+  wasGps: boolean;
+  savedAt: number;
+}
+
+function readSavedSessionPrefs(): SavedSessionPrefs | null {
+  try {
+    const raw = window.localStorage.getItem(SESSION_PREFS_STORAGE_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw) as Partial<SavedSessionPrefs> | null;
+    if (!p || typeof p !== 'object' || typeof p.savedAt !== 'number') return null;
+    if (Date.now() - p.savedAt > SESSION_PREFS_TTL_MS) return null;
+    return {
+      durationMin:
+        typeof p.durationMin === 'number' && VALID_DURATIONS.has(p.durationMin)
+          ? p.durationMin
+          : 25,
+      stopType: p.stopType && VALID_STOPS.has(p.stopType) ? p.stopType : 'none',
+      sunPreference:
+        p.sunPreference && VALID_PREFS.has(p.sunPreference) ? p.sunPreference : 'auto',
+      wasGps: Boolean(p.wasGps),
+      savedAt: p.savedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveSessionPrefsToStorage(prefs: Omit<SavedSessionPrefs, 'savedAt'>): void {
+  try {
+    window.localStorage.setItem(
+      SESSION_PREFS_STORAGE_KEY,
+      JSON.stringify({ ...prefs, savedAt: Date.now() })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 const FALLBACK_INITIAL_START: StartPoint = {
   label: 'Bordeaux, France',
@@ -121,13 +172,14 @@ function buildRouteCacheKey(args: {
   minutes: number;
   duration: number;
   stop: StopCategory;
+  pref: SunPreference;
   tz: string;
 }): string {
   const destPart =
     args.mode === 'point-to-point' && args.destLat !== undefined && args.destLon !== undefined
       ? `${args.destLat.toFixed(5)},${args.destLon.toFixed(5)}`
       : '-';
-  return `${args.mode}|${args.startLat.toFixed(5)},${args.startLon.toFixed(5)}|${destPart}|${args.date}|${args.minutes}|${args.duration}|${args.stop}|${args.tz}`;
+  return `${args.mode}|${args.startLat.toFixed(5)},${args.startLon.toFixed(5)}|${destPart}|${args.date}|${args.minutes}|${args.duration}|${args.stop}|${args.pref}|${args.tz}`;
 }
 
 function getCachedRoute(
@@ -155,7 +207,21 @@ function setCachedRoute(
   cache.set(key, value);
 }
 
-function pickDefaultMinutesForDay(day: WeatherDay): number {
+function pickDefaultMinutesForDay(day: WeatherDay, timeZone?: string): number {
+  if (timeZone) {
+    const now = getNowInTimeZone(timeZone);
+    if (day.date === now.dateStr) {
+      const nowHour = Math.floor(now.minutes / 60);
+      const nowSlot = day.hours.find((h) => h.hour === nowHour);
+      if (
+        nowSlot &&
+        nowSlot.isDay &&
+        (nowSlot.skyCondition === 'sunny' || nowSlot.skyCondition === 'partly-cloudy')
+      ) {
+        return Math.min(23 * 60 + 45, Math.round(now.minutes / 5) * 5);
+      }
+    }
+  }
   if (day.bestWindow) {
     return day.bestWindow.startHour * 60 + 30;
   }
@@ -182,10 +248,12 @@ export function App() {
   const browserTimeZone = useMemo(() => getBrowserTimeZone(), []);
 
   const initialSavedStart = useMemo(() => readSavedStart(), []);
+  const initialSavedPrefs = useMemo(() => readSavedSessionPrefs(), []);
+  const initialStart = initialSavedStart ?? FALLBACK_INITIAL_START;
   const [mode, setMode] = useState<RouteMode>('loop');
 
-  const [start, setStart] = useState<StartPoint>(initialSavedStart ?? FALLBACK_INITIAL_START);
-  const [startInput, setStartInput] = useState((initialSavedStart ?? FALLBACK_INITIAL_START).label);
+  const [start, setStart] = useState<StartPoint>(initialStart);
+  const [startInput, setStartInput] = useState(initialStart.label);
   const [isStartGps, setIsStartGps] = useState(false);
 
   const [destination, setDestination] = useState<StartPoint | null>(null);
@@ -200,10 +268,11 @@ export function App() {
   const [selectedDayIdx, setSelectedDayIdx] = useState(0);
   const [selectedDate, setSelectedDate] = useState(() => getTodayDateInTimeZone(browserTimeZone));
   const [minutesOfDay, setMinutesOfDay] = useState(780);
-  const [showRainyRoutes, setShowRainyRoutes] = useState(false);
+  const [mobileDeckCollapsed, setMobileDeckCollapsed] = useState(false);
 
-  const [durationMin, setDurationMin] = useState<number>(25);
-  const [stopType, setStopType] = useState<StopCategory>('none');
+  const [durationMin, setDurationMin] = useState<number>(() => initialSavedPrefs?.durationMin ?? 25);
+  const [stopType, setStopType] = useState<StopCategory>(() => initialSavedPrefs?.stopType ?? 'none');
+  const [sunPreference, setSunPreference] = useState<SunPreference>(() => initialSavedPrefs?.sunPreference ?? 'auto');
   const mapBearingRef = useRef(0);
   const bearingListenersRef = useRef<Set<(deg: number) => void>>(new Set());
 
@@ -244,15 +313,24 @@ export function App() {
   const pendingFitRef = useRef(true);
   const selectedLoopIdRef = useRef<string | null>(null);
   selectedLoopIdRef.current = selectedLoopId;
+  const startRef = useRef(start);
+  startRef.current = start;
+  const userChoseStartRef = useRef(false);
+  const hasAutoSnappedBootGpsRef = useRef(false);
+  const pendingWalkLoopRef = useRef<RouteLoop | null>(null);
   const gpsLocateReqRef = useRef(0);
 
   // Live Walk Mode & GPS
   const [walkingLoop, setWalkingLoop] = useState<RouteLoop | null>(null);
   const [userGpsPos, setUserGpsPos] = useState<LatLon | null>(null);
+  const [userHeadingDeg, setUserHeadingDeg] = useState<number | null>(null);
   const [followGps, setFollowGps] = useState(true);
   const [walkGpsStatus, setWalkGpsStatus] = useState('Recherche GPS…');
   const [walkMetrics, setWalkMetrics] = useState('');
+  const [walkNextCue, setWalkNextCue] = useState<string | null>(null);
+  const [walkSunnySideLabel, setWalkSunnySideLabel] = useState<string | null>(null);
   const gpsWatchRef = useRef<number | null>(null);
+  const prevGpsFixRef = useRef<LatLon | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const walkSessionIdRef = useRef(0);
   const walkProgressIdxRef = useRef(0);
@@ -291,12 +369,23 @@ export function App() {
     };
   }, []);
 
-  // Persist user's chosen start point for next visit
+  // Persist user's chosen start point & filter preferences for next visit
   useEffect(() => {
     if (bootReady) {
       saveStartToStorage(start);
     }
   }, [bootReady, start]);
+
+  useEffect(() => {
+    if (bootReady) {
+      saveSessionPrefsToStorage({
+        durationMin,
+        stopType,
+        sunPreference,
+        wasGps: isStartGps,
+      });
+    }
+  }, [bootReady, durationMin, stopType, sunPreference, isStartGps]);
 
   const sun = useMemo(
     () =>
@@ -308,8 +397,15 @@ export function App() {
     [selectedDate, minutesOfDay, activeTimeZone, start.lat, start.lon]
   );
 
-  const activeDay = weather?.days?.[selectedDayIdx];
+  const activeDay = useMemo(
+    () => weather?.days?.find((d) => d.date === selectedDate),
+    [weather, selectedDate]
+  );
   const otherDay = weather?.days?.[selectedDayIdx === 0 ? 1 : 0];
+  const sunFallback = useMemo(
+    () => ({ dateStr: selectedDate, lat: start.lat, lon: start.lon, timeZone: activeTimeZone }),
+    [selectedDate, start.lat, start.lon, activeTimeZone]
+  );
   const currentWeatherSlot = useMemo(() => {
     const hour = Math.floor(minutesOfDay / 60);
     return activeDay?.hours.find((h) => h.hour === hour);
@@ -332,18 +428,31 @@ export function App() {
             : effectiveSkyCondition === 'partly-cloudy'
               ? 0.55
               : 0));
+  const autoShadeSuggested = Boolean(
+    currentWeatherSlot && currentWeatherSlot.feelsLike >= 28 && effectiveHasDirectSun
+  );
+  const effectivePreference: 'sun' | 'shade' =
+    sunPreference === 'shade'
+      ? 'shade'
+      : sunPreference === 'sun'
+        ? 'sun'
+        : (routesData?.effectivePreference ?? (autoShadeSuggested ? 'shade' : 'sun'));
+
+  const isNowActive = useMemo(() => {
+    const now = getNowInTimeZone(activeTimeZone);
+    return selectedDate === now.dateStr && Math.abs(minutesOfDay - now.minutes) <= 15;
+  }, [activeTimeZone, selectedDate, minutesOfDay]);
 
   const selectDay = useCallback(
     (idx: number) => {
       setSelectedDayIdx(idx);
-      setShowRainyRoutes(false);
       const day = weather?.days?.[idx];
       if (day) {
         setSelectedDate(day.date);
-        setMinutesOfDay(pickDefaultMinutesForDay(day));
+        setMinutesOfDay(pickDefaultMinutesForDay(day, idx === 0 ? activeTimeZone : undefined));
       }
     },
-    [weather]
+    [weather, activeTimeZone]
   );
 
   useEffect(() => {
@@ -395,7 +504,17 @@ export function App() {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
           if (cancelled) return;
-          setUserGpsPos({ lat: pos.coords.latitude, lon: pos.coords.longitude });
+          const fix = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+          setUserGpsPos(fix);
+          if (!hasAutoSnappedBootGpsRef.current && !userChoseStartRef.current) {
+            hasAutoSnappedBootGpsRef.current = true;
+            if (initialSavedPrefs?.wasGps || !initialSavedStart) {
+              setIsStartGps(true);
+              setStart({ lat: fix.lat, lon: fix.lon, label: 'Ma position' });
+              setStartInput('');
+              mapRef.current?.flyToPoint(fix.lat, fix.lon, 15.8);
+            }
+          }
         },
         () => {
           // Ignore passive GPS errors quietly
@@ -431,7 +550,7 @@ export function App() {
       cancelled = true;
       permStatus?.removeEventListener('change', onPermChange);
     };
-  }, []);
+  }, [initialSavedPrefs, initialSavedStart]);
 
   // Live walk mode is allowed only when the user's real GPS position is known AND within the loaded start zone
   const distanceUserToStart = useMemo(() => {
@@ -475,6 +594,7 @@ export function App() {
         }
       }
     })();
+
     return () => {
       controller.abort();
     };
@@ -509,9 +629,8 @@ export function App() {
         const today = data.days[0];
         if (today && (isFirstWeather || isMajorCityJump)) {
           setSelectedDayIdx(0);
-          setShowRainyRoutes(false);
           setSelectedDate(today.date);
-          setMinutesOfDay(pickDefaultMinutesForDay(today));
+          setMinutesOfDay(pickDefaultMinutesForDay(today, data.timezone || browserTimeZone));
         }
       })
       .catch(() => {
@@ -651,9 +770,9 @@ export function App() {
       const sunDesc = top.hasDirectSun
         ? `${top.sunPct}% au soleil`
         : top.skyCondition === 'rain'
-          ? 'parcours calme sous la pluie'
+          ? 'parcours sous la pluie'
           : top.skyCondition === 'overcast'
-            ? 'parcours calme par ciel couvert'
+            ? 'parcours par ciel couvert'
             : 'parcours de nuit';
       setAnnouncement(
         `${nextLoops.length} idées de balades trouvées. ${top.title}, ${top.durationMin} minutes, ${sunDesc}.`
@@ -677,11 +796,12 @@ export function App() {
       mode === 'point-to-point' && destination
         ? `${destination.lat.toFixed(5)},${destination.lon.toFixed(5)}`
         : '-'
-    }|${durationMin}|${stopType}`;
+    }|${durationMin}|${stopType}|${sunPreference}`;
     const geometryChanged = geometryKey !== geometryKeyRef.current;
     if (geometryChanged) {
       geometryKeyRef.current = geometryKey;
       pendingFitRef.current = true;
+      setMobileDeckCollapsed(false);
     }
 
     const prevArea = lastRouteAreaRef.current;
@@ -706,6 +826,7 @@ export function App() {
       minutes: minutesOfDay,
       duration: durationMin,
       stop: stopType,
+      pref: sunPreference,
       tz: activeTimeZone,
     });
 
@@ -721,7 +842,7 @@ export function App() {
       return;
     }
 
-    // Whenever start point, destination, duration, stop, or mode changes on a cache miss,
+    // Whenever start point, destination, duration, stop, preference, or mode changes on a cache miss,
     // immediately hide the stale route on the map and show the rotating SunLoader in RouteDeck.
     // (When only scrubbing time/date, keep existing routes visible for smooth live updates.)
     if (geometryChanged) {
@@ -753,6 +874,7 @@ export function App() {
           duration: String(durationMin),
           sunPriority: '0.82',
           stop: stopType,
+          preference: sunPreference,
         });
         if (mode === 'point-to-point' && destination) {
           params.set('endLat', String(destination.lat));
@@ -815,10 +937,13 @@ export function App() {
     activeTimeZone,
     durationMin,
     stopType,
+    sunPreference,
     applyRoutesResponse,
   ]);
 
   const reverseAndApplyStart = useCallback(async (lat: number, lon: number, knownLabel?: string) => {
+    userChoseStartRef.current = true;
+    pendingWalkLoopRef.current = null;
     gpsLocateReqRef.current++;
     reverseStartAbortRef.current?.abort();
     setIsStartGps(false);
@@ -879,39 +1004,10 @@ export function App() {
     }
   }, []);
 
-  const handleUseCurrentLocation = useCallback(() => {
-    if (!('geolocation' in navigator)) {
-      showToast('Géolocalisation non disponible sur ce navigateur.');
-      return;
-    }
-    if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
-      showToast('Sur smartphone, le GPS (et la PWA) exigent HTTPS — ok sur localhost ou après déploiement.', 5000);
-      return;
-    }
-    const reqId = ++gpsLocateReqRef.current;
-    reverseStartAbortRef.current?.abort();
-    showToast('On te repère au soleil…', 1800);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        if (gpsLocateReqRef.current !== reqId) return;
-        const { latitude, longitude } = pos.coords;
-        setUserGpsPos({ lat: latitude, lon: longitude });
-        setIsStartGps(true);
-        setStart({ lat: latitude, lon: longitude, label: 'Ma position' });
-        setStartInput('');
-        mapRef.current?.flyToPoint(latitude, longitude, 16);
-        showToast('Départ calé sur ta position', 2200);
-      },
-      (err) => {
-        if (gpsLocateReqRef.current !== reqId) return;
-        showToast(err.code === 1 ? 'Autorisation de position refusée.' : 'Impossible de récupérer le GPS.');
-      },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
-    );
-  }, [showToast]);
-
   const handleSwapEndpoints = () => {
     if (!destination) return;
+    userChoseStartRef.current = true;
+    pendingWalkLoopRef.current = null;
     gpsLocateReqRef.current++;
     reverseStartAbortRef.current?.abort();
     reverseDestAbortRef.current?.abort();
@@ -927,7 +1023,11 @@ export function App() {
   const stopWalkMode = useCallback((refit = true) => {
     walkSessionIdRef.current++;
     walkProgressIdxRef.current = 0;
+    prevGpsFixRef.current = null;
     setWalkingLoop(null);
+    setUserHeadingDeg(null);
+    setWalkNextCue(null);
+    setWalkSunnySideLabel(null);
     if (gpsWatchRef.current !== null) {
       navigator.geolocation.clearWatch(gpsWatchRef.current);
       gpsWatchRef.current = null;
@@ -983,24 +1083,42 @@ export function App() {
       gpsWatchRef.current = navigator.geolocation.watchPosition(
         (pos) => {
           if (walkSessionIdRef.current !== sessionId) return;
-          const { latitude, longitude, accuracy } = pos.coords;
+          const { latitude, longitude, accuracy, heading } = pos.coords;
+          const prevFix = prevGpsFixRef.current;
+          prevGpsFixRef.current = { lat: latitude, lon: longitude };
           setUserGpsPos({ lat: latitude, lon: longitude });
-          const prog = computeLoopProgress(
-            loop.fullCoords,
-            latitude,
-            longitude,
-            walkProgressIdxRef.current
-          );
+
+          if (heading !== null && Number.isFinite(heading)) {
+            setUserHeadingDeg(heading);
+          } else if (prevFix && approxDistMeters(prevFix, { lat: latitude, lon: longitude }) >= 4) {
+            const mPerLon = 111320 * Math.cos((latitude * Math.PI) / 180);
+            const dx = (longitude - prevFix.lon) * mPerLon;
+            const dy = (latitude - prevFix.lat) * 111132;
+            const brg = ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360;
+            setUserHeadingDeg((cur) => cur ?? brg);
+          }
+
+          const prog = computeWalkGuidance(loop, latitude, longitude, walkProgressIdxRef.current);
           walkProgressIdxRef.current = prog.matchedIdx;
+          setWalkNextCue(prog.nextCueText);
+          setWalkSunnySideLabel(prog.sunnySideLabel);
+
           const remKm = (prog.remainingMeters / 1000).toFixed(2).replace('.', ',');
           const remMin = Math.max(1, Math.round(prog.remainingMeters / 75));
+          const activeLabel = !loop.hasDirectSun
+            ? 'Balade en cours'
+            : loop.effectivePreference === 'shade'
+              ? 'Balade au frais'
+              : 'En train de lézarder';
           setWalkGpsStatus(
             prog.offTrackMeters > 60
               ? `À ${Math.round(prog.offTrackMeters)} m du tracé · ±${Math.round(accuracy)} m`
-              : `En train de lézarder · ±${Math.round(accuracy)} m`
+              : `${activeLabel} · ±${Math.round(accuracy)} m`
           );
           const sunTag = loop.hasDirectSun
-            ? `${loop.sunPct}% au soleil`
+            ? loop.effectivePreference === 'shade'
+              ? `${Math.max(0, 100 - loop.sunPct)}% à l’ombre`
+              : `${loop.sunPct}% au soleil`
             : loop.skyCondition === 'rain'
               ? 'Pluie'
               : loop.skyCondition === 'overcast'
@@ -1018,8 +1136,10 @@ export function App() {
   );
 
   const startWalkMode = useCallback(
-    async (loop: RouteLoop) => {
-      if (!canStartWalk) return;
+    async (loop: RouteLoop, gpsOverride?: LatLon) => {
+      const effectiveGps = gpsOverride ?? userGpsPos;
+      const distToStart = effectiveGps ? approxDistMeters(effectiveGps, startRef.current) : null;
+      if (distToStart === null || distToStart > WALK_START_MAX_DIST_METERS) return;
       const sessionId = ++walkSessionIdRef.current;
       walkProgressIdxRef.current = 0;
       setPickedPoint(null);
@@ -1029,10 +1149,25 @@ export function App() {
       setWalkingLoop(loop);
       setFollowGps(true);
 
+      // Request iOS Safari compass permission inside the user gesture when available
+      const DeviceOri = window.DeviceOrientationEvent as
+        | (typeof DeviceOrientationEvent & { requestPermission?: () => Promise<string> })
+        | undefined;
+      if (DeviceOri && typeof DeviceOri.requestPermission === 'function') {
+        void DeviceOri.requestPermission().catch(() => {});
+      }
+
+      const initPos = effectiveGps ?? startRef.current;
+      const initGuidance = computeWalkGuidance(loop, initPos.lat, initPos.lon, 0);
+      setWalkNextCue(initGuidance.nextCueText);
+      setWalkSunnySideLabel(initGuidance.sunnySideLabel);
+
       const km = (loop.distanceMeters / 1000).toFixed(1).replace('.', ',');
       const walkPrefix = loop.hasDirectSun
-        ? `${loop.sunPct}% au soleil`
-        : 'Parcours calme';
+        ? loop.effectivePreference === 'shade'
+          ? `${Math.max(0, 100 - loop.sunPct)}% à l’ombre`
+          : `${loop.sunPct}% au soleil`
+        : 'Parcours piéton';
       setWalkMetrics(`${walkPrefix} · ${loop.durationMin} min (${km} km)`);
 
       await acquireWakeLock(sessionId);
@@ -1040,8 +1175,77 @@ export function App() {
 
       startGpsWatch(loop, sessionId);
     },
-    [canStartWalk, acquireWakeLock, startGpsWatch]
+    [userGpsPos, acquireWakeLock, startGpsWatch]
   );
+
+  const handleUseCurrentLocation = useCallback(
+    (loopToStart?: RouteLoop) => {
+      if (!('geolocation' in navigator)) {
+        showToast('Géolocalisation non disponible sur ce navigateur.');
+        return;
+      }
+      if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
+        showToast('Sur smartphone, le GPS (et la PWA) exigent HTTPS — ok sur localhost ou après déploiement.', 5000);
+        return;
+      }
+      userChoseStartRef.current = true;
+      pendingWalkLoopRef.current = loopToStart ?? null;
+      const reqId = ++gpsLocateReqRef.current;
+      reverseStartAbortRef.current?.abort();
+      showToast('On te repère au soleil…', 1800);
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (gpsLocateReqRef.current !== reqId) return;
+          const fix = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+          setUserGpsPos(fix);
+          const pendingLoop = pendingWalkLoopRef.current;
+          pendingWalkLoopRef.current = null;
+
+          if (pendingLoop && approxDistMeters(fix, startRef.current) <= 250) {
+            void startWalkMode(pendingLoop, fix);
+            return;
+          }
+
+          setIsStartGps(true);
+          setStart({ lat: fix.lat, lon: fix.lon, label: 'Ma position' });
+          setStartInput('');
+          mapRef.current?.flyToPoint(fix.lat, fix.lon, 16);
+          showToast(
+            pendingLoop
+              ? 'Position trouvée — tes parcours se mettent à jour'
+              : 'Départ calé sur ta position',
+            2200
+          );
+        },
+        (err) => {
+          if (gpsLocateReqRef.current !== reqId) return;
+          pendingWalkLoopRef.current = null;
+          showToast(err.code === 1 ? 'Autorisation de position refusée.' : 'Impossible de récupérer le GPS.');
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
+      );
+    },
+    [showToast, startWalkMode]
+  );
+
+  // Device compass listener while walking
+  useEffect(() => {
+    if (!walkingLoop) return;
+    const onOrient = (e: Event) => {
+      const ev = e as DeviceOrientationEvent & { webkitCompassHeading?: number };
+      if (typeof ev.webkitCompassHeading === 'number' && Number.isFinite(ev.webkitCompassHeading)) {
+        setUserHeadingDeg(ev.webkitCompassHeading);
+      } else if (ev.absolute && typeof ev.alpha === 'number' && Number.isFinite(ev.alpha)) {
+        setUserHeadingDeg((360 - ev.alpha) % 360);
+      }
+    };
+    window.addEventListener('deviceorientationabsolute', onOrient);
+    window.addEventListener('deviceorientation', onOrient);
+    return () => {
+      window.removeEventListener('deviceorientationabsolute', onOrient);
+      window.removeEventListener('deviceorientation', onOrient);
+    };
+  }, [walkingLoop]);
 
   useEffect(() => {
     if (!walkingLoop) return;
@@ -1065,6 +1269,15 @@ export function App() {
     setMinutesOfDay(mins);
   }, []);
 
+  const handleJumpNow = useCallback(() => {
+    const now = getNowInTimeZone(activeTimeZone);
+    setSelectedDayIdx(0);
+    setSelectedDate(now.dateStr);
+    const snapped = Math.round(now.minutes / 5) * 5;
+    routeDelayRef.current = 40;
+    setMinutesOfDay(snapped);
+  }, [activeTimeZone]);
+
   const handleResetNorth = useCallback(() => {
     mapRef.current?.resetNorth();
   }, []);
@@ -1085,10 +1298,16 @@ export function App() {
   const handleModeChange = useCallback((nextMode: RouteMode) => {
     setMode(nextMode);
     setPickedPoint(null);
+    if (nextMode === 'loop') {
+      reverseDestAbortRef.current?.abort();
+      setDestination(null);
+      setDestInput('');
+    }
   }, []);
 
   const handleUserSelectLoop = useCallback((id: string) => {
     setSelectedLoopId(id);
+    setMobileDeckCollapsed(false);
     setFitTrigger((v) => v + 1);
   }, []);
 
@@ -1100,23 +1319,33 @@ export function App() {
     const text = pw
       ? `Meilleur moment : ${bw.startHour}h–${bw.endHour}h · Possible ${pw.startHour}h–${pw.endHour}h`
       : `Meilleur moment : ${bw.startHour}h–${bw.endHour}h · ${Math.round(bw.temp)}°`;
-    return { text, skyCondition, weatherLabel: bw.weatherLabel };
+    return {
+      text,
+      skyCondition,
+      weatherLabel: bw.weatherLabel,
+      startMinutes: bw.startHour * 60 + 30,
+    };
   }, [activeDay]);
 
-  const dayTabs = (
-    <Tabs.Root value={String(selectedDayIdx)} onValueChange={(v) => selectDay(Number(v))}>
-      <Tabs.List className="inline-flex rounded-full bg-[#EAE0CF]/85 p-0.5" aria-label="Jour">
+  const modeTabs = (
+    <Tabs.Root
+      value={effectivePreference}
+      onValueChange={(v) => setSunPreference(v === 'shade' ? 'shade' : 'sun')}
+    >
+      <Tabs.List className="inline-flex rounded-full bg-[#EAE0CF]/85 p-0.5" aria-label="Ambiance">
         <Tabs.Tab
-          value="0"
-          className="min-h-6.5 cursor-pointer rounded-full px-2 text-[11px] font-semibold text-[#5C544B] transition hover:text-[#1F1B16] data-[active]:bg-white data-[active]:text-[#1F1B16] data-[active]:shadow-xs md:px-2.5 md:text-xs"
+          value="sun"
+          className="inline-flex min-h-7.5 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold text-[#5C544B] transition hover:text-[#1F1B16] data-[active]:bg-white data-[active]:text-[#1F1B16] data-[active]:shadow-xs md:text-xs"
         >
-          Auj.
+          <Sun weight="duotone" size={13} className="shrink-0 text-[#E8921A]" aria-hidden="true" />
+          <span>Soleil</span>
         </Tabs.Tab>
         <Tabs.Tab
-          value="1"
-          className="min-h-6.5 cursor-pointer rounded-full px-2 text-[11px] font-semibold text-[#5C544B] transition hover:text-[#1F1B16] data-[active]:bg-white data-[active]:text-[#1F1B16] data-[active]:shadow-xs md:px-2.5 md:text-xs"
+          value="shade"
+          className="inline-flex min-h-7.5 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold text-[#5C544B] transition hover:text-[#1F1B16] data-[active]:bg-white data-[active]:text-[#1F1B16] data-[active]:shadow-xs md:text-xs"
         >
-          Dem.
+          <Tree weight="duotone" size={13} className="shrink-0 text-[#4D7C5F]" aria-hidden="true" />
+          <span>Frais</span>
         </Tabs.Tab>
       </Tabs.List>
     </Tabs.Root>
@@ -1134,6 +1363,8 @@ export function App() {
     onModeChange: handleModeChange,
     onStartInputChange: setStartInput,
     onSelectStart: (item: { lat: number; lon: number; label: string }) => {
+      userChoseStartRef.current = true;
+      pendingWalkLoopRef.current = null;
       gpsLocateReqRef.current++;
       reverseStartAbortRef.current?.abort();
       setIsStartGps(false);
@@ -1144,20 +1375,17 @@ export function App() {
         reverseDestAbortRef.current?.abort();
         setDestination(null);
         setDestInput('');
+        setMode('loop');
       }
       mapRef.current?.flyToPoint(item.lat, item.lon, 15.8);
     },
-    onLocate: handleUseCurrentLocation,
+    onLocate: () => handleUseCurrentLocation(),
     onDestInputChange: setDestInput,
     onSelectDest: (item: { lat: number; lon: number; label: string }) => {
       reverseDestAbortRef.current?.abort();
       setDestination({ lat: item.lat, lon: item.lon, label: item.label });
       setDestInput(item.label);
-    },
-    onClearDest: () => {
-      reverseDestAbortRef.current?.abort();
-      setDestination(null);
-      setDestInput('');
+      setMode('point-to-point');
     },
     onExitPointToPoint: handleExitPointToPoint,
     onSwapEndpoints: handleSwapEndpoints,
@@ -1167,23 +1395,21 @@ export function App() {
 
   const sharedDeckProps = {
     mode,
-    destination,
-    day: activeDay,
-    otherDay,
     loops,
     selectedLoopId,
     isDay,
     hasDirectSun: effectiveHasDirectSun,
+    effectivePreference,
     canStartWalk,
+    needsGps: userGpsPos === null,
     walkDisabledReason,
     loading: routesLoading,
     coldLoading: isColdTileRouteLoad,
     error: routesError ?? routesData?.error,
-    showRainyRoutes,
-    onShowRainyRoutes: () => setShowRainyRoutes(true),
-    onSwitchDay: () => selectDay(selectedDayIdx === 0 ? 1 : 0),
     onSelectLoop: handleUserSelectLoop,
     onStartWalk: (loop: RouteLoop) => void startWalkMode(loop),
+    onRequestGps: (loop?: RouteLoop) => handleUseCurrentLocation(loop),
+    onWalkBlocked: (reason: string) => showToast(reason, 3200),
     onRetry: () => {
       setRoutesError(null);
       setRoutesLoading(true);
@@ -1209,8 +1435,10 @@ export function App() {
           loops={loops}
           selectedLoopId={selectedLoopId}
           fitTrigger={fitTrigger}
+          mobileDeckCollapsed={mobileDeckCollapsed}
           walkingLoop={walkingLoop}
           userGpsPos={userGpsPos}
+          userHeadingDeg={userHeadingDeg}
           followGps={followGps}
           onSelectLoop={handleUserSelectLoop}
           onPickMapPoint={(pt) => setPickedPoint(pt)}
@@ -1219,6 +1447,7 @@ export function App() {
           onClickEndPin={handleExitPointToPoint}
           onUserDragMap={() => {
             if (walkingLoop && followGps) setFollowGps(false);
+            if (!walkingLoop) setMobileDeckCollapsed(true);
           }}
           onBearingChange={handleBearingChange}
           onGlRestore={() => setGlRestoreTick((v) => v + 1)}
@@ -1244,46 +1473,98 @@ export function App() {
           />
         )}
 
-        {/* Top-Right Floating Map Controls (Desktop always + Mobile during Walk Mode) */}
-        <TopHud
-          subscribeBearing={subscribeBearing}
-          canInstallPwa={Boolean(installPrompt) || isIosInstallable}
-          onResetNorth={handleResetNorth}
-          onRecenter={handleRecenter}
-          onInstallPwa={() => void handleInstallPwa()}
-          className={walkingLoop ? '' : 'hidden md:flex'}
-        />
+        {/* Top-Right Floating Map Controls during Walk Mode (Desktop & Mobile) */}
+        {walkingLoop && (
+          <TopHud
+            subscribeBearing={subscribeBearing}
+            canInstallPwa={Boolean(installPrompt) || isIosInstallable}
+            onResetNorth={handleResetNorth}
+            onRecenter={handleRecenter}
+            onInstallPwa={() => void handleInstallPwa()}
+          />
+        )}
 
-        {/* Subtle Desktop Map Legend tucked beneath TopHud */}
+        {/* Walk Mode Collapsed Attribution tucked below TopHud */}
+        {walkingLoop && (
+          <div className="pointer-events-none absolute top-[calc(max(12px,env(safe-area-inset-top))+50px)] right-[max(12px,env(safe-area-inset-right))] z-20 md:top-[calc(max(14px,env(safe-area-inset-top))+46px)] md:right-[max(14px,env(safe-area-inset-right))]">
+            <MapAttribution side="bottom" align="end" className="pointer-events-auto" />
+          </div>
+        )}
+
+        {/* Desktop Top-Right Stack: [Installer (if any)] [Legend] [(i)] + conditional Compass below */}
         {!walkingLoop && (
-          <div
-            aria-label="Légende de la carte"
-            className="pointer-events-none absolute top-[calc(max(14px,env(safe-area-inset-top))+46px)] right-[max(14px,env(safe-area-inset-right))] z-10 hidden items-center gap-3 rounded-full border border-[#1F1B16]/10 bg-[#FAF6EE]/92 px-3 py-1.5 text-[11px] font-medium text-[#5C544B] shadow-sm backdrop-blur-md select-none md:inline-flex"
-          >
-            {effectiveHasDirectSun ? (
-              <>
-                <span className="inline-flex items-center gap-1.5">
-                  <i className="h-2.5 w-2.5 rounded-full bg-[#E8921A]" /> Au soleil
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <i className="h-2.5 w-2.5 rounded-full bg-[#4A5D73]" /> À l’ombre
-                </span>
-              </>
-            ) : (
-              <span className="inline-flex items-center gap-1.5">
-                <i className="h-2.5 w-2.5 rounded-full bg-[#4A5D73]" />
-                <WeatherIcon
-                  skyCondition={effectiveSkyCondition}
-                  weatherLabel={currentWeatherSlot?.weatherLabel}
-                  size={14}
-                />
-                {effectiveSkyCondition === 'rain'
-                  ? 'Pluie — trajet calme (0% soleil)'
-                  : effectiveSkyCondition === 'overcast'
-                    ? 'Couvert — pas de soleil direct'
-                    : 'Nuit — parcours calme'}
-              </span>
-            )}
+          <div className="pointer-events-none absolute top-[max(14px,env(safe-area-inset-top))] right-[max(14px,env(safe-area-inset-right))] z-10 hidden flex-col items-end gap-1.5 select-none md:flex">
+            <div className="flex items-center gap-1.5">
+              {(Boolean(installPrompt) || isIosInstallable) && (
+                <button
+                  type="button"
+                  onClick={() => void handleInstallPwa()}
+                  aria-label="Installer Lézarde sur ton écran"
+                  title="Installer Lézarde"
+                  className="pointer-events-auto inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[#1F1B16]/12 bg-[#FAF6EE]/92 px-2.5 text-[11px] font-semibold text-[#1F1B16] shadow-sm backdrop-blur-md transition hover:bg-white"
+                >
+                  <DownloadSimple weight="bold" size={13} className="shrink-0" aria-hidden="true" />
+                  <span>Installer</span>
+                </button>
+              )}
+
+              <div
+                aria-label="Légende de la carte"
+                className="inline-flex h-7 items-center gap-3 rounded-full border border-[#1F1B16]/10 bg-[#FAF6EE]/92 px-3 text-[11px] font-medium text-[#5C544B] shadow-sm backdrop-blur-md"
+              >
+                {effectiveHasDirectSun ? (
+                  <>
+                    <span className="inline-flex items-center gap-1.5">
+                      <i className="h-2.5 w-2.5 rounded-full bg-[#E8921A]" /> Au soleil
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <i className="h-2.5 w-2.5 rounded-full bg-[#4D7C5F]" /> Parcs &amp; bois
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <i className="h-2.5 w-2.5 rounded-full bg-[#4A5D73]" /> À l’ombre
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="inline-flex items-center gap-1.5">
+                      <i className="h-2.5 w-2.5 rounded-full bg-[#4A5D73]" />
+                      <WeatherIcon
+                        skyCondition={effectiveSkyCondition}
+                        weatherLabel={currentWeatherSlot?.weatherLabel}
+                        size={14}
+                      />
+                      {effectiveSkyCondition === 'rain'
+                        ? 'Pluie'
+                        : effectiveSkyCondition === 'overcast'
+                          ? 'Couvert'
+                          : 'Nuit'}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <i className="h-2.5 w-2.5 rounded-full bg-[#4D7C5F]" /> Parcs &amp; bois
+                    </span>
+                  </>
+                )}
+              </div>
+
+              <MapAttribution side="bottom" align="end" className="pointer-events-auto" />
+            </div>
+
+            <CompassButton
+              subscribeBearing={subscribeBearing}
+              onResetNorth={handleResetNorth}
+              className="pointer-events-auto"
+            />
+          </div>
+        )}
+
+        {/* Mobile Top-Right Compass (only appears when rotated away from North) */}
+        {!walkingLoop && (
+          <div className="pointer-events-none absolute top-[calc(max(12px,env(safe-area-inset-top))+98px)] right-[max(12px,env(safe-area-inset-right))] z-10 flex flex-col items-end select-none md:hidden">
+            <CompassButton
+              subscribeBearing={subscribeBearing}
+              onResetNorth={handleResetNorth}
+              className="pointer-events-auto"
+            />
           </div>
         )}
 
@@ -1292,25 +1573,45 @@ export function App() {
           <div
             role="status"
             aria-live="polite"
-            className="pointer-events-none absolute top-[calc(max(12px,env(safe-area-inset-top))+92px)] left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[#FBBF24]/45 bg-[#FAF6EE]/95 px-3 py-1.5 text-[11px] font-semibold text-[#1F1B16] shadow-md backdrop-blur-md md:top-[max(14px,env(safe-area-inset-top))] md:left-[calc(50%+190px)]"
+            className="pointer-events-none absolute top-[calc(max(12px,env(safe-area-inset-top))+98px)] left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[#FBBF24]/45 bg-[#FAF6EE]/95 px-3 py-1.5 text-[11px] font-semibold text-[#1F1B16] shadow-md backdrop-blur-md md:top-[max(14px,env(safe-area-inset-top))] md:left-[calc(50%+190px)]"
           >
             <SunLoader variant="inline" label="Chargement du quartier en 3D…" />
           </div>
         )}
 
+        {/* Desktop Recenter Button — far right edge, above SunDock */}
+        {!walkingLoop && (
+          <button
+            type="button"
+            onClick={handleRecenter}
+            aria-label="Recentrer sur le trajet"
+            title="Recentrer"
+            className="absolute right-[max(14px,env(safe-area-inset-right))] bottom-[max(156px,calc(env(safe-area-inset-bottom)+156px))] z-10 hidden h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-[#1F1B16]/10 bg-[#FAF6EE]/92 text-[#1F1B16] shadow-sm backdrop-blur-md transition hover:bg-white md:inline-flex"
+          >
+            <Crosshair weight="bold" size={17} aria-hidden="true" />
+          </button>
+        )}
+
         {/* Desktop Bottom-Center Floating SunDock over the 3D Map */}
         {!walkingLoop && (
-          <div className="pointer-events-none absolute right-[max(16px,env(safe-area-inset-right))] bottom-[max(34px,env(safe-area-inset-bottom))] left-[calc(max(14px,env(safe-area-inset-left))+398px)] z-10 hidden justify-center select-none md:flex">
+          <div className="pointer-events-none absolute right-[max(16px,env(safe-area-inset-right))] bottom-[max(20px,env(safe-area-inset-bottom))] left-[calc(max(14px,env(safe-area-inset-left))+398px)] z-10 hidden justify-center select-none md:flex">
             <SunDock
               day={activeDay}
+              otherDay={otherDay}
+              selectedDayIdx={selectedDayIdx}
+              onSelectDay={selectDay}
+              sunFallback={sunFallback}
               minutesOfDay={minutesOfDay}
               sun={sun}
               weatherSlot={currentWeatherSlot}
               skyCondition={effectiveSkyCondition}
               hasDirectSun={effectiveHasDirectSun}
+              effectivePreference={effectivePreference}
               timezoneLabel={timezoneLabel}
+              isNowActive={isNowActive}
               onSelectMinutes={handleSelectMinutes}
-              className="pointer-events-auto w-full max-w-[540px]"
+              onJumpNow={handleJumpNow}
+              className="pointer-events-auto w-full max-w-[620px]"
             />
           </div>
         )}
@@ -1332,6 +1633,8 @@ export function App() {
             loop={walkingLoop}
             gpsStatus={walkGpsStatus}
             metricsText={walkMetrics}
+            nextCueText={walkNextCue}
+            sunnySideLabel={walkSunnySideLabel}
             followGps={followGps}
             onFollow={() => {
               setFollowGps(true);
@@ -1368,17 +1671,20 @@ export function App() {
                 <h1 className="font-display text-[16px] font-semibold tracking-[-0.02em] text-[#1F1B16]">
                   Lézarde
                 </h1>
-                {dayTabs}
+                {modeTabs}
               </div>
 
-              <TopHud
-                inline
-                subscribeBearing={subscribeBearing}
-                canInstallPwa={Boolean(installPrompt) || isIosInstallable}
-                onResetNorth={handleResetNorth}
-                onRecenter={handleRecenter}
-                onInstallPwa={() => void handleInstallPwa()}
-              />
+              {(Boolean(installPrompt) || isIosInstallable) && (
+                <button
+                  type="button"
+                  onClick={() => void handleInstallPwa()}
+                  aria-label="Installer Lézarde sur ton écran"
+                  title="Installer Lézarde"
+                  className="pointer-events-auto inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-[#1F1B16]/12 bg-[#FAF6EE]/92 text-[#1F1B16] shadow-sm backdrop-blur-md transition hover:bg-white"
+                >
+                  <DownloadSimple weight="bold" size={16} aria-hidden="true" />
+                </button>
+              )}
             </div>
 
             <div className="pointer-events-auto">
@@ -1391,17 +1697,70 @@ export function App() {
             </div>
           </header>
 
-          <div className="pointer-events-none absolute right-[env(safe-area-inset-right)] bottom-0 left-[env(safe-area-inset-left)] z-20 flex flex-col gap-2 pb-[max(12px,env(safe-area-inset-bottom))] select-none md:hidden">
+          <div className="pointer-events-none absolute right-[env(safe-area-inset-right)] bottom-0 left-[env(safe-area-inset-left)] z-20 flex flex-col gap-1.5 pb-[max(12px,env(safe-area-inset-bottom))] select-none md:hidden">
+            <div className="flex items-center justify-between gap-2 px-3">
+              <div className="flex items-center gap-1.5">
+                {loops.length > 0 && (
+                  <div
+                    aria-label="Légende de la carte"
+                    className="inline-flex h-7 items-center gap-2 rounded-full border border-[#1F1B16]/10 bg-[#FAF6EE]/90 px-2.5 text-[10px] font-medium text-[#5C544B] shadow-xs backdrop-blur-md"
+                  >
+                    {effectiveHasDirectSun ? (
+                      <>
+                        <span className="inline-flex items-center gap-1">
+                          <i className="h-2 w-2 rounded-full bg-[#E8921A]" /> Soleil
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <i className="h-2 w-2 rounded-full bg-[#4D7C5F]" /> Parcs
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <i className="h-2 w-2 rounded-full bg-[#4A5D73]" /> Ombre
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="inline-flex items-center gap-1">
+                          <i className="h-2 w-2 rounded-full bg-[#4A5D73]" /> Trajet
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <i className="h-2 w-2 rounded-full bg-[#4D7C5F]" /> Parcs
+                        </span>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                <MapAttribution side="top" align="start" className="pointer-events-auto" />
+              </div>
+
+              <button
+                type="button"
+                onClick={handleRecenter}
+                aria-label="Recentrer sur le trajet"
+                title="Recentrer"
+                className="pointer-events-auto inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-[#1F1B16]/10 bg-[#FAF6EE]/92 text-[#1F1B16] shadow-sm backdrop-blur-md transition hover:bg-white"
+              >
+                <Crosshair weight="bold" size={17} aria-hidden="true" />
+              </button>
+            </div>
+
             <div className="pointer-events-auto px-3">
               <SunDock
                 day={activeDay}
+                otherDay={otherDay}
+                selectedDayIdx={selectedDayIdx}
+                onSelectDay={selectDay}
+                sunFallback={sunFallback}
                 minutesOfDay={minutesOfDay}
                 sun={sun}
                 weatherSlot={currentWeatherSlot}
                 skyCondition={effectiveSkyCondition}
                 hasDirectSun={effectiveHasDirectSun}
+                effectivePreference={effectivePreference}
                 timezoneLabel={timezoneLabel}
+                isNowActive={isNowActive}
                 onSelectMinutes={handleSelectMinutes}
+                onJumpNow={handleJumpNow}
               />
             </div>
 
@@ -1409,7 +1768,8 @@ export function App() {
               <RouteDeck
                 {...sharedDeckProps}
                 layout="mobile"
-                onOpenLocationPicker={() => setMobileLocationOpen(true)}
+                collapsed={mobileDeckCollapsed}
+                onToggleCollapsed={() => setMobileDeckCollapsed((c) => !c)}
               />
             </div>
           </div>
@@ -1437,18 +1797,22 @@ export function App() {
                 <p className="text-[11px] font-medium text-[#5C544B]">Ta pause au soleil</p>
               </div>
 
-              {dayTabs}
+              {modeTabs}
             </div>
 
             {desktopSunnySummary && (
-              <p className="flex items-center gap-1.5 rounded-xl border border-[#FBBF24]/50 bg-[#FEF3C7]/75 px-2.5 py-1.5 text-[11.5px] font-semibold text-[#7C4207]">
+              <button
+                type="button"
+                onClick={() => handleSelectMinutes(desktopSunnySummary.startMinutes, true)}
+                className="flex w-full cursor-pointer items-center gap-1.5 rounded-xl border border-[#FBBF24]/50 bg-[#FEF3C7]/75 px-2.5 py-1.5 text-left text-[11.5px] font-semibold text-[#7C4207] transition hover:bg-[#FEF3C7]"
+              >
                 <WeatherIcon
                   skyCondition={desktopSunnySummary.skyCondition}
                   weatherLabel={desktopSunnySummary.weatherLabel}
                   size={15}
                 />
                 <span className="truncate">{desktopSunnySummary.text}</span>
-              </p>
+              </button>
             )}
 
             <FilterChipsBar
@@ -1460,11 +1824,7 @@ export function App() {
           </div>
 
           <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-3">
-            <RouteDeck
-              {...sharedDeckProps}
-              layout="desktop"
-              onOpenLocationPicker={() => setDesktopLocationOpen(true)}
-            />
+            <RouteDeck {...sharedDeckProps} layout="desktop" />
           </div>
         </aside>
       )}

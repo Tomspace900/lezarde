@@ -81,6 +81,27 @@ export function getTodayDateInTimeZone(timeZone: string): string {
   return `${p.year}-${p.month}-${p.day}`;
 }
 
+export function getNowInTimeZone(timeZone: string): { dateStr: string; minutes: number } {
+  const fmt = getFormatter(timeZone);
+  const p = Object.fromEntries(fmt.formatToParts(new Date()).map((x) => [x.type, x.value]));
+  const hh = Number(p.hour) % 24;
+  const mm = Number(p.minute);
+  return {
+    dateStr: `${p.year}-${p.month}-${p.day}`,
+    minutes: hh * 60 + mm,
+  };
+}
+
+export function parseTimeToMinutes(isoLike: string | null | undefined): number | null {
+  if (!isoLike) return null;
+  const m = /T(\d{2}):(\d{2})/.exec(isoLike);
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm)) return null;
+  return hh * 60 + mm;
+}
+
 export function getInstantInTimeZone(dateStr: string, minutes: number, timeZone: string): Date {
   const [Y, Mo, D] = dateStr.split('-').map(Number);
   const hh = Math.floor(minutes / 60);

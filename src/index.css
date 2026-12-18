@@ -169,12 +169,33 @@
 }
 
 .bs-gps-marker {
+  position: relative;
   width: 18px;
   height: 18px;
   border-radius: 9999px;
   background: #2563EB;
   border: 3px solid #FFFFFF;
   box-shadow: 0 0 0 7px rgba(37, 99, 235, 0.26), 0 2px 8px rgba(31, 27, 22, 0.24);
+}
+
+.bs-gps-cone {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 68px;
+  height: 68px;
+  transform: translate(-50%, -50%);
+  border-radius: 9999px;
+  background: conic-gradient(
+    from -32deg at 50% 50%,
+    rgba(37, 99, 235, 0.42) 0deg,
+    rgba(37, 99, 235, 0.08) 64deg,
+    transparent 65deg,
+    transparent 360deg
+  );
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 200ms ease;
 }
 
 .bs-stop-marker {
@@ -226,28 +247,17 @@
   color: #1F1B16;
 }
 
-/* Keep MapLibre/OSM AttributionControl visible & tappable on mobile (above SunDock/RouteDeck) */
-.maplibregl-ctrl-bottom-right {
-  right: env(safe-area-inset-right, 0px);
-  bottom: env(safe-area-inset-bottom, 0px);
+.bs-stop-marker--shade {
+  background: rgba(250, 246, 238, 0.96);
+  border-color: #4D7C5F;
+  color: #1F1B16;
 }
 
-@media (max-width: 767px) {
-  .maplibregl-ctrl-bottom-right {
-    top: calc(max(12px, env(safe-area-inset-top, 0px)) + 96px);
-    right: max(4px, env(safe-area-inset-right, 0px));
-    bottom: auto;
-    z-index: 15;
-  }
+.bs-spot-marker--shade {
+  border-color: rgba(77, 124, 95, 0.55);
+  color: #1F1B16;
+}
 
-  [data-walking="true"] .maplibregl-ctrl-bottom-right {
-    top: calc(max(12px, env(safe-area-inset-top, 0px)) + 52px);
-  }
-
-  .maplibregl-ctrl-bottom-right .maplibregl-ctrl-attrib.maplibregl-compact {
-    background-color: rgba(250, 246, 238, 0.9);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
-    box-shadow: 0 2px 6px rgba(31, 27, 22, 0.12);
-  }
+.bs-spot-pct--shade {
+  color: #2F523D;
 }

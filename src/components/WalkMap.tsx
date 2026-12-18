@@ -43,8 +43,10 @@ interface WalkMapProps {
   loops: RouteLoop[];
   selectedLoopId: string | null;
   fitTrigger?: number;
+  mobileDeckCollapsed?: boolean;
   walkingLoop: RouteLoop | null;
   userGpsPos: LatLon | null;
+  userHeadingDeg?: number | null;
   followGps: boolean;
   onSelectLoop: (id: string) => void;
   onPickMapPoint: (pt: MapPickedLocation | null) => void;
@@ -86,8 +88,10 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     loops,
     selectedLoopId,
     fitTrigger = 0,
+    mobileDeckCollapsed = false,
     walkingLoop,
     userGpsPos,
+    userHeadingDeg = null,
     followGps,
     onSelectLoop,
     onPickMapPoint,
@@ -113,6 +117,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
   const flyBoundsHandlerRef = useRef<(() => void) | null>(null);
   const pickedMarkerRef = useRef<maplibregl.Marker | null>(null);
   const gpsMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const gpsConeRef = useRef<HTMLDivElement | null>(null);
   const poiMarkersRef = useRef<maplibregl.Marker[]>([]);
 
   const sunLayerRef = useRef<WebGLSunLayer | null>(null);
@@ -147,6 +152,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     onBearingChange,
     onGlRestore,
     walkingLoop,
+    mobileDeckCollapsed,
     pickedPoint,
   });
   cbRef.current = {
@@ -159,6 +165,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     onBearingChange,
     onGlRestore,
     walkingLoop,
+    mobileDeckCollapsed,
     pickedPoint,
   };
 
@@ -168,9 +175,9 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       return { top: 88, bottom: 155, left: 44, right: 44 };
     }
     if (mobile) {
-      return { top: 132, bottom: 300, left: 36, right: 36 };
+      return { top: 144, bottom: cbRef.current.mobileDeckCollapsed ? 168 : 264, left: 36, right: 36 };
     }
-    return { top: 76, bottom: 120, left: 424, right: 56 };
+    return { top: 64, bottom: 164, left: 424, right: 64 };
   };
 
   const fitLoopBounds = (loop: RouteLoop | undefined) => {
@@ -302,7 +309,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       antialias: true,
       attributionControl: false,
     });
-    map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
     mapRef.current = map;
 
     map.on('webglcontextlost', () => {
@@ -363,7 +369,14 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         source: 'active-route',
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
-          'line-color': ['case', ['get', 'inSun'], '#E8921A', '#4A5D73'],
+          'line-color': [
+            'case',
+            ['boolean', ['get', 'inGreenery'], false],
+            '#4D7C5F',
+            ['boolean', ['get', 'inSun'], false],
+            '#E8921A',
+            '#4A5D73',
+          ],
           'line-width': 6,
           'line-opacity': 1,
         },
@@ -437,6 +450,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       endMarkerRef.current = null;
       pickedMarkerRef.current = null;
       gpsMarkerRef.current = null;
+      gpsConeRef.current = null;
       poiMarkersRef.current = [];
       lastFittedTriggerRef.current = -1;
       sunLayerRef.current = null;
@@ -632,7 +646,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     const activeFeatures: GeoJSON.Feature<GeoJSON.LineString>[] = activeLoop
       ? activeLoop.segments.map((seg) => ({
           type: 'Feature',
-          properties: { inSun: seg.inSun },
+          properties: { inSun: seg.inSun, inGreenery: Boolean(seg.inGreenery) },
           geometry: { type: 'LineString', coordinates: seg.coords },
         }))
       : [];
@@ -652,10 +666,15 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       placedPts.some((p) => Math.hypot((lat - p.lat) * 111132, (lon - p.lon) * mPerLon) < minM);
 
     const showSun = hasDirectSun && activeLoop.hasDirectSun;
+    const isShadeMode = showSun && activeLoop.effectivePreference === 'shade';
 
     if (activeLoop.stop) {
       const el = document.createElement('div');
-      el.className = showSun ? 'bs-stop-marker' : 'bs-stop-marker bs-stop-marker--muted';
+      el.className = isShadeMode
+        ? 'bs-stop-marker bs-stop-marker--shade'
+        : showSun
+          ? 'bs-stop-marker'
+          : 'bs-stop-marker bs-stop-marker--muted';
       const stopSvg = Object.hasOwn(STOP_MARKER_SVGS, activeLoop.stop.category)
         ? STOP_MARKER_SVGS[activeLoop.stop.category]
         : undefined;
@@ -675,8 +694,20 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     for (const sp of activeLoop.spots.slice(0, 4)) {
       if (isTooClose(sp.lat, sp.lon, minSpotDistM)) continue;
       const el = document.createElement('div');
-      el.className = showSun ? 'bs-spot-marker' : 'bs-spot-marker bs-spot-marker--muted';
-      if (showSun) {
+      el.className = isShadeMode
+        ? 'bs-spot-marker bs-spot-marker--shade'
+        : showSun
+          ? 'bs-spot-marker'
+          : 'bs-spot-marker bs-spot-marker--muted';
+      if (isShadeMode) {
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = sp.name;
+        const pctSpan = document.createElement('span');
+        pctSpan.className = 'bs-spot-pct bs-spot-pct--shade';
+        pctSpan.textContent = `${Math.max(0, 100 - sp.sunPct)}% ombre`;
+        el.appendChild(nameSpan);
+        el.appendChild(pctSpan);
+      } else if (showSun) {
         const nameSpan = document.createElement('span');
         nameSpan.textContent = sp.name;
         const pctSpan = document.createElement('span');
@@ -711,6 +742,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       if (gpsMarkerRef.current) {
         gpsMarkerRef.current.remove();
         gpsMarkerRef.current = null;
+        gpsConeRef.current = null;
       }
       return;
     }
@@ -719,11 +751,30 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       const el = document.createElement('div');
       el.className = 'bs-gps-marker';
       el.title = 'Ma position en direct';
-      gpsMarkerRef.current = new maplibregl.Marker({ element: el })
+      const cone = document.createElement('div');
+      cone.className = 'bs-gps-cone';
+      el.appendChild(cone);
+      gpsConeRef.current = cone;
+      gpsMarkerRef.current = new maplibregl.Marker({
+        element: el,
+        anchor: 'center',
+        rotationAlignment: 'map',
+        pitchAlignment: 'map',
+      })
         .setLngLat([userGpsPos.lon, userGpsPos.lat])
         .addTo(map);
     } else {
       gpsMarkerRef.current.setLngLat([userGpsPos.lon, userGpsPos.lat]);
+    }
+
+    if (gpsConeRef.current) {
+      if (userHeadingDeg !== null && Number.isFinite(userHeadingDeg)) {
+        gpsConeRef.current.style.opacity = '1';
+        gpsMarkerRef.current.setRotation(userHeadingDeg);
+      } else {
+        gpsConeRef.current.style.opacity = '0';
+        gpsMarkerRef.current.setRotation(0);
+      }
     }
 
     if (walkingLoop && followGps) {
@@ -734,7 +785,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         duration: 600,
       });
     }
-  }, [mapReady, userGpsPos, walkingLoop, followGps, isStartGps]);
+  }, [mapReady, userGpsPos, userHeadingDeg, walkingLoop, followGps, isStartGps]);
 
   return (
     <div

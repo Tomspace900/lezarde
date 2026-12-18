@@ -36,6 +36,7 @@ npm run dev:web      # Vite dev server on :5173 (proxies /api -> :3456)
 
 ## 4. Design System & UX Invariants
 
+- **Design system**: Follow [DESIGN_SYSTEM.md](./DESIGN_SYSTEM.md) for the 3-tier visual hierarchy (Solid CTA / Soft Semantic Tint / Neutral Surface), 3-color route encoding, and responsive `FilterChipsBar` / `SunDock` / `WalkHud` rules.
 - **Brand & tone**: **Lézarde — Ta pause au soleil**. Warm, natural French UI copy; smartphone-first touch targets and ergonomics (avoid iOS input zoom, respect safe areas and `100dvh`).
 - **Palette « Pierre Blonde & Midi Doré »** (`src/index.css`):
   - Limestone canvas `#FAF6EE`, elevated card/sheet `#FFFFFF`
