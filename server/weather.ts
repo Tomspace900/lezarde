@@ -30,6 +30,7 @@ interface OpenMeteoPayload {
     precipitation_probability: number[];
     precipitation: number[];
     wind_speed_10m: number[];
+    wind_direction_10m?: number[];
     weather_code: number[];
   };
   daily?: {
@@ -47,6 +48,9 @@ export interface RawWeatherHourInput {
   rainProb: number;
   weatherCode: number;
   temp: number;
+  feelsLike: number;
+  wind: number;
+  windDirDeg?: number;
 }
 
 interface CacheEntry {
@@ -322,6 +326,12 @@ export function classifyHourWeather(input: RawWeatherHourInput): SolarWeatherSta
   const rainMm = Math.max(0, Math.round(input.rainMm * 10) / 10);
   const rainProb = clamp(Math.round(input.rainProb), 0, 100);
   const temp = Math.round(input.temp * 10) / 10;
+  const feelsLike = Math.round(input.feelsLike * 10) / 10;
+  const wind = Math.round(input.wind);
+  const windDirDeg =
+    input.windDirDeg !== undefined && Number.isFinite(input.windDirDeg)
+      ? ((Math.round(input.windDirDeg) % 360) + 360) % 360
+      : undefined;
   const wmo = describeWmo(input.weatherCode);
 
   if (!input.isDay) {
@@ -335,6 +345,9 @@ export function classifyHourWeather(input: RawWeatherHourInput): SolarWeatherSta
       weatherLabel: wmo.label,
       weatherIcon: '🌙',
       temp,
+      feelsLike,
+      wind,
+      windDirDeg,
       summaryText: 'Soleil couché — nuit',
     };
   }
@@ -358,6 +371,9 @@ export function classifyHourWeather(input: RawWeatherHourInput): SolarWeatherSta
       weatherLabel: label,
       weatherIcon: icon,
       temp,
+      feelsLike,
+      wind,
+      windDirDeg,
       summaryText,
     };
   }
@@ -373,6 +389,9 @@ export function classifyHourWeather(input: RawWeatherHourInput): SolarWeatherSta
       weatherLabel: wmo.label,
       weatherIcon: input.weatherCode === 45 || input.weatherCode === 48 ? wmo.icon : '☁️',
       temp,
+      feelsLike,
+      wind,
+      windDirDeg,
       summaryText: `Ciel couvert (${cloudCover}% nuages) — pas de soleil direct`,
     };
   }
@@ -394,6 +413,9 @@ export function classifyHourWeather(input: RawWeatherHourInput): SolarWeatherSta
       weatherLabel: wmo.label,
       weatherIcon: '☁️',
       temp,
+      feelsLike,
+      wind,
+      windDirDeg,
       summaryText: `Ciel couvert (${cloudCover}% nuages) — pas de soleil direct`,
     };
   }
@@ -417,6 +439,9 @@ export function classifyHourWeather(input: RawWeatherHourInput): SolarWeatherSta
     weatherLabel: wmo.label,
     weatherIcon: wmo.icon,
     temp,
+    feelsLike,
+    wind,
+    windDirDeg,
     summaryText,
   };
 }
@@ -437,7 +462,7 @@ async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> 
   const task = (async (): Promise<CacheEntry> => {
     const url =
       `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
-      `&hourly=temperature_2m,apparent_temperature,cloud_cover,direct_radiation,sunshine_duration,precipitation_probability,precipitation,wind_speed_10m,weather_code` +
+      `&hourly=temperature_2m,apparent_temperature,cloud_cover,direct_radiation,sunshine_duration,precipitation_probability,precipitation,wind_speed_10m,wind_direction_10m,weather_code` +
       `&daily=sunrise,sunset&timezone=auto&forecast_days=2`;
 
     const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
@@ -464,6 +489,11 @@ async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> 
     const rainProb = h.precipitation_probability[i] ?? 0;
     const rainMm = h.precipitation[i] ?? 0;
     const wind = Math.round(h.wind_speed_10m[i] ?? 0);
+    const rawWindDir = h.wind_direction_10m?.[i];
+    const windDirDeg =
+      rawWindDir !== undefined && Number.isFinite(rawWindDir)
+        ? ((Math.round(rawWindDir) % 360) + 360) % 360
+        : undefined;
     const weatherCode = h.weather_code[i] ?? 0;
 
     const rawInput: RawWeatherHourInput = {
@@ -475,6 +505,9 @@ async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> 
       rainProb,
       weatherCode,
       temp,
+      feelsLike,
+      wind,
+      windDirDeg,
     };
     rawHourly.set(timeStr, rawInput);
 
@@ -503,6 +536,7 @@ async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> 
       rainProb: classified.rainProb,
       rainMm: classified.rainMm,
       wind,
+      windDirDeg,
       weatherLabel: classified.weatherLabel,
       weatherIcon: classified.weatherIcon,
       sunAltitudeDeg: Math.round(sun.altitudeDeg * 10) / 10,
@@ -521,8 +555,14 @@ async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> 
 
   const dayList: WeatherDay[] = [...days.entries()].map(([date, hours], idx) => {
     const dayWord = idx === 0 ? "aujourd'hui" : 'demain';
+    const sunriseIso = raw.daily?.sunrise?.[idx] ?? null;
+    const sunsetIso = raw.daily?.sunset?.[idx] ?? null;
+    const parsedSunriseHour = sunriseIso ? Number(sunriseIso.split('T')[1]?.slice(0, 2)) : NaN;
+    const parsedSunsetHour = sunsetIso ? Number(sunsetIso.split('T')[1]?.slice(0, 2)) : NaN;
+    const minHour = Number.isFinite(parsedSunriseHour) ? clamp(Math.min(8, parsedSunriseHour), 5, 10) : 8;
+    const maxHour = Number.isFinite(parsedSunsetHour) ? clamp(Math.max(19, parsedSunsetHour + 1), 17, 23) : 20;
     const daytimeHours = hours.filter(
-      (x) => x.hour >= 8 && x.hour <= 20 && (x.isDay || (x.hour >= 9 && x.hour <= 17))
+      (x) => x.hour >= 5 && x.hour <= 23 && (x.isDay || (x.hour >= minHour && x.hour <= maxHour))
     );
 
     const { bestSlot, bestWindow } = computeBestWindow(daytimeHours);
@@ -586,7 +626,7 @@ async function fetchWeatherEntry(lat: number, lon: number): Promise<CacheEntry> 
         subline:
           leastBadSlot && leastBadSublineDetail
             ? `Le moins pire : ${leastBadSlot.hour}h (${leastBadSublineDetail})`
-            : 'Parcours calmes proposés sans recherche de soleil',
+            : 'Parcours piétons proposés sans recherche de soleil',
       };
     } else {
       verdict = {
@@ -675,6 +715,9 @@ export async function getWeatherAndTimezoneForTime(
         weatherLabel: 'Nuit',
         weatherIcon: '🌙',
         temp: 12,
+        feelsLike: 12,
+        wind: 0,
+        windDirDeg: 0,
         summaryText: 'Date invalide',
       },
       timezone: timeZone,
@@ -713,6 +756,9 @@ export async function getWeatherAndTimezoneForTime(
         weatherLabel: 'Nuit',
         weatherIcon: '🌙',
         temp: 12,
+        feelsLike: 12,
+        wind: 0,
+        windDirDeg: 0,
         summaryText: 'Soleil couché — nuit',
       },
       timezone: timeZone,
@@ -731,6 +777,9 @@ export async function getWeatherAndTimezoneForTime(
       weatherLabel: 'Estimation solaire',
       weatherIcon: '☀️',
       temp: 15,
+      feelsLike: 15,
+      wind: 0,
+      windDirDeg: 0,
       summaryText: 'Prévision météo indisponible — estimation solaire géométrique',
     },
     timezone: timeZone,

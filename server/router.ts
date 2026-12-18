@@ -5,9 +5,13 @@ import type {
   RouteSegment,
   SolarWeatherState,
   StopCategory,
+  SunnySide,
   SunPosition,
+  SunPreference,
 } from '../shared/types.js';
-import type { ShadowEngine } from './shadows.js';
+import { evaluateOpeningHours, type OpenStatus } from './openingHours.js';
+import type { RawWood, ShadowEngine } from './shadows.js';
+import { getSunPosition } from './sun.js';
 
 export interface RawWay {
   id: number;
@@ -20,7 +24,7 @@ export interface RawWay {
 export interface RawSpot {
   id: string;
   name: string | null;
-  type: 'plaza' | 'park' | 'quai';
+  type: 'plaza' | 'park' | 'quai' | 'forest';
   lat: number;
   lon: number;
   xy: [number, number];
@@ -47,6 +51,7 @@ export interface NetworkDataset {
   plazas: RawSpot[];
   parks: RawSpot[];
   stops?: RawStop[];
+  woods?: RawWood[];
 }
 
 interface CoreNode {
@@ -77,7 +82,10 @@ interface CoreEdge {
   spotTag: string | null;
   isWaterfront: boolean;
   isPlazaEdge: boolean;
+  isForestEdge: boolean;
+  isParkEdge: boolean;
   isBusy: boolean;
+  maxGrade: number;
   midX: number;
   midY: number;
   samples: EdgeSample[];
@@ -110,6 +118,7 @@ interface EvaluatedStop extends AnchoredStop {
   sunPct: number;
   sunRatio: number;
   angle: number;
+  openStatus: OpenStatus;
   detourMeters?: number;
 }
 
@@ -126,11 +135,28 @@ interface CandidateAnchor {
 
 interface ScoredLoop {
   edgeSeq: number[];
+  nodeSeq: number[];
   edgeSet: Set<number>;
   totalLen: number;
   durationMin: number;
+  elevationGainM: number;
   sunPct: number;
+  avgSun: number;
+  avgPleasant: number;
+  busyRatio: number;
+  overlapRatio: number;
+  distAccuracy: number;
+  compactness: number;
   pleasantPct: number;
+  pedestrianPct: number;
+  pedestrianOutsideGreenPct: number;
+  greenRatio: number;
+  forestRatio: number;
+  waterfrontRatio: number;
+  greenPct: number;
+  waterfrontPct: number;
+  sunOutsideGreenPct: number;
+  shelteredFromWind: boolean;
   busyPct: number;
   overlapPct: number;
   passedSpots: EvaluatedSpot[];
@@ -141,12 +167,14 @@ interface ScoredLoop {
 }
 
 const WALK_SPEED_MPS = 4500 / 3600;
+const NODE_GRID_CELL = 50;
 
 const HIGHWAY_PLEASANTNESS: Record<string, number> = {
   pedestrian: 0.94,
   living_street: 0.9,
   footway: 0.82,
   path: 0.82,
+  track: 0.88,
   steps: 0.72,
   residential: 0.76,
   unclassified: 0.66,
@@ -158,6 +186,7 @@ const HIGHWAY_PLEASANTNESS: Record<string, number> = {
 };
 
 const BUSY_HIGHWAYS = new Set(['primary', 'secondary']);
+const PEDESTRIAN_HIGHWAYS = new Set(['pedestrian', 'footway', 'path', 'track', 'steps', 'living_street']);
 
 const STOP_META: Record<Exclude<StopCategory, 'none'>, { label: string; icon: string }> = {
   cafe: { label: 'Café', icon: '☕' },
@@ -222,9 +251,13 @@ export class WalkRouter {
   private nodes: CoreNode[] = [];
   private edges: CoreEdge[] = [];
   private adj: AdjItem[][] = [];
+  private nodeGrid = new Map<number, number[]>();
   private anchoredSpots: AnchoredSpot[] = [];
   private anchoredStops: AnchoredStop[] = [];
-  private readonly sunCache = new Map<string, { sunRatio: Float32Array; edgeSampleBits: (Uint8Array | undefined)[] }>();
+  private readonly sunCache = new Map<
+    string,
+    { sunRatio: Float32Array; edgeSampleBits: (Uint8Array | undefined)[]; edgeSampleSides: (Uint8Array | undefined)[] }
+  >();
 
   constructor(networkData: NetworkDataset, shadowEngine: ShadowEngine) {
     this.meta = networkData.meta;
@@ -278,13 +311,16 @@ export class WalkRouter {
       if (len < 1.5) return;
 
       const mid = pts[Math.floor(pts.length / 2)];
-      const { pleasantness, spotTag, isWaterfront, isPlazaEdge } = this.computeBasePleasantness(
-        hw,
-        name,
-        isArea,
-        mid[0],
-        mid[1]
-      );
+      const { pleasantness, spotTag, isWaterfront, isPlazaEdge, isForestEdge, isParkEdge } =
+        this.computeBasePleasantness(hw, name, isArea, mid[0], mid[1]);
+
+      let maxGrade = 0;
+      if (this.shadowEngine.hasRelief && this.shadowEngine.elevation && len >= 10) {
+        const elev = this.shadowEngine.elevation;
+        const zStart = elev.sampleXY(pts[0][0], pts[0][1]);
+        const zEnd = elev.sampleXY(pts[pts.length - 1][0], pts[pts.length - 1][1]);
+        maxGrade = Math.abs(zEnd - zStart) / Math.max(15, len);
+      }
 
       const id = rawEdges.length;
       rawEdges.push({
@@ -299,7 +335,10 @@ export class WalkRouter {
         spotTag,
         isWaterfront,
         isPlazaEdge,
+        isForestEdge,
+        isParkEdge,
         isBusy: BUSY_HIGHWAYS.has(hw) && !isWaterfront && !isPlazaEdge,
+        maxGrade,
         midX: mid[0],
         midY: mid[1],
         samples: this.precomputeSamples(pts, len),
@@ -410,6 +449,19 @@ export class WalkRouter {
     this.nodes = coreNodes;
     this.edges = coreEdges;
     this.adj = adj;
+    this.nodeGrid.clear();
+    for (let i = 0; i < coreNodes.length; i++) {
+      const n = coreNodes[i];
+      const cx = Math.floor(n.x / NODE_GRID_CELL);
+      const cy = Math.floor(n.y / NODE_GRID_CELL);
+      const key = (cx + 10000) * 20000 + (cy + 10000);
+      let arr = this.nodeGrid.get(key);
+      if (!arr) {
+        arr = [];
+        this.nodeGrid.set(key, arr);
+      }
+      arr.push(i);
+    }
     this.anchoredSpots = this.anchorSpots();
     this.anchoredStops = this.anchorStops();
 
@@ -452,15 +504,24 @@ export class WalkRouter {
     isArea: boolean,
     mx: number,
     my: number
-  ): { pleasantness: number; spotTag: string | null; isWaterfront: boolean; isPlazaEdge: boolean } {
+  ): {
+    pleasantness: number;
+    spotTag: string | null;
+    isWaterfront: boolean;
+    isPlazaEdge: boolean;
+    isForestEdge: boolean;
+    isParkEdge: boolean;
+  } {
     let score = HIGHWAY_PLEASANTNESS[hw] ?? 0.55;
     let spotTag: string | null = null;
     let isWaterfront = false;
     let isPlazaEdge = false;
+    let isForestEdge = hw === 'track';
+    let isParkEdge = false;
     const lname = (name ?? '').toLowerCase();
 
     const waterfrontPattern =
-      /^(quai |berges |promenade |esplanade |passeio |ribeira |lungomare |malecón |paseo marítimo )|\b(waterfront|embankment|riverside|seafront|lakeside|front de mer|corniche)\b/i;
+      /^(quai |berges |promenade |esplanade |passeio |ribeira |lungomare |malecón |paseo marítimo |chemin de halage|bords? de |rive |voie sur berge|towpath|canal |marina|jetée|digue)|\b(waterfront|embankment|riverside|seafront|lakeside|front de mer|corniche|chemin de halage|towpath)\b/i;
 
     if (
       waterfrontPattern.test(lname) &&
@@ -483,6 +544,9 @@ export class WalkRouter {
     ) {
       score = Math.max(score, 0.96);
       isPlazaEdge = true;
+      if (/^(jardin |parc |parque |jardim |giardino |park |garden )/i.test(lname)) {
+        isParkEdge = true;
+      }
       spotTag = name;
     }
 
@@ -491,13 +555,24 @@ export class WalkRouter {
       isPlazaEdge = true;
     }
 
+    const wood = this.shadowEngine.isInsideWood(mx, my);
+    if (wood) {
+      isForestEdge = true;
+      if (!BUSY_HIGHWAYS.has(hw)) {
+        score = Math.max(score, 0.95);
+        if (!spotTag && wood.name) spotTag = wood.name;
+      }
+    }
+
     for (let i = 0; i < this.spots.length; i++) {
       const sp = this.spots[i];
       const d = Math.hypot(mx - sp.xy[0], my - sp.xy[1]);
       if (d <= sp.radius + 18) {
         if (!BUSY_HIGHWAYS.has(hw)) {
-          score = Math.max(score, sp.type === 'park' ? 0.97 : 0.96);
-          isPlazaEdge = true;
+          score = Math.max(score, sp.type === 'park' || sp.type === 'forest' ? 0.97 : 0.96);
+          if (sp.type === 'park') isParkEdge = true;
+          else if (sp.type === 'forest') isForestEdge = true;
+          else isPlazaEdge = true;
           if (!spotTag && sp.name) spotTag = sp.name;
         }
         break;
@@ -508,7 +583,7 @@ export class WalkRouter {
       score = Math.min(score, 0.22);
     }
 
-    return { pleasantness: score, spotTag, isWaterfront, isPlazaEdge };
+    return { pleasantness: score, spotTag, isWaterfront, isPlazaEdge, isForestEdge, isParkEdge };
   }
 
   private anchorSpots(): AnchoredSpot[] {
@@ -523,7 +598,8 @@ export class WalkRouter {
       const k = s.name.toLowerCase().replace(/[^a-z0-9]/g, '');
       if (seen.has(k)) continue;
       seen.add(k);
-      const nodeIdx = this.findNearestNode(s.xy[0], s.xy[1], 115);
+      const snapRadius = Math.max(115, Math.min(240, Math.round(s.radius * 0.95)));
+      const nodeIdx = this.findNearestNode(s.xy[0], s.xy[1], snapRadius);
       if (nodeIdx === -1) continue;
       result.push({ ...s, name: s.name, nodeIdx });
     }
@@ -558,25 +634,72 @@ export class WalkRouter {
   }
 
   findNearestNode(x: number, y: number, maxDist = 250): number {
+    const cx0 = Math.floor(x / NODE_GRID_CELL);
+    const cy0 = Math.floor(y / NODE_GRID_CELL);
+    const maxCells = Math.ceil(maxDist / NODE_GRID_CELL) + 1;
     let best = -1;
     let bestD2 = maxDist * maxDist;
-    for (let i = 0; i < this.nodes.length; i++) {
-      const n = this.nodes[i];
-      const d2 = (n.x - x) * (n.x - x) + (n.y - y) * (n.y - y);
-      if (d2 < bestD2) {
-        bestD2 = d2;
-        best = i;
+
+    for (let r = 0; r <= maxCells; r++) {
+      const minRingDist = Math.max(0, (r - 1) * NODE_GRID_CELL);
+      if (minRingDist * minRingDist >= bestD2) break;
+
+      for (let dx = -r; dx <= r; dx++) {
+        for (let dy = -r; dy <= r; dy++) {
+          if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+          const bucket = this.nodeGrid.get((cx0 + dx + 10000) * 20000 + (cy0 + dy + 10000));
+          if (!bucket) continue;
+          for (let i = 0; i < bucket.length; i++) {
+            const idx = bucket[i];
+            const n = this.nodes[idx];
+            const d2 = (n.x - x) * (n.x - x) + (n.y - y) * (n.y - y);
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              best = idx;
+            }
+          }
+        }
       }
     }
     return best;
   }
 
-  private evaluateEdgeSun(startNode: CoreNode, radius: number, sun: SunPosition, hasDirectSun: boolean) {
+  private evaluateSingleEdgeSun(
+    e: CoreEdge,
+    sun: SunPosition,
+    month1to12: number
+  ): { ratio: number; bits: Uint8Array; sides: Uint8Array } {
+    const bits = new Uint8Array(e.samples.length);
+    const sides = new Uint8Array(e.samples.length);
+    let transSum = 0;
+    const hwWidth = e.isPlazaEdge || e.isWaterfront ? 5.5 : e.hw === 'pedestrian' ? 4.0 : 3.2;
+    for (let k = 0; k < e.samples.length; k++) {
+      const pt = e.samples[k];
+      const res = this.shadowEngine.evaluateStreetPointSun(pt.x, pt.y, pt.tx, pt.ty, sun, hwWidth, month1to12);
+      transSum += res.transmission;
+      if (res.inSun) bits[k] = 1;
+      sides[k] = encodeSunnySide(res.sunnySide);
+    }
+    return {
+      ratio: transSum / e.samples.length,
+      bits,
+      sides,
+    };
+  }
+
+  private evaluateEdgeSun(
+    startNode: CoreNode,
+    radius: number,
+    sun: SunPosition,
+    hasDirectSun: boolean,
+    month1to12: number
+  ) {
     const useSun = sun.isDay && hasDirectSun;
     if (!useSun) {
       const sunRatio = new Float32Array(this.edges.length);
       sunRatio.fill(-1);
       const edgeSampleBits: (Uint8Array | undefined)[] = new Array(this.edges.length);
+      const edgeSampleSides: (Uint8Array | undefined)[] = new Array(this.edges.length);
       const r2 = radius * radius;
       const sx = startNode.x;
       const sy = startNode.y;
@@ -585,19 +708,20 @@ export class WalkRouter {
         const d2 = (e.midX - sx) * (e.midX - sx) + (e.midY - sy) * (e.midY - sy);
         if (d2 <= r2) sunRatio[i] = 0;
       }
-      return { sunRatio, edgeSampleBits };
+      return { sunRatio, edgeSampleBits, edgeSampleSides };
     }
 
     const bucketX = Math.round(startNode.x / 150);
     const bucketY = Math.round(startNode.y / 150);
     const bucketR = Math.ceil(radius / 250);
-    const key = `${Math.round(sun.altitudeDeg * 4)}_${Math.round(sun.azimuthDeg * 2)}_${bucketX}_${bucketY}_${bucketR}`;
+    const key = `${month1to12}_${Math.round(sun.altitudeDeg * 4)}_${Math.round(sun.azimuthDeg * 2)}_${bucketX}_${bucketY}_${bucketR}`;
     const cached = this.sunCache.get(key);
     if (cached) return cached;
 
     const sunRatio = new Float32Array(this.edges.length);
     sunRatio.fill(-1);
     const edgeSampleBits: (Uint8Array | undefined)[] = new Array(this.edges.length);
+    const edgeSampleSides: (Uint8Array | undefined)[] = new Array(this.edges.length);
 
     // Pad evaluation radius around quantized bucket center so any point in the bucket stays covered
     const evalR = bucketR * 250 + 120;
@@ -609,28 +733,268 @@ export class WalkRouter {
       const e = this.edges[i];
       const d2 = (e.midX - sx) * (e.midX - sx) + (e.midY - sy) * (e.midY - sy);
       if (d2 > r2) continue;
-
-      const bits = new Uint8Array(e.samples.length);
-      let sunnyCount = 0;
-      for (let k = 0; k < e.samples.length; k++) {
-        const pt = e.samples[k];
-        const hwWidth = e.isPlazaEdge || e.isWaterfront ? 5.5 : e.hw === 'pedestrian' ? 4.0 : 3.2;
-        if (this.shadowEngine.isStreetPointInSun(pt.x, pt.y, pt.tx, pt.ty, sun, hwWidth)) {
-          bits[k] = 1;
-          sunnyCount++;
-        }
-      }
-      sunRatio[i] = sunnyCount / e.samples.length;
-      edgeSampleBits[i] = bits;
+      const res = this.evaluateSingleEdgeSun(e, sun, month1to12);
+      sunRatio[i] = res.ratio;
+      edgeSampleBits[i] = res.bits;
+      edgeSampleSides[i] = res.sides;
     }
 
-    const result = { sunRatio, edgeSampleBits };
+    const result = { sunRatio, edgeSampleBits, edgeSampleSides };
     if (this.sunCache.size > 28) {
       const firstKey = this.sunCache.keys().next().value;
       if (firstKey) this.sunCache.delete(firstKey);
     }
     this.sunCache.set(key, result);
     return result;
+  }
+
+  private computeEdgeBaseCost(
+    e: CoreEdge,
+    sr: number,
+    opts: {
+      hasDirectSun: boolean;
+      effectivePreference: 'sun' | 'shade';
+      sunWeight: number;
+      calmWeight: number;
+      busyMult: number;
+      isRain: boolean;
+      isColdWindy: boolean;
+      windDirDeg?: number;
+      waterfrontBonus: number;
+      plazaBonus: number;
+      greenBonus?: number;
+    }
+  ): number {
+    const shadeOrSunPen = !opts.hasDirectSun
+      ? 1
+      : opts.effectivePreference === 'shade'
+        ? 1 + sr * opts.sunWeight
+        : 1 + (1 - sr) * opts.sunWeight;
+
+    const pleasantPen = 1 + (1 - e.pleasantness) * opts.calmWeight;
+    const busyExtra = e.isBusy ? opts.busyMult : 1.0;
+
+    let envMult = 1.0;
+    if (e.isWaterfront) {
+      if (opts.isRain) {
+        envMult = 1.18;
+      } else if (opts.isColdWindy) {
+        envMult = 1.32 + 0.25 * computeWindAlignment(e, opts.windDirDeg);
+      } else if (opts.effectivePreference === 'shade' && opts.hasDirectSun && sr > 0.6) {
+        envMult = 1.16;
+      } else {
+        envMult = opts.waterfrontBonus;
+      }
+    } else if (e.isForestEdge || e.isParkEdge) {
+      envMult = opts.greenBonus ?? (opts.effectivePreference === 'shade' ? 0.66 : 0.78);
+    } else if (e.isPlazaEdge) {
+      if (opts.isRain) envMult = 0.88;
+      else if (opts.effectivePreference === 'shade' && opts.hasDirectSun && sr > 0.6) envMult = 1.18;
+      else envMult = opts.plazaBonus;
+    }
+
+    const slopeMult =
+      e.maxGrade > 0.15 ? 1.3 + (e.maxGrade - 0.15) * 10 : e.maxGrade > 0.1 ? 1 + (e.maxGrade - 0.1) * 6 : 1;
+
+    return e.len * shadeOrSunPen * pleasantPen * busyExtra * envMult * slopeMult;
+  }
+
+  private computeElevationGain(xyPoly: [number, number][]): number {
+    if (!this.shadowEngine.hasRelief || !this.shadowEngine.elevation || xyPoly.length < 2) return 0;
+    const elev = this.shadowEngine.elevation;
+    let lastAnchorZ = elev.sampleXY(xyPoly[0][0], xyPoly[0][1]);
+    let gain = 0;
+    for (let i = 1; i < xyPoly.length; i++) {
+      const z = elev.sampleXY(xyPoly[i][0], xyPoly[i][1]);
+      const diff = z - lastAnchorZ;
+      if (diff >= 1.5) {
+        gain += diff;
+        lastAnchorZ = z;
+      } else if (diff <= -1.5) {
+        lastAnchorZ = z;
+      }
+    }
+    return Math.round(gain);
+  }
+
+  private appendEdgeToSegments(
+    segments: RouteSegment[],
+    edge: CoreEdge,
+    forward: boolean,
+    bits: Uint8Array | undefined,
+    sides: Uint8Array | undefined,
+    hasDirectSun: boolean
+  ): void {
+    const pts = forward ? edge.pts : [...edge.pts].reverse();
+    const numSamples = bits ? bits.length : 1;
+    const inGreenery = edge.isParkEdge || edge.isForestEdge;
+    for (let p = 1; p < pts.length; p++) {
+      const frac = (p - 0.5) / (pts.length - 1);
+      const sIdx = Math.min(numSamples - 1, Math.floor((forward ? frac : 1 - frac) * numSamples));
+      const inSun = hasDirectSun && bits ? bits[sIdx] === 1 : false;
+      const rawSide = hasDirectSun && sides ? decodeSunnySide(sides[sIdx], forward) : 'none';
+      const streetName = edge.name;
+      const c0: [number, number] = [pts[p - 1][2], pts[p - 1][3]];
+      const c1: [number, number] = [pts[p][2], pts[p][3]];
+
+      const lastSeg = segments[segments.length - 1];
+      if (
+        lastSeg &&
+        lastSeg.inSun === inSun &&
+        Boolean(lastSeg.inGreenery) === inGreenery &&
+        lastSeg.sunnySide === rawSide &&
+        (lastSeg.streetName ?? null) === (streetName ?? null)
+      ) {
+        lastSeg.coords.push(c1);
+      } else {
+        segments.push({ inSun, inGreenery, sunnySide: rawSide, streetName, coords: [c0, c1] });
+      }
+    }
+  }
+
+  private rescoreWithTemporalSun<T extends ScoredLoop>(
+    candidates: T[],
+    startDate: Date,
+    month1to12: number,
+    hasDirectSun: boolean,
+    weather: SolarWeatherState,
+    effectivePreference: 'sun' | 'shade',
+    sunPriority: number,
+    isLoopMode: boolean,
+    activeStopType: Exclude<StopCategory, 'none'> | null,
+    baseDirectLen = 0
+  ): T[] {
+    if (!hasDirectSun || candidates.length === 0) return candidates;
+    const sunByBucket = new Map<number, SunPosition>();
+    const edgeBucketMemo = new Map<string, { ratio: number; bits: Uint8Array; sides: Uint8Array }>();
+
+    const getSunForBucket = (b: number): SunPosition => {
+      let s = sunByBucket.get(b);
+      if (!s) {
+        const dt = new Date(startDate.getTime() + b * 900_000);
+        s = getSunPosition(dt, this.meta.center.lat, this.meta.center.lon);
+        sunByBucket.set(b, s);
+      }
+      return s;
+    };
+
+    const sunshineFactor = weather.sunshineFactor;
+    const sunScale = 0.35 + 0.65 * sunshineFactor;
+    const isRain = weather.skyCondition === 'rain';
+    const isColdWindy = weather.wind >= 22 && weather.feelsLike < 14;
+
+    return candidates.map((cand) => {
+      let cumDist = 0;
+      let sunLen = 0;
+      let nonGreenSunLen = 0;
+      const segments: RouteSegment[] = [];
+
+      for (let i = 0; i < cand.edgeSeq.length; i++) {
+        const eid = cand.edgeSeq[i];
+        const edge = this.edges[eid];
+        const forward = edge.u === cand.nodeSeq[i];
+        const midDist = cumDist + edge.len * 0.5;
+        const bucket = Math.floor(midDist / WALK_SPEED_MPS / 900);
+        const bucketSun = getSunForBucket(bucket);
+
+        let ev: { ratio: number; bits: Uint8Array; sides: Uint8Array };
+        if (!bucketSun.isDay) {
+          ev = {
+            ratio: 0,
+            bits: new Uint8Array(edge.samples.length),
+            sides: new Uint8Array(edge.samples.length),
+          };
+        } else {
+          const mKey = `${eid}_${bucket}`;
+          const memo = edgeBucketMemo.get(mKey);
+          if (memo) {
+            ev = memo;
+          } else {
+            ev = this.evaluateSingleEdgeSun(edge, bucketSun, month1to12);
+            edgeBucketMemo.set(mKey, ev);
+          }
+        }
+
+        sunLen += edge.len * ev.ratio;
+        if (!(edge.isParkEdge || edge.isForestEdge)) {
+          nonGreenSunLen += edge.len * ev.ratio;
+        }
+        cumDist += edge.len;
+        this.appendEdgeToSegments(segments, edge, forward, ev.bits, ev.sides, bucketSun.isDay);
+      }
+
+      const avgSun = cand.totalLen > 0 ? sunLen / cand.totalLen : 0;
+      const sunPct = Math.round(avgSun * sunshineFactor * 100);
+      const sunOutsideGreenPct =
+        cand.totalLen > 0
+          ? Math.min(
+              Math.max(0, 100 - cand.greenPct),
+              Math.round((nonGreenSunLen / cand.totalLen) * sunshineFactor * 100)
+            )
+          : 0;
+      const prefRatio = effectivePreference === 'shade' ? 1 - avgSun : avgSun;
+
+      let totalScore: number;
+      if (isLoopMode) {
+        const sunTerm = prefRatio * (1.2 + sunPriority * 2.2) * sunScale;
+        const pleasantTerm = cand.avgPleasant * (2.0 - sunPriority * 0.5);
+        const natureTerm =
+          Math.min(0.62, cand.greenRatio) * (effectivePreference === 'shade' ? 0.95 : 0.65) +
+          (!isRain && !isColdWindy
+            ? Math.min(0.5, cand.waterfrontRatio) * (effectivePreference === 'shade' ? 0.45 : 0.55)
+            : 0);
+        const spotScoreSum = cand.passedSpots.reduce(
+          (acc, s) => acc + (s.type === 'park' || s.type === 'forest' || s.type === 'quai' ? 0.26 : 0.18),
+          0
+        );
+        const spotBonus = Math.min(
+          0.85,
+          spotScoreSum + (!isRain && !isColdWindy && cand.passedSpots.some((s) => s.type === 'quai') ? 0.16 : 0)
+        );
+        const shapeTerm = Math.min(0.65, cand.compactness) * 0.85;
+        const stopSunRatio = cand.stop ? (effectivePreference === 'shade' ? 1 - cand.stop.sunRatio : cand.stop.sunRatio) : 0;
+        const stopOpenBoost = cand.stop?.openStatus === 'open' ? 0.35 : 0;
+        const stopBonus = activeStopType
+          ? cand.stop
+            ? 0.75 + stopSunRatio * 0.45 + stopOpenBoost
+            : -0.9
+          : 0;
+        totalScore =
+          sunTerm +
+          pleasantTerm +
+          natureTerm +
+          spotBonus +
+          shapeTerm +
+          cand.distAccuracy * 0.55 +
+          stopBonus -
+          cand.busyRatio * 2.2 -
+          cand.overlapRatio * 3.0;
+      } else {
+        const detourPenalty = Math.max(0, cand.totalLen / Math.max(1, baseDirectLen) - 1) * 1.5;
+        const natureTerm =
+          Math.min(0.5, cand.greenRatio) * (effectivePreference === 'shade' ? 0.65 : 0.35) +
+          (!isRain && !isColdWindy ? Math.min(0.4, cand.waterfrontRatio) * 0.35 : 0);
+        const stopSunRatio = cand.stop ? (effectivePreference === 'shade' ? 1 - cand.stop.sunRatio : cand.stop.sunRatio) : 0;
+        const stopOpenBoost = cand.stop?.openStatus === 'open' ? 0.35 : 0;
+        const stopBonus = activeStopType ? (cand.stop ? 0.8 + stopSunRatio * 0.4 + stopOpenBoost : -0.6) : 0;
+        totalScore =
+          prefRatio * (1.5 + sunPriority * 2.0) * sunScale +
+          cand.avgPleasant * 1.6 +
+          natureTerm +
+          stopBonus -
+          detourPenalty -
+          cand.busyRatio * 1.8;
+      }
+
+      return {
+        ...cand,
+        avgSun,
+        sunPct,
+        sunOutsideGreenPct,
+        segments,
+        totalScore,
+      };
+    });
   }
 
   private dijkstra(
@@ -707,6 +1071,9 @@ export class WalkRouter {
     weather: SolarWeatherState;
     sunPriority?: number;
     stopType?: StopCategory;
+    preference?: SunPreference;
+    startDate?: Date;
+    timeZone?: string;
   }): {
     error?: string;
     elapsedMs: number;
@@ -714,12 +1081,34 @@ export class WalkRouter {
     targetDist: number;
     evaluatedCount: number;
     validCount: number;
+    effectivePreference: 'sun' | 'shade';
     loops: RouteLoop[];
   } {
     const t0 = performance.now();
-    const { startLon, startLat, durationMin = 25, sun, weather, sunPriority = 0.65, stopType = 'none' } = params;
+    const {
+      startLon,
+      startLat,
+      durationMin = 25,
+      sun,
+      weather,
+      sunPriority = 0.65,
+      stopType = 'none',
+      preference = 'auto',
+      startDate = new Date(),
+      timeZone = 'UTC',
+    } = params;
     const hasDirectSun = sun.isDay && weather.hasDirectSun;
+    const effectivePreference: 'sun' | 'shade' =
+      preference === 'shade'
+        ? 'shade'
+        : preference === 'sun'
+          ? 'sun'
+          : weather.feelsLike >= 28 && hasDirectSun
+            ? 'shade'
+            : 'sun';
     const isRain = weather.skyCondition === 'rain';
+    const isColdWindy = weather.wind >= 22 && weather.feelsLike < 14;
+    const month1to12 = startDate.getUTCMonth() + 1;
     const sunshineFactor = hasDirectSun ? weather.sunshineFactor : 0;
     const sunScale = hasDirectSun ? 0.35 + 0.65 * sunshineFactor : 0;
 
@@ -734,6 +1123,7 @@ export class WalkRouter {
         targetDist: 0,
         evaluatedCount: 0,
         validCount: 0,
+        effectivePreference,
         loops: [],
       };
     }
@@ -742,11 +1132,17 @@ export class WalkRouter {
     const targetDist = Math.max(700, Math.min(5200, durationMin * 60 * WALK_SPEED_MPS));
     const searchRadius = Math.min(2500, Math.max(950, targetDist * 0.65));
 
-    const { sunRatio, edgeSampleBits } = this.evaluateEdgeSun(startNode, searchRadius, sun, hasDirectSun);
+    const { sunRatio, edgeSampleBits, edgeSampleSides } = this.evaluateEdgeSun(
+      startNode,
+      searchRadius,
+      sun,
+      hasDirectSun,
+      month1to12
+    );
 
     const edgeCost = new Float64Array(this.edges.length);
     const sunWeight = hasDirectSun ? (0.7 + sunPriority * 2.1) * sunScale : 0;
-    const calmWeight = hasDirectSun ? 1.9 - sunPriority * 0.6 * sunScale : 2.1;
+    const calmWeight = hasDirectSun ? (1.9 - sunPriority * 0.6 * sunScale) * 2.2 : 2.1 * 2.2;
 
     for (let i = 0; i < this.edges.length; i++) {
       const e = this.edges[i];
@@ -755,28 +1151,27 @@ export class WalkRouter {
         edgeCost[i] = 1e10;
         continue;
       }
-      const shadePenalty = hasDirectSun ? 1 + (1 - sr) * sunWeight : 1;
-      const pleasantPenalty = 1 + (1 - e.pleasantness) * calmWeight * 2.2;
-      const busyExtra = e.isBusy ? 2.4 : 1.0;
-      const bonus = isRain
-        ? e.isWaterfront
-          ? 1.18
-          : e.isPlazaEdge
-            ? 0.88
-            : 1.0
-        : e.isWaterfront
-          ? 0.72
-          : e.isPlazaEdge
-            ? 0.78
-            : 1.0;
-      edgeCost[i] = e.len * shadePenalty * pleasantPenalty * busyExtra * bonus;
+      edgeCost[i] = this.computeEdgeBaseCost(e, sr, {
+        hasDirectSun,
+        effectivePreference,
+        sunWeight,
+        calmWeight,
+        busyMult: 2.4,
+        isRain,
+        isColdWindy,
+        windDirDeg: weather.windDirDeg,
+        waterfrontBonus: 0.7,
+        plazaBonus: 0.78,
+      });
     }
 
     const evaluatedSpots: EvaluatedSpot[] = [];
     for (const sp of this.anchoredSpots) {
       const dist = Math.hypot(sp.xy[0] - startNode.x, sp.xy[1] - startNode.y);
       if (dist > searchRadius) continue;
-      const spSun = hasDirectSun ? this.shadowEngine.evaluateSpotSun(sp.xy[0], sp.xy[1], sp.radius, sun) * sunshineFactor : 0;
+      const spSun = hasDirectSun
+        ? this.shadowEngine.evaluateSpotSun(sp.xy[0], sp.xy[1], sp.radius, sun, month1to12) * sunshineFactor
+        : 0;
       evaluatedSpots.push({
         ...sp,
         distFromStart: Math.round(dist),
@@ -788,7 +1183,7 @@ export class WalkRouter {
 
     const activeStopType: Exclude<StopCategory, 'none'> | null =
       stopType !== 'none' && stopType in STOP_META ? stopType : null;
-    const evaluatedStops: EvaluatedStop[] = [];
+    const rawEvaluatedStops: EvaluatedStop[] = [];
     if (activeStopType) {
       for (const st of this.anchoredStops) {
         if (st.category !== activeStopType) continue;
@@ -796,42 +1191,62 @@ export class WalkRouter {
         if (dist > searchRadius * 0.92) continue;
         const radius = st.category === 'park' ? 32 : 10;
         const stSun = hasDirectSun
-          ? this.shadowEngine.evaluateSpotSun(st.xy[0], st.xy[1], radius, sun) * sunshineFactor
+          ? this.shadowEngine.evaluateSpotSun(st.xy[0], st.xy[1], radius, sun, month1to12) * sunshineFactor
           : 0;
-        evaluatedStops.push({
+        const arrivalDate = new Date(startDate.getTime() + (dist / WALK_SPEED_MPS) * 1000);
+        const openStatus =
+          st.category === 'park' && !st.hours ? 'unknown' : evaluateOpeningHours(st.hours, arrivalDate, timeZone);
+        rawEvaluatedStops.push({
           ...st,
           distFromStart: Math.round(dist),
           sunPct: hasDirectSun ? Math.round(stSun * 100) : 0,
           sunRatio: stSun,
           angle: Math.atan2(st.xy[1] - startNode.y, st.xy[0] - startNode.x),
+          openStatus,
         });
       }
     }
+    const nonClosedStops = rawEvaluatedStops.filter((s) => s.openStatus !== 'closed');
+    const evaluatedStops = nonClosedStops.length > 0 ? nonClosedStops : rawEvaluatedStops;
 
     const minAnchorDist = Math.max(180, targetDist * 0.16);
+    const minScenicDist = Math.max(100, targetDist * 0.11);
     const maxAnchorDist = Math.min(searchRadius * 0.85, targetDist * 0.43);
 
     const anchors: CandidateAnchor[] = [];
     const seenAnchorNode = new Set<number>();
 
-    const spotCandidates = evaluatedSpots
-      .filter((s) => s.distFromStart >= minAnchorDist && s.distFromStart <= maxAnchorDist)
-      .sort((a, b) => {
-        const quaiWeight = isRain ? -0.12 : 0.18;
-        const sa =
-          (a.curated ? 0.25 : 0) +
-          (hasDirectSun ? a.sunRatio * (0.45 + 0.4 * sunPriority) : 0) +
-          (a.type === 'quai' ? quaiWeight : a.type === 'park' && activeStopType === 'park' ? 0.5 : 0.12);
-        const sb =
-          (b.curated ? 0.25 : 0) +
-          (hasDirectSun ? b.sunRatio * (0.45 + 0.4 * sunPriority) : 0) +
-          (b.type === 'quai' ? quaiWeight : b.type === 'park' && activeStopType === 'park' ? 0.5 : 0.12);
-        return sb - sa;
-      });
+    const scoreSpotAnchor = (s: EvaluatedSpot): number => {
+      const prefRatio = effectivePreference === 'shade' ? 1 - s.sunRatio : s.sunRatio;
+      const isGreen = s.type === 'park' || s.type === 'forest';
+      const greenWeight = isGreen
+        ? (effectivePreference === 'shade' ? 0.42 : 0.26) +
+          (s.radius >= 60 ? 0.16 : 0) +
+          (s.type === 'park' && activeStopType === 'park' ? 0.45 : 0)
+        : 0;
+      const quaiWeight =
+        s.type === 'quai'
+          ? isRain || isColdWindy
+            ? -0.3
+            : effectivePreference === 'shade'
+              ? 0.16
+              : 0.3
+          : 0;
+      const plazaWeight = s.type === 'plaza' ? 0.12 : 0;
+      return (
+        (s.curated ? 0.25 : 0) +
+        (hasDirectSun ? prefRatio * (0.45 + 0.4 * sunPriority) : 0) +
+        greenWeight +
+        quaiWeight +
+        plazaWeight
+      );
+    };
 
-    for (const s of spotCandidates.slice(0, 14)) {
-      if (seenAnchorNode.has(s.nodeIdx)) continue;
+    const pushSpotAnchor = (s: EvaluatedSpot) => {
+      if (seenAnchorNode.has(s.nodeIdx)) return;
       seenAnchorNode.add(s.nodeIdx);
+      const prefSun = effectivePreference === 'shade' ? 1 - s.sunRatio : s.sunRatio;
+      const isGreen = s.type === 'park' || s.type === 'forest';
       anchors.push({
         nodeIdx: s.nodeIdx,
         name: s.name,
@@ -839,21 +1254,58 @@ export class WalkRouter {
         sunRatio: s.sunRatio,
         dist: s.distFromStart,
         angle: s.angle,
-        score: (s.curated ? 1.3 : 1.0) + (hasDirectSun ? s.sunRatio : 0) + (isRain && s.type === 'quai' ? -0.25 : 0),
+        score:
+          (s.curated ? 1.3 : 1.0) +
+          (hasDirectSun ? prefSun : 0) +
+          ((isRain || isColdWindy) && s.type === 'quai' ? -0.35 : s.type === 'quai' ? 0.22 : 0) +
+          (isGreen ? (effectivePreference === 'shade' ? 0.42 : 0.26) + (s.radius >= 60 ? 0.14 : 0) : 0),
       });
+    };
+
+    // Guarantee scenic parks/forests & fair-weather waterfronts enter the anchor pool before plazas can crowd them out
+    const scenicGreenSpots = evaluatedSpots
+      .filter((s) => (s.type === 'park' || s.type === 'forest') && s.distFromStart >= minScenicDist && s.distFromStart <= maxAnchorDist)
+      .sort((a, b) => scoreSpotAnchor(b) - scoreSpotAnchor(a));
+    for (const s of scenicGreenSpots.slice(0, 3)) {
+      pushSpotAnchor(s);
+    }
+
+    if (!isRain && !isColdWindy) {
+      const scenicQuaiSpots = evaluatedSpots
+        .filter((s) => s.type === 'quai' && s.distFromStart >= minScenicDist && s.distFromStart <= maxAnchorDist)
+        .sort((a, b) => scoreSpotAnchor(b) - scoreSpotAnchor(a));
+      for (const s of scenicQuaiSpots.slice(0, 2)) {
+        pushSpotAnchor(s);
+      }
+    }
+
+    const spotCandidates = evaluatedSpots
+      .filter((s) => {
+        const minD = s.type === 'park' || s.type === 'forest' || s.type === 'quai' ? minScenicDist : minAnchorDist;
+        return s.distFromStart >= minD && s.distFromStart <= maxAnchorDist;
+      })
+      .sort((a, b) => scoreSpotAnchor(b) - scoreSpotAnchor(a));
+
+    for (const s of spotCandidates.slice(0, 14)) {
+      pushSpotAnchor(s);
     }
 
     if (activeStopType) {
       const stopCandidates = evaluatedStops
         .filter((st) => st.distFromStart >= minAnchorDist && st.distFromStart <= maxAnchorDist)
         .sort((a, b) => {
-          const outdoorBiasA = isRain ? (a.outdoor ? -0.15 : 0.2) : a.outdoor ? 0.28 : 0;
-          const outdoorBiasB = isRain ? (b.outdoor ? -0.15 : 0.2) : b.outdoor ? 0.28 : 0;
-          return (hasDirectSun ? b.sunRatio : 0) + outdoorBiasB - ((hasDirectSun ? a.sunRatio : 0) + outdoorBiasA);
+          const outdoorBiasA = isRain || isColdWindy ? (a.outdoor ? -0.15 : 0.2) : a.outdoor ? 0.28 : 0;
+          const outdoorBiasB = isRain || isColdWindy ? (b.outdoor ? -0.15 : 0.2) : b.outdoor ? 0.28 : 0;
+          const openA = a.openStatus === 'open' ? 0.35 : 0;
+          const openB = b.openStatus === 'open' ? 0.35 : 0;
+          const prefA = effectivePreference === 'shade' ? 1 - a.sunRatio : a.sunRatio;
+          const prefB = effectivePreference === 'shade' ? 1 - b.sunRatio : b.sunRatio;
+          return (hasDirectSun ? prefB : 0) + outdoorBiasB + openB - ((hasDirectSun ? prefA : 0) + outdoorBiasA + openA);
         });
       for (const st of stopCandidates.slice(0, 8)) {
         if (seenAnchorNode.has(st.nodeIdx)) continue;
         seenAnchorNode.add(st.nodeIdx);
+        const prefSun = effectivePreference === 'shade' ? 1 - st.sunRatio : st.sunRatio;
         anchors.push({
           nodeIdx: st.nodeIdx,
           name: st.name,
@@ -861,7 +1313,11 @@ export class WalkRouter {
           sunRatio: st.sunRatio,
           dist: st.distFromStart,
           angle: st.angle,
-          score: 1.35 + (hasDirectSun ? st.sunRatio : 0) + (isRain ? (st.outdoor ? -0.1 : 0.2) : st.outdoor ? 0.25 : 0),
+          score:
+            1.35 +
+            (hasDirectSun ? prefSun : 0) +
+            (st.openStatus === 'open' ? 0.35 : 0) +
+            (isRain || isColdWindy ? (st.outdoor ? -0.1 : 0.2) : st.outdoor ? 0.25 : 0),
         });
       }
     }
@@ -883,8 +1339,9 @@ export class WalkRouter {
       }
       if (cnt === 0) continue;
       const avgSun = sunSum / cnt;
+      const prefSun = effectivePreference === 'shade' ? 1 - avgSun : avgSun;
       const avgPl = plSum / cnt;
-      const q = (hasDirectSun ? avgSun * (0.5 + 0.5 * sunPriority) * sunScale : 0) + avgPl * 0.6;
+      const q = (hasDirectSun ? prefSun * (0.5 + 0.5 * sunPriority) * sunScale : 0) + avgPl * 0.6;
       const angle = Math.atan2(n.y - startNode.y, n.x - startNode.x);
       const sec = Math.floor(((angle + Math.PI) / (2 * Math.PI)) * 8) % 8;
       const existing = sectors[sec];
@@ -936,6 +1393,127 @@ export class WalkRouter {
       if (loop) rawCandidates.push(loop);
     }
 
+    // Scenic / Nature-focused candidate pass (reuses sunRatio, zero extra raycasting)
+    const scenicAnchors = anchors.filter(
+      (a) => a.kind === 'park' || a.kind === 'forest' || (!isRain && !isColdWindy && a.kind === 'quai')
+    );
+    if (scenicAnchors.length > 0) {
+      const natureEdgeCost = new Float64Array(this.edges.length);
+      for (let i = 0; i < this.edges.length; i++) {
+        const sr = sunRatio[i];
+        if (sr < 0) {
+          natureEdgeCost[i] = 1e10;
+          continue;
+        }
+        natureEdgeCost[i] = this.computeEdgeBaseCost(this.edges[i], sr, {
+          hasDirectSun,
+          effectivePreference,
+          sunWeight: sunWeight * 0.55,
+          calmWeight,
+          busyMult: 2.5,
+          isRain,
+          isColdWindy,
+          windDirDeg: weather.windDirDeg,
+          waterfrontBonus: 0.52,
+          plazaBonus: 0.78,
+          greenBonus: 0.48,
+        });
+      }
+
+      for (const A of scenicAnchors.slice(0, 3)) {
+        if (A.dist * 2.5 >= targetDist * 0.55 && A.dist * 1.9 <= targetDist * 1.38) {
+          const loop = this.buildOvalLoop(startIdx, A.nodeIdx, natureEdgeCost);
+          if (loop) rawCandidates.push(loop);
+        }
+      }
+
+      const naturePairs: { A: CandidateAnchor; B: CandidateAnchor; priority: number }[] = [];
+      for (const A of scenicAnchors.slice(0, 4)) {
+        for (const B of anchors.slice(0, 14)) {
+          if (A.nodeIdx === B.nodeIdx) continue;
+          let dAng = Math.abs(A.angle - B.angle);
+          if (dAng > Math.PI) dAng = 2 * Math.PI - dAng;
+          if (dAng < 0.45 || dAng > 2.2) continue;
+          const abDist = Math.hypot(
+            this.nodes[A.nodeIdx].x - this.nodes[B.nodeIdx].x,
+            this.nodes[A.nodeIdx].y - this.nodes[B.nodeIdx].y
+          );
+          const triPerim = A.dist + abDist + B.dist;
+          if (triPerim < targetDist * 0.44 || triPerim > targetDist * 1.02) continue;
+          const bIsScenic = B.kind === 'park' || B.kind === 'forest' || (!isRain && !isColdWindy && B.kind === 'quai');
+          naturePairs.push({
+            A,
+            B,
+            priority: A.score + B.score + (bIsScenic ? 0.5 : 0) - Math.abs(triPerim * 1.25 - targetDist) / targetDist,
+          });
+        }
+      }
+      naturePairs.sort((x, y) => y.priority - x.priority);
+      for (const { A, B } of naturePairs.slice(0, 3)) {
+        const loop = this.buildTriangleLoop(startIdx, A.nodeIdx, B.nodeIdx, natureEdgeCost);
+        if (loop) rawCandidates.push(loop);
+      }
+    }
+
+    // Sun/Shade-champion candidate pass when direct sun is available
+    if (hasDirectSun) {
+      const sunBoostCost = new Float64Array(this.edges.length);
+      for (let i = 0; i < this.edges.length; i++) {
+        const sr = sunRatio[i];
+        if (sr < 0) {
+          sunBoostCost[i] = 1e10;
+          continue;
+        }
+        sunBoostCost[i] = this.computeEdgeBaseCost(this.edges[i], sr, {
+          hasDirectSun,
+          effectivePreference,
+          sunWeight: sunWeight * 1.5,
+          calmWeight: calmWeight * 0.85,
+          busyMult: 2.2,
+          isRain,
+          isColdWindy,
+          windDirDeg: weather.windDirDeg,
+          waterfrontBonus: 0.72,
+          plazaBonus: 0.76,
+        });
+      }
+      const sunSortedAnchors = [...anchors].sort((a, b) => {
+        const pa = effectivePreference === 'shade' ? 1 - a.sunRatio : a.sunRatio;
+        const pb = effectivePreference === 'shade' ? 1 - b.sunRatio : b.sunRatio;
+        return pb - pa;
+      });
+      let sunAttempts = 0;
+      for (const A of sunSortedAnchors) {
+        if (sunAttempts >= 2) break;
+        if (A.dist * 2.4 < targetDist * 0.65 || A.dist * 2.1 > targetDist * 1.35) continue;
+        const loop = this.buildOvalLoop(startIdx, A.nodeIdx, sunBoostCost);
+        if (loop) {
+          rawCandidates.push(loop);
+          sunAttempts++;
+        }
+      }
+      if (sunSortedAnchors.length >= 2) {
+        for (let j = 1; j < sunSortedAnchors.length; j++) {
+          const A = sunSortedAnchors[0];
+          const B = sunSortedAnchors[j];
+          let dAng = Math.abs(A.angle - B.angle);
+          if (dAng > Math.PI) dAng = 2 * Math.PI - dAng;
+          if (dAng < 0.55 || dAng > 2.05) continue;
+          const abDist = Math.hypot(
+            this.nodes[A.nodeIdx].x - this.nodes[B.nodeIdx].x,
+            this.nodes[A.nodeIdx].y - this.nodes[B.nodeIdx].y
+          );
+          const triPerim = A.dist + abDist + B.dist;
+          if (triPerim < targetDist * 0.48 || triPerim > targetDist * 0.98) continue;
+          const loop = this.buildTriangleLoop(startIdx, A.nodeIdx, B.nodeIdx, sunBoostCost);
+          if (loop) {
+            rawCandidates.push(loop);
+            break;
+          }
+        }
+      }
+    }
+
     const scoredLoops: ScoredLoop[] = [];
     for (const cand of rawCandidates) {
       const ev = this.evaluateCandidateLoop(
@@ -944,38 +1522,147 @@ export class WalkRouter {
         targetDist,
         sunRatio,
         edgeSampleBits,
+        edgeSampleSides,
         evaluatedSpots,
         evaluatedStops,
         sunPriority,
         activeStopType,
         weather,
-        hasDirectSun
+        hasDirectSun,
+        effectivePreference
       );
       if (ev) scoredLoops.push(ev);
     }
 
     scoredLoops.sort((a, b) => b.totalScore - a.totalScore);
 
+    let rankedLoops = scoredLoops;
+    if (hasDirectSun && scoredLoops.length > 0) {
+      const reEvalPool: ScoredLoop[] = [];
+      const addToPool = (cand: ScoredLoop | undefined) => {
+        if (cand && !reEvalPool.includes(cand)) reEvalPool.push(cand);
+      };
+      for (const c of scoredLoops.slice(0, 14)) addToPool(c);
+      const greenTop = scoredLoops.filter((c) => c.greenRatio >= 0.18).sort((a, b) => b.greenRatio - a.greenRatio || b.totalScore - a.totalScore);
+      for (const c of greenTop.slice(0, 2)) addToPool(c);
+      const sunTop = [...scoredLoops].sort((a, b) => {
+        const pa = effectivePreference === 'shade' ? 1 - a.avgSun : a.avgSun;
+        const pb = effectivePreference === 'shade' ? 1 - b.avgSun : b.avgSun;
+        return pb - pa || b.totalScore - a.totalScore;
+      });
+      for (const c of sunTop.slice(0, 2)) addToPool(c);
+      if (!isRain && !isColdWindy) {
+        const waterTop = scoredLoops
+          .filter((c) => c.waterfrontRatio >= 0.15)
+          .sort((a, b) => b.waterfrontRatio - a.waterfrontRatio || b.totalScore - a.totalScore);
+        if (waterTop[0]) addToPool(waterTop[0]);
+      }
+
+      const topReEval = this.rescoreWithTemporalSun(
+        reEvalPool.slice(0, 19),
+        startDate,
+        month1to12,
+        hasDirectSun,
+        weather,
+        effectivePreference,
+        sunPriority,
+        true,
+        activeStopType
+      );
+      topReEval.sort((a, b) => b.totalScore - a.totalScore);
+      const reEvalSet = new Set(reEvalPool.slice(0, 19));
+      const rest = scoredLoops.filter((c) => !reEvalSet.has(c));
+      rankedLoops = [...topReEval, ...rest];
+    }
+
+    const isDistinctLoop = (cand: ScoredLoop, threshold = 0.46) =>
+      !selected.some((prev) => computeEdgeSimilarity(cand.edgeSet, prev.edgeSet, this.edges) > threshold);
+
     const selected: ScoredLoop[] = [];
-    for (const loop of scoredLoops) {
-      if (!selected.some((prev) => computeEdgeSimilarity(loop.edgeSet, prev.edgeSet, this.edges) > 0.42)) {
+    if (rankedLoops.length > 0) {
+      selected.push(rankedLoops[0]);
+      const topScore = rankedLoops[0].totalScore;
+
+      // Slot diversity 1: Dedicated Parks & Forests loop if a distinct strong green route exists
+      const greenChamp = rankedLoops
+        .filter(
+          (l) =>
+            !selected.includes(l) &&
+            isDistinctLoop(l, 0.46) &&
+            l.greenPct >= 20 &&
+            (selected[0].greenPct < 20 || l.greenPct >= selected[0].greenPct + 12) &&
+            l.totalScore >= topScore - 0.85
+        )
+        .sort((a, b) => b.greenRatio * 0.6 + b.totalScore - (a.greenRatio * 0.6 + a.totalScore))[0];
+      if (greenChamp) selected.push(greenChamp);
+
+      // Slot diversity 2: Dedicated Sun / Shade champion if not already well-represented
+      if (hasDirectSun && selected.length < 3) {
+        const prefOf = (l: ScoredLoop) => (effectivePreference === 'shade' ? 1 - l.avgSun : l.avgSun);
+        const maxSelectedPref = Math.max(...selected.map(prefOf));
+        const sunChamp = rankedLoops
+          .filter(
+            (l) =>
+              !selected.includes(l) &&
+              isDistinctLoop(l, 0.46) &&
+              prefOf(l) >= maxSelectedPref + 0.07 &&
+              l.totalScore >= topScore - 0.85
+          )
+          .sort((a, b) => prefOf(b) - prefOf(a) || b.totalScore - a.totalScore)[0];
+        if (sunChamp) selected.push(sunChamp);
+      }
+
+      // Slot diversity 3: Dedicated Waterfront loop in fair weather
+      if (!isRain && !isColdWindy && selected.length < 3 && !selected.some((l) => l.waterfrontPct >= 20)) {
+        const waterChamp = rankedLoops
+          .filter(
+            (l) =>
+              !selected.includes(l) &&
+              isDistinctLoop(l, 0.46) &&
+              l.waterfrontPct >= 20 &&
+              l.totalScore >= topScore - 0.85
+          )
+          .sort((a, b) => b.waterfrontRatio - a.waterfrontRatio || b.totalScore - a.totalScore)[0];
+        if (waterChamp) selected.push(waterChamp);
+      }
+    }
+
+    for (const loop of rankedLoops) {
+      if (selected.length >= 3) break;
+      if (selected.includes(loop)) continue;
+      if (isDistinctLoop(loop, 0.46)) {
         selected.push(loop);
-        if (selected.length >= 3) break;
       }
     }
     if (selected.length < 3) {
-      for (const loop of scoredLoops) {
+      for (const loop of rankedLoops) {
+        if (selected.length >= 3) break;
         if (selected.includes(loop)) continue;
-        if (!selected.some((prev) => computeEdgeSimilarity(loop.edgeSet, prev.edgeSet, this.edges) > 0.72)) {
+        if (isDistinctLoop(loop, 0.72)) {
           selected.push(loop);
-          if (selected.length >= 3) break;
         }
       }
     }
 
+    const badges = assignLoopBadges(selected, {
+      hasDirectSun,
+      effectivePreference,
+      isRain,
+      isColdWindy,
+    });
+
     const usedTitles = new Set<string>();
     const formattedLoops = selected.map((l, idx) => {
-      const formatted = this.formatLoopForClient(l, idx, startNode, usedTitles, weather, hasDirectSun);
+      const formatted = this.formatLoopForClient(
+        l,
+        idx,
+        startNode,
+        usedTitles,
+        weather,
+        hasDirectSun,
+        effectivePreference,
+        badges[idx]
+      );
       usedTitles.add(formatted.title);
       return formatted;
     });
@@ -986,6 +1673,7 @@ export class WalkRouter {
       targetDist: Math.round(targetDist),
       evaluatedCount: rawCandidates.length,
       validCount: scoredLoops.length,
+      effectivePreference,
       loops: formattedLoops,
     };
   }
@@ -1079,20 +1767,29 @@ export class WalkRouter {
     targetDist: number,
     sunRatio: Float32Array,
     edgeSampleBits: (Uint8Array | undefined)[],
+    edgeSampleSides: (Uint8Array | undefined)[],
     evaluatedSpots: EvaluatedSpot[],
     evaluatedStops: EvaluatedStop[],
     sunPriority: number,
     activeStopType: Exclude<StopCategory, 'none'> | null,
     weather: SolarWeatherState,
-    hasDirectSun: boolean
+    hasDirectSun: boolean,
+    effectivePreference: 'sun' | 'shade'
   ): ScoredLoop | null {
     const isRain = weather.skyCondition === 'rain';
+    const isColdWindy = weather.wind >= 22 && weather.feelsLike < 14;
     const sunshineFactor = hasDirectSun ? weather.sunshineFactor : 0;
     const sunScale = hasDirectSun ? 0.35 + 0.65 * sunshineFactor : 0;
     const { edgeSeq, nodeSeq } = cand;
     let totalLen = 0;
     let sunLen = 0;
+    let nonGreenSunLen = 0;
+    let greenLen = 0;
+    let forestLen = 0;
+    let waterfrontLen = 0;
     let pleasantLen = 0;
+    let pedestrianLen = 0;
+    let nonGreenPedestrianLen = 0;
     let busyLen = 0;
     let repeatedLen = 0;
     const edgeCounts = new Map<number, number>();
@@ -1119,30 +1816,28 @@ export class WalkRouter {
       const sr = sunRatio[eid] >= 0 ? sunRatio[eid] : 0;
       totalLen += edge.len;
       sunLen += edge.len * sr;
+      if (edge.isParkEdge || edge.isForestEdge) {
+        greenLen += edge.len;
+      } else {
+        nonGreenSunLen += edge.len * sr;
+      }
+      if (edge.isForestEdge) forestLen += edge.len;
+      if (edge.isWaterfront) waterfrontLen += edge.len;
       pleasantLen += edge.len * edge.pleasantness;
+      if (PEDESTRIAN_HIGHWAYS.has(edge.hw)) {
+        pedestrianLen += edge.len;
+        if (!edge.isParkEdge && !edge.isForestEdge) {
+          nonGreenPedestrianLen += edge.len;
+        }
+      }
       if (edge.isBusy) busyLen += edge.len;
       if (edge.spotTag) highlightSet.add(edge.spotTag);
 
-      const bits = edgeSampleBits[eid];
       for (let p = 0; p < pts.length; p++) {
         if (i === 0 || p > 0) xyPoly.push([pts[p][0], pts[p][1]]);
       }
 
-      const numSamples = bits ? bits.length : 1;
-      for (let p = 1; p < pts.length; p++) {
-        const frac = (p - 0.5) / (pts.length - 1);
-        const sIdx = Math.min(numSamples - 1, Math.floor((forward ? frac : 1 - frac) * numSamples));
-        const inSun = hasDirectSun && bits ? bits[sIdx] === 1 : false;
-        const c0: [number, number] = [pts[p - 1][2], pts[p - 1][3]];
-        const c1: [number, number] = [pts[p][2], pts[p][3]];
-
-        const lastSeg = segments[segments.length - 1];
-        if (lastSeg && lastSeg.inSun === inSun) {
-          lastSeg.coords.push(c1);
-        } else {
-          segments.push({ inSun, coords: [c0, c1] });
-        }
-      }
+      this.appendEdgeToSegments(segments, edge, forward, edgeSampleBits[eid], edgeSampleSides[eid], hasDirectSun);
     }
 
     if (totalLen < targetDist * 0.72 || totalLen > targetDist * 1.32) return null;
@@ -1152,6 +1847,8 @@ export class WalkRouter {
     const area = Math.abs(polygonArea(xyPoly));
     const compactness = Math.min(1, (4 * Math.PI * area) / (totalLen * totalLen + 1));
     if (compactness < 0.12) return null;
+
+    const elevationGainM = this.computeElevationGain(xyPoly);
 
     const passedSpots: EvaluatedSpot[] = [];
     for (const sp of evaluatedSpots) {
@@ -1178,8 +1875,10 @@ export class WalkRouter {
           if (d < minD) minD = d;
         }
         if (minD <= maxDetour) {
-          const outdoorScore = isRain ? (st.outdoor ? -0.15 : 0.25) : st.outdoor ? 0.55 : 0;
-          const score = (hasDirectSun ? st.sunRatio * 1.6 : 0) + outdoorScore - minD / 140;
+          const outdoorScore = isRain || isColdWindy ? (st.outdoor ? -0.15 : 0.25) : st.outdoor ? 0.55 : 0;
+          const stopSunRatio = effectivePreference === 'shade' ? 1 - st.sunRatio : st.sunRatio;
+          const openBoost = st.openStatus === 'open' ? 0.35 : 0;
+          const score = (hasDirectSun ? stopSunRatio * 1.6 : 0) + outdoorScore + openBoost - minD / 140;
           if (score > bestStopScore) {
             bestStopScore = score;
             bestStop = { ...st, detourMeters: Math.round(minD) };
@@ -1189,38 +1888,94 @@ export class WalkRouter {
     }
 
     const avgSun = sunLen / totalLen;
+    const prefRatio = effectivePreference === 'shade' ? 1 - avgSun : avgSun;
     const avgPleasant = pleasantLen / totalLen;
+    const greenRatio = greenLen / totalLen;
+    const forestRatio = forestLen / totalLen;
+    const waterfrontRatio = waterfrontLen / totalLen;
+    const greenPct = Math.round(greenRatio * 100);
+    const waterfrontPct = Math.round(waterfrontRatio * 100);
+    const pedestrianPct = Math.round((pedestrianLen / totalLen) * 100);
+    const pedestrianOutsideGreenPct = Math.min(
+      Math.max(0, 100 - greenPct),
+      Math.round((nonGreenPedestrianLen / totalLen) * 100)
+    );
+    const sunOutsideGreenPct = hasDirectSun
+      ? Math.min(Math.max(0, 100 - greenPct), Math.round((nonGreenSunLen / totalLen) * sunshineFactor * 100))
+      : 0;
+    const shelteredFromWind = isColdWindy && waterfrontPct < 10;
     const busyRatio = busyLen / totalLen;
     const distAccuracy = 1 - Math.min(1, Math.abs(totalLen - targetDist) / (targetDist * 0.4));
 
-    const sunTerm = hasDirectSun ? avgSun * (1.2 + sunPriority * 2.2) * sunScale : 0;
+    const sunTerm = hasDirectSun ? prefRatio * (1.2 + sunPriority * 2.2) * sunScale : 0;
     const pleasantTerm = avgPleasant * (hasDirectSun ? 2.0 - sunPriority * 0.5 : 2.3);
+    const natureTerm =
+      Math.min(0.62, greenRatio) * (effectivePreference === 'shade' ? 0.95 : hasDirectSun ? 0.65 : 0.75) +
+      (!isRain && !isColdWindy ? Math.min(0.5, waterfrontRatio) * (effectivePreference === 'shade' ? 0.45 : 0.55) : 0);
+    const spotScoreSum = passedSpots.reduce(
+      (acc, s) => acc + (s.type === 'park' || s.type === 'forest' || s.type === 'quai' ? 0.26 : 0.18),
+      0
+    );
     const spotBonus = Math.min(
-      0.75,
-      passedSpots.length * 0.22 + (!isRain && passedSpots.some((s) => s.type === 'quai') ? 0.22 : 0)
+      0.85,
+      spotScoreSum + (!isRain && !isColdWindy && passedSpots.some((s) => s.type === 'quai') ? 0.16 : 0)
     );
     const shapeTerm = Math.min(0.65, compactness) * 0.85;
     const busyPenalty = busyRatio * 2.2;
     const overlapPenalty = overlapRatio * 3.0;
-    const stopBonus = activeStopType ? (bestStop ? 0.75 + (hasDirectSun ? bestStop.sunRatio * 0.45 : 0) : -0.9) : 0;
+    const bestStopSun = bestStop ? (effectivePreference === 'shade' ? 1 - bestStop.sunRatio : bestStop.sunRatio) : 0;
+    const bestStopOpen = bestStop?.openStatus === 'open' ? 0.35 : 0;
+    const stopBonus = activeStopType
+      ? bestStop
+        ? 0.75 + (hasDirectSun ? bestStopSun * 0.45 : 0) + bestStopOpen
+        : -0.9
+      : 0;
 
     return {
       edgeSeq,
+      nodeSeq,
       edgeSet: new Set(edgeSeq),
       totalLen,
       durationMin: Math.round(totalLen / (WALK_SPEED_MPS * 60)),
+      elevationGainM,
       sunPct: hasDirectSun ? Math.round(avgSun * sunshineFactor * 100) : 0,
+      avgSun,
+      avgPleasant,
+      busyRatio,
+      overlapRatio,
+      distAccuracy,
+      compactness,
       pleasantPct: Math.round(avgPleasant * 100),
+      pedestrianPct,
+      pedestrianOutsideGreenPct,
+      greenRatio,
+      forestRatio,
+      waterfrontRatio,
+      greenPct,
+      waterfrontPct,
+      sunOutsideGreenPct,
+      shelteredFromWind,
       busyPct: Math.round(busyRatio * 100),
       overlapPct: Math.round(overlapRatio * 100),
       passedSpots: passedSpots
-        .sort((a, b) => (b.curated ? 1 : 0) - (a.curated ? 1 : 0) || b.sunRatio - a.sunRatio)
+        .sort((a, b) => {
+          const prefDiff = effectivePreference === 'shade' ? a.sunRatio - b.sunRatio : b.sunRatio - a.sunRatio;
+          return (b.curated ? 1 : 0) - (a.curated ? 1 : 0) || prefDiff;
+        })
         .slice(0, 4),
       highlights: [...highlightSet].slice(0, 4),
       stop: bestStop,
       segments,
       totalScore:
-        sunTerm + pleasantTerm + spotBonus + shapeTerm + distAccuracy * 0.55 + stopBonus - busyPenalty - overlapPenalty,
+        sunTerm +
+        pleasantTerm +
+        natureTerm +
+        spotBonus +
+        shapeTerm +
+        distAccuracy * 0.55 +
+        stopBonus -
+        busyPenalty -
+        overlapPenalty,
     };
   }
 
@@ -1230,7 +1985,9 @@ export class WalkRouter {
     startNode: CoreNode,
     usedTitles: Set<string>,
     weather: SolarWeatherState,
-    hasDirectSun: boolean
+    hasDirectSun: boolean,
+    effectivePreference: 'sun' | 'shade',
+    badge?: string
   ): RouteLoop {
     const topNames = loop.passedSpots.map((s) => s.name);
     let title: string;
@@ -1247,7 +2004,11 @@ export class WalkRouter {
     } else if (loop.highlights.length >= 1) {
       title = `Balade ${shortenSpotName(loop.highlights[0])}`;
     } else {
-      title = hasDirectSun ? `Balade soleil #${idx + 1}` : `Balade calme #${idx + 1}`;
+      title = hasDirectSun
+        ? effectivePreference === 'shade'
+          ? `Balade fraîcheur #${idx + 1}`
+          : `Balade soleil #${idx + 1}`
+        : `Balade #${idx + 1}`;
     }
     if (usedTitles.has(title)) title = `${title} (${idx + 1})`;
 
@@ -1269,6 +2030,7 @@ export class WalkRouter {
       `&origin=${startNode.lat},${startNode.lon}` +
       `&destination=${startNode.lat},${startNode.lon}` +
       `&waypoints=${waypoints.map((w) => `${w[1]},${w[0]}`).join('|')}`;
+    const appleMapsUrl = buildAppleMapsUrl(startNode.lat, startNode.lon, startNode.lat, startNode.lon, waypoints);
 
     const stopMeta = loop.stop ? STOP_META[loop.stop.category] : null;
 
@@ -1277,12 +2039,21 @@ export class WalkRouter {
       mode: 'loop' as RouteMode,
       rank: idx + 1,
       title,
+      badge,
       distanceMeters: Math.round(loop.totalLen),
       durationMin: loop.durationMin,
+      elevationGainM: loop.elevationGainM,
+      effectivePreference,
       sunPct: hasDirectSun ? loop.sunPct : 0,
       skyCondition: weather.skyCondition,
       hasDirectSun,
       pleasantPct: loop.pleasantPct,
+      pedestrianPct: loop.pedestrianPct,
+      pedestrianOutsideGreenPct: loop.pedestrianOutsideGreenPct,
+      greenPct: loop.greenPct,
+      waterfrontPct: loop.waterfrontPct,
+      sunOutsideGreenPct: loop.sunOutsideGreenPct,
+      shelteredFromWind: loop.shelteredFromWind,
       busyPct: loop.busyPct,
       overlapPct: loop.overlapPct,
       spots: loop.passedSpots.map((s) => ({
@@ -1304,19 +2075,22 @@ export class WalkRouter {
             sunPct: hasDirectSun ? loop.stop.sunPct : 0,
             outdoor: loop.stop.outdoor,
             detourMeters: loop.stop.detourMeters,
+            hours: loop.stop.hours,
+            openStatus: loop.stop.openStatus,
           }
         : null,
       segments: loop.segments,
       fullCoords,
       gmapsUrl,
+      appleMapsUrl,
     };
   }
 
   /**
    * Generate up to 3 distinct pedestrian routes from Point A to Point B:
-   * 1. Sunny & pleasant (optimizes sun + calm streets/plazas/quais)
+   * 1. Sunny/cool & pleasant (optimizes sun or shade + calm streets/plazas/quais)
    * 2. Direct / fast (balanced shortest path for comparison)
-   * 3. Alternative sunny route (or routed via a sunny stop along the corridor A -> B)
+   * 3. Alternative sunny/cool route (or routed via a stop along the corridor A -> B)
    */
   generatePointToPoint(params: {
     startLon: number;
@@ -1327,6 +2101,9 @@ export class WalkRouter {
     weather: SolarWeatherState;
     sunPriority?: number;
     stopType?: StopCategory;
+    preference?: SunPreference;
+    startDate?: Date;
+    timeZone?: string;
   }): {
     error?: string;
     elapsedMs: number;
@@ -1335,12 +2112,35 @@ export class WalkRouter {
     targetDist: number;
     evaluatedCount: number;
     validCount: number;
+    effectivePreference: 'sun' | 'shade';
     loops: RouteLoop[];
   } {
     const t0 = performance.now();
-    const { startLon, startLat, endLon, endLat, sun, weather, sunPriority = 0.7, stopType = 'none' } = params;
+    const {
+      startLon,
+      startLat,
+      endLon,
+      endLat,
+      sun,
+      weather,
+      sunPriority = 0.7,
+      stopType = 'none',
+      preference = 'auto',
+      startDate = new Date(),
+      timeZone = 'UTC',
+    } = params;
     const hasDirectSun = sun.isDay && weather.hasDirectSun;
+    const effectivePreference: 'sun' | 'shade' =
+      preference === 'shade'
+        ? 'shade'
+        : preference === 'sun'
+          ? 'sun'
+          : weather.feelsLike >= 28 && hasDirectSun
+            ? 'shade'
+            : 'sun';
     const isRain = weather.skyCondition === 'rain';
+    const isColdWindy = weather.wind >= 22 && weather.feelsLike < 14;
+    const month1to12 = startDate.getUTCMonth() + 1;
     const sunshineFactor = hasDirectSun ? weather.sunshineFactor : 0;
     const sunScale = hasDirectSun ? 0.35 + 0.65 * sunshineFactor : 0;
 
@@ -1358,6 +2158,7 @@ export class WalkRouter {
         targetDist: 0,
         evaluatedCount: 0,
         validCount: 0,
+        effectivePreference,
         loops: [],
       };
     }
@@ -1374,6 +2175,7 @@ export class WalkRouter {
         targetDist: Math.round(straightDist),
         evaluatedCount: 0,
         validCount: 0,
+        effectivePreference,
         loops: [],
       };
     }
@@ -1387,7 +2189,13 @@ export class WalkRouter {
       lat: (startNode.lat + endNode.lat) * 0.5,
     };
     const searchRadius = Math.min(2800, Math.max(950, straightDist * 0.85 + 450));
-    const { sunRatio, edgeSampleBits } = this.evaluateEdgeSun(midNode, searchRadius, sun, hasDirectSun);
+    const { sunRatio, edgeSampleBits, edgeSampleSides } = this.evaluateEdgeSun(
+      midNode,
+      searchRadius,
+      sun,
+      hasDirectSun,
+      month1to12
+    );
 
     const buildCostArray = (sunW: number, calmW: number, busyMult: number): Float64Array => {
       const effSunW = hasDirectSun ? sunW * sunScale : 0;
@@ -1399,21 +2207,18 @@ export class WalkRouter {
           arr[i] = 1e10;
           continue;
         }
-        const shadePen = hasDirectSun ? 1 + (1 - sr) * effSunW : 1;
-        const pleasantPen = 1 + (1 - e.pleasantness) * calmW;
-        const busyExtra = e.isBusy ? busyMult : 1.0;
-        const bonus = isRain
-          ? e.isWaterfront
-            ? 1.18
-            : e.isPlazaEdge
-              ? 0.88
-              : 1.0
-          : e.isWaterfront
-            ? 0.75
-            : e.isPlazaEdge
-              ? 0.82
-              : 1.0;
-        arr[i] = e.len * shadePen * pleasantPen * busyExtra * bonus;
+        arr[i] = this.computeEdgeBaseCost(e, sr, {
+          hasDirectSun,
+          effectivePreference,
+          sunWeight: effSunW,
+          calmWeight: calmW,
+          busyMult,
+          isRain,
+          isColdWindy,
+          windDirDeg: weather.windDirDeg,
+          waterfrontBonus: 0.75,
+          plazaBonus: 0.82,
+        });
       }
       return arr;
     };
@@ -1432,7 +2237,7 @@ export class WalkRouter {
       const dB = Math.hypot(sp.xy[0] - endNode.x, sp.xy[1] - endNode.y);
       if (dA + dB > maxEllipse) continue;
       const spSun = hasDirectSun
-        ? this.shadowEngine.evaluateSpotSun(sp.xy[0], sp.xy[1], sp.radius, sun) * sunshineFactor
+        ? this.shadowEngine.evaluateSpotSun(sp.xy[0], sp.xy[1], sp.radius, sun, month1to12) * sunshineFactor
         : 0;
       evaluatedSpots.push({
         ...sp,
@@ -1445,7 +2250,7 @@ export class WalkRouter {
 
     const activeStopType: Exclude<StopCategory, 'none'> | null =
       stopType !== 'none' && stopType in STOP_META ? stopType : null;
-    const evaluatedStops: EvaluatedStop[] = [];
+    const rawEvaluatedStops: EvaluatedStop[] = [];
     if (activeStopType) {
       for (const st of this.anchoredStops) {
         if (st.category !== activeStopType) continue;
@@ -1453,43 +2258,56 @@ export class WalkRouter {
         const dB = Math.hypot(st.xy[0] - endNode.x, st.xy[1] - endNode.y);
         if (dA < 70 || dB < 70 || dA + dB > maxEllipse) continue;
         const stSun = hasDirectSun
-          ? this.shadowEngine.evaluateSpotSun(st.xy[0], st.xy[1], st.category === 'park' ? 30 : 10, sun) *
+          ? this.shadowEngine.evaluateSpotSun(st.xy[0], st.xy[1], st.category === 'park' ? 30 : 10, sun, month1to12) *
             sunshineFactor
           : 0;
-        evaluatedStops.push({
+        const arrivalDate = new Date(startDate.getTime() + (dA / WALK_SPEED_MPS) * 1000);
+        const openStatus =
+          st.category === 'park' && !st.hours ? 'unknown' : evaluateOpeningHours(st.hours, arrivalDate, timeZone);
+        rawEvaluatedStops.push({
           ...st,
           distFromStart: Math.round(dA),
           sunPct: hasDirectSun ? Math.round(stSun * 100) : 0,
           sunRatio: stSun,
           angle: 0,
+          openStatus,
         });
       }
-      evaluatedStops.sort((a, b) => {
-        const outdoorA = isRain ? (a.outdoor ? -0.15 : 0.25) : a.outdoor ? 0.45 : 0;
-        const outdoorB = isRain ? (b.outdoor ? -0.15 : 0.25) : b.outdoor ? 0.45 : 0;
-        return (hasDirectSun ? b.sunRatio * 1.6 : 0) + outdoorB - ((hasDirectSun ? a.sunRatio * 1.6 : 0) + outdoorA);
-      });
     }
+    const nonClosedStops = rawEvaluatedStops.filter((s) => s.openStatus !== 'closed');
+    const evaluatedStops = (nonClosedStops.length > 0 ? nonClosedStops : rawEvaluatedStops).sort((a, b) => {
+      const outdoorA = isRain || isColdWindy ? (a.outdoor ? -0.15 : 0.25) : a.outdoor ? 0.45 : 0;
+      const outdoorB = isRain || isColdWindy ? (b.outdoor ? -0.15 : 0.25) : b.outdoor ? 0.45 : 0;
+      const openA = a.openStatus === 'open' ? 0.35 : 0;
+      const openB = b.openStatus === 'open' ? 0.35 : 0;
+      const prefA = effectivePreference === 'shade' ? 1 - a.sunRatio : a.sunRatio;
+      const prefB = effectivePreference === 'shade' ? 1 - b.sunRatio : b.sunRatio;
+      return (hasDirectSun ? prefB * 1.6 : 0) + outdoorB + openB - ((hasDirectSun ? prefA * 1.6 : 0) + outdoorA + openA);
+    });
 
     const candidates: { edgeSeq: number[]; nodeSeq: number[]; badge: string; forcedStop?: EvaluatedStop }[] = [];
 
-    // 1. Primary route (sunny & pleasant when sunny; calm & sheltered otherwise)
+    // 1. Primary route (sunny/cool & pleasant when sunny; calm & sheltered otherwise)
     const rPrimary = this.dijkstra(startIdx, endIdx, primaryCost, null, null);
     if (rPrimary) {
       const primaryBadge = hasDirectSun
-        ? weather.skyCondition === 'sunny'
-          ? 'Soleil & agréable'
-          : 'Éclaircies & agréable'
+        ? effectivePreference === 'shade'
+          ? 'Ombre & fraîcheur'
+          : weather.skyCondition === 'sunny'
+            ? 'Soleil & agréable'
+            : 'Éclaircies & agréable'
         : isRain
-          ? 'Calme & abrité'
+          ? 'Piéton & abrité'
           : 'Plus agréable';
       candidates.push({ ...rPrimary, badge: primaryBadge });
     }
 
-    // 2. Max-sun variant (only when direct sun is present)
+    // 2. Max-sun / Max-cool variant (only when direct sun is present)
     if (maxSunCost) {
       const rMaxSun = this.dijkstra(startIdx, endIdx, maxSunCost, null, null);
-      if (rMaxSun) candidates.push({ ...rMaxSun, badge: 'Max soleil' });
+      if (rMaxSun) {
+        candidates.push({ ...rMaxSun, badge: effectivePreference === 'shade' ? 'Max fraîcheur' : 'Max soleil' });
+      }
     }
 
     // 3. Direct / fastest route
@@ -1501,7 +2319,7 @@ export class WalkRouter {
       const used = new Set(rPrimary.edgeSeq);
       const pen = this.markCorridorPenalty(rPrimary.nodeSeq, startIdx, new Set([startIdx, endIdx]));
       const rAlt = this.dijkstra(startIdx, endIdx, primaryCost, used, pen);
-      if (rAlt) candidates.push({ ...rAlt, badge: 'Variante calme' });
+      if (rAlt) candidates.push({ ...rAlt, badge: 'Variante piétonne' });
     }
 
     // 5. Via top spots/stops in corridor
@@ -1524,10 +2342,12 @@ export class WalkRouter {
     } else {
       const bestSpot = hasDirectSun
         ? evaluatedSpots
-            .filter((s) => s.sunRatio >= 0.25 && s.distFromStart >= 120)
-            .sort((a, b) => b.sunRatio - a.sunRatio)[0]
+            .filter((s) => (effectivePreference === 'shade' ? 1 - s.sunRatio : s.sunRatio) >= 0.25 && s.distFromStart >= 120)
+            .sort((a, b) =>
+              effectivePreference === 'shade' ? a.sunRatio - b.sunRatio : b.sunRatio - a.sunRatio
+            )[0]
         : evaluatedSpots
-            .filter((s) => s.distFromStart >= 120 && (!isRain || s.type !== 'quai'))
+            .filter((s) => s.distFromStart >= 120 && (!(isRain || isColdWindy) || s.type !== 'quai'))
             .sort((a, b) => (b.curated ? 1 : 0) - (a.curated ? 1 : 0))[0];
       if (bestSpot) {
         const leg1 = this.dijkstra(startIdx, bestSpot.nodeIdx, primaryCost, null, null);
@@ -1551,7 +2371,13 @@ export class WalkRouter {
     for (const c of candidates) {
       let totalLen = 0;
       let sunLen = 0;
+      let nonGreenSunLen = 0;
+      let greenLen = 0;
+      let forestLen = 0;
+      let waterfrontLen = 0;
       let pleasantLen = 0;
+      let pedestrianLen = 0;
+      let nonGreenPedestrianLen = 0;
       let busyLen = 0;
       const xyPoly: [number, number][] = [];
       const segments: RouteSegment[] = [];
@@ -1567,7 +2393,20 @@ export class WalkRouter {
         const sr = sunRatio[eid] >= 0 ? sunRatio[eid] : 0;
         totalLen += edge.len;
         sunLen += edge.len * sr;
+        if (edge.isParkEdge || edge.isForestEdge) {
+          greenLen += edge.len;
+        } else {
+          nonGreenSunLen += edge.len * sr;
+        }
+        if (edge.isForestEdge) forestLen += edge.len;
+        if (edge.isWaterfront) waterfrontLen += edge.len;
         pleasantLen += edge.len * edge.pleasantness;
+        if (PEDESTRIAN_HIGHWAYS.has(edge.hw)) {
+          pedestrianLen += edge.len;
+          if (!edge.isParkEdge && !edge.isForestEdge) {
+            nonGreenPedestrianLen += edge.len;
+          }
+        }
         if (edge.isBusy) busyLen += edge.len;
         if (edge.spotTag) highlightSet.add(edge.spotTag);
 
@@ -1575,22 +2414,13 @@ export class WalkRouter {
           if (i === 0 || p > 0) xyPoly.push([pts[p][0], pts[p][1]]);
         }
 
-        const bits = edgeSampleBits[eid];
-        const numSamples = bits ? bits.length : 1;
-        for (let p = 1; p < pts.length; p++) {
-          const frac = (p - 0.5) / (pts.length - 1);
-          const sIdx = Math.min(numSamples - 1, Math.floor((forward ? frac : 1 - frac) * numSamples));
-          const inSun = hasDirectSun && bits ? bits[sIdx] === 1 : false;
-          const c0: [number, number] = [pts[p - 1][2], pts[p - 1][3]];
-          const c1: [number, number] = [pts[p][2], pts[p][3]];
-          const lastSeg = segments[segments.length - 1];
-          if (lastSeg && lastSeg.inSun === inSun) lastSeg.coords.push(c1);
-          else segments.push({ inSun, coords: [c0, c1] });
-        }
+        this.appendEdgeToSegments(segments, edge, forward, edgeSampleBits[eid], edgeSampleSides[eid], hasDirectSun);
       }
 
       // Reject absurdly long detours (> 1.65x direct path)
       if (totalLen > baseDirectLen * 1.65 + 220) continue;
+
+      const elevationGainM = this.computeElevationGain(xyPoly);
 
       const passedSpots: EvaluatedSpot[] = [];
       for (const sp of evaluatedSpots) {
@@ -1618,8 +2448,10 @@ export class WalkRouter {
             if (d < minD) minD = d;
           }
           if (minD <= maxDetour) {
-            const outdoorScore = isRain ? (st.outdoor ? -0.15 : 0.25) : st.outdoor ? 0.5 : 0;
-            const sc = (hasDirectSun ? st.sunRatio * 1.6 : 0) + outdoorScore - minD / 140;
+            const outdoorScore = isRain || isColdWindy ? (st.outdoor ? -0.15 : 0.25) : st.outdoor ? 0.5 : 0;
+            const stPref = effectivePreference === 'shade' ? 1 - st.sunRatio : st.sunRatio;
+            const openBoost = st.openStatus === 'open' ? 0.35 : 0;
+            const sc = (hasDirectSun ? stPref * 1.6 : 0) + outdoorScore + openBoost - minD / 140;
             if (sc > bestScore) {
               bestScore = sc;
               bestStop = { ...st, detourMeters: Math.round(minD) };
@@ -1629,41 +2461,102 @@ export class WalkRouter {
       }
 
       const avgSun = sunLen / totalLen;
+      const prefRatio = effectivePreference === 'shade' ? 1 - avgSun : avgSun;
       const avgPleasant = pleasantLen / totalLen;
+      const greenRatio = greenLen / totalLen;
+      const forestRatio = forestLen / totalLen;
+      const waterfrontRatio = waterfrontLen / totalLen;
+      const greenPct = Math.round(greenRatio * 100);
+      const waterfrontPct = Math.round(waterfrontRatio * 100);
+      const pedestrianPct = Math.round((pedestrianLen / totalLen) * 100);
+      const pedestrianOutsideGreenPct = Math.min(
+        Math.max(0, 100 - greenPct),
+        Math.round((nonGreenPedestrianLen / totalLen) * 100)
+      );
+      const sunOutsideGreenPct = hasDirectSun
+        ? Math.min(Math.max(0, 100 - greenPct), Math.round((nonGreenSunLen / totalLen) * sunshineFactor * 100))
+        : 0;
+      const shelteredFromWind = isColdWindy && waterfrontPct < 10;
       const busyRatio = busyLen / totalLen;
       const detourPenalty = Math.max(0, totalLen / baseDirectLen - 1) * 1.5;
-      const stopBonus = activeStopType ? (bestStop ? 0.8 + (hasDirectSun ? bestStop.sunRatio * 0.4 : 0) : -0.6) : 0;
+      const natureTerm =
+        Math.min(0.5, greenRatio) * (effectivePreference === 'shade' ? 0.65 : 0.35) +
+        (!isRain && !isColdWindy ? Math.min(0.4, waterfrontRatio) * 0.35 : 0);
+      const bestStopSun = bestStop ? (effectivePreference === 'shade' ? 1 - bestStop.sunRatio : bestStop.sunRatio) : 0;
+      const bestStopOpen = bestStop?.openStatus === 'open' ? 0.35 : 0;
+      const stopBonus = activeStopType
+        ? bestStop
+          ? 0.8 + (hasDirectSun ? bestStopSun * 0.4 : 0) + bestStopOpen
+          : -0.6
+        : 0;
 
       evaluated.push({
         badge: c.badge,
         edgeSeq: c.edgeSeq,
+        nodeSeq: c.nodeSeq,
         edgeSet: new Set(c.edgeSeq),
         totalLen,
         durationMin: Math.max(1, Math.round(totalLen / (WALK_SPEED_MPS * 60))),
+        elevationGainM,
         sunPct: hasDirectSun ? Math.round(avgSun * sunshineFactor * 100) : 0,
+        avgSun,
+        avgPleasant,
+        busyRatio,
+        overlapRatio: 0,
+        distAccuracy: 1,
+        compactness: 1,
         pleasantPct: Math.round(avgPleasant * 100),
+        pedestrianPct,
+        pedestrianOutsideGreenPct,
+        greenRatio,
+        forestRatio,
+        waterfrontRatio,
+        greenPct,
+        waterfrontPct,
+        sunOutsideGreenPct,
+        shelteredFromWind,
         busyPct: Math.round(busyRatio * 100),
         overlapPct: 0,
         passedSpots: passedSpots
-          .sort((a, b) => (b.curated ? 1 : 0) - (a.curated ? 1 : 0) || b.sunRatio - a.sunRatio)
+          .sort((a, b) => {
+            const prefDiff = effectivePreference === 'shade' ? a.sunRatio - b.sunRatio : b.sunRatio - a.sunRatio;
+            return (b.curated ? 1 : 0) - (a.curated ? 1 : 0) || prefDiff;
+          })
           .slice(0, 4),
         highlights: [...highlightSet].slice(0, 4),
         stop: bestStop,
         segments,
         totalScore:
-          (hasDirectSun ? avgSun * (1.5 + sunPriority * 2.0) * sunScale : 0) +
+          (hasDirectSun ? prefRatio * (1.5 + sunPriority * 2.0) * sunScale : 0) +
           avgPleasant * (hasDirectSun ? 1.6 : 2.1) +
+          natureTerm +
           stopBonus -
           detourPenalty -
           busyRatio * 1.8,
       });
     }
 
-    evaluated.sort((a, b) => b.totalScore - a.totalScore);
+    let rankedEvaluated = evaluated;
+    if (hasDirectSun && evaluated.length > 0) {
+      rankedEvaluated = this.rescoreWithTemporalSun(
+        evaluated,
+        startDate,
+        month1to12,
+        hasDirectSun,
+        weather,
+        effectivePreference,
+        sunPriority,
+        false,
+        activeStopType,
+        baseDirectLen
+      );
+    }
+
+    rankedEvaluated.sort((a, b) => b.totalScore - a.totalScore);
 
     // Pick up to 3 genuinely distinct routes (similarity < 0.72)
     const selected: (ScoredLoop & { badge: string })[] = [];
-    for (const item of evaluated) {
+    for (const item of rankedEvaluated) {
       if (!selected.some((prev) => computeEdgeSimilarity(item.edgeSet, prev.edgeSet, this.edges) > 0.72)) {
         selected.push(item);
         if (selected.length >= 3) break;
@@ -1689,6 +2582,7 @@ export class WalkRouter {
         `&origin=${startNode.lat},${startNode.lon}` +
         `&destination=${endNode.lat},${endNode.lon}` +
         (waypoints.length > 0 ? `&waypoints=${waypoints.map((w) => `${w[1]},${w[0]}`).join('|')}` : '');
+      const appleMapsUrl = buildAppleMapsUrl(startNode.lat, startNode.lon, endNode.lat, endNode.lon, waypoints);
 
       const topNames = item.passedSpots.map((s) => shortenSpotName(s.name));
       let title =
@@ -1716,10 +2610,18 @@ export class WalkRouter {
         badge: item.badge,
         distanceMeters: Math.round(item.totalLen),
         durationMin: item.durationMin,
+        elevationGainM: item.elevationGainM,
+        effectivePreference,
         sunPct: hasDirectSun ? item.sunPct : 0,
         skyCondition: weather.skyCondition,
         hasDirectSun,
         pleasantPct: item.pleasantPct,
+        pedestrianPct: item.pedestrianPct,
+        pedestrianOutsideGreenPct: item.pedestrianOutsideGreenPct,
+        greenPct: item.greenPct,
+        waterfrontPct: item.waterfrontPct,
+        sunOutsideGreenPct: item.sunOutsideGreenPct,
+        shelteredFromWind: item.shelteredFromWind,
         busyPct: item.busyPct,
         overlapPct: 0,
         spots: item.passedSpots.map((s) => ({
@@ -1741,11 +2643,14 @@ export class WalkRouter {
               sunPct: hasDirectSun ? item.stop.sunPct : 0,
               outdoor: item.stop.outdoor,
               detourMeters: item.stop.detourMeters,
+              hours: item.stop.hours,
+              openStatus: item.stop.openStatus,
             }
           : null,
         segments: item.segments,
         fullCoords,
         gmapsUrl,
+        appleMapsUrl,
       };
     });
 
@@ -1756,9 +2661,56 @@ export class WalkRouter {
       targetDist: Math.round(baseDirectLen),
       evaluatedCount: candidates.length,
       validCount: evaluated.length,
+      effectivePreference,
       loops: formatted,
     };
   }
+}
+
+function encodeSunnySide(side: SunnySide): number {
+  switch (side) {
+    case 'left':
+      return 1;
+    case 'right':
+      return 2;
+    case 'both':
+      return 3;
+    default:
+      return 0;
+  }
+}
+
+function decodeSunnySide(code: number, forward: boolean): SunnySide {
+  switch (code) {
+    case 1:
+      return forward ? 'left' : 'right';
+    case 2:
+      return forward ? 'right' : 'left';
+    case 3:
+      return 'both';
+    default:
+      return 'none';
+  }
+}
+
+function computeWindAlignment(edge: CoreEdge, windDirDeg?: number): number {
+  if (windDirDeg === undefined || edge.samples.length === 0) return 0.5;
+  const s = edge.samples[Math.floor(edge.samples.length / 2)];
+  const rad = (windDirDeg * Math.PI) / 180;
+  const wx = Math.sin(rad);
+  const wy = Math.cos(rad);
+  return Math.abs(s.tx * wx + s.ty * wy);
+}
+
+function buildAppleMapsUrl(
+  startLat: number,
+  startLon: number,
+  endLat: number,
+  endLon: number,
+  waypoints: [number, number][]
+): string {
+  const stops = [...waypoints.map((w) => `${w[1]},${w[0]}`), `${endLat},${endLon}`];
+  return `https://maps.apple.com/?dirflg=w&saddr=${startLat},${startLon}&daddr=${encodeURIComponent(stops.join(' to:'))}`;
 }
 
 function shortenSpotName(name: string): string {
@@ -1807,4 +2759,58 @@ function computeEdgeSimilarity(setA: Set<number>, setB: Set<number>, edges: Core
     if (setB.has(eid)) shared += l;
   }
   return totalA > 0 ? shared / totalA : 0;
+}
+
+function assignLoopBadges(
+  loops: ScoredLoop[],
+  ctx: {
+    hasDirectSun: boolean;
+    effectivePreference: 'sun' | 'shade';
+    isRain: boolean;
+    isColdWindy: boolean;
+  }
+): (string | undefined)[] {
+  if (loops.length === 0) return [];
+  const maxGreen = Math.max(...loops.map((l) => l.greenPct));
+  const maxSun = Math.max(...loops.map((l) => l.sunPct));
+  const minSun = Math.min(...loops.map((l) => l.sunPct));
+  const usedBadges = new Set<string>();
+
+  return loops.map((loop, idx) => {
+    const isGreenest = loop.greenPct === maxGreen && loop.greenPct >= 22;
+    const isVeryGreen = loop.greenPct >= 42;
+    const hasForest = loop.forestRatio >= 0.12 || loop.passedSpots.some((s) => s.type === 'forest');
+
+    let candidate: string | undefined;
+    if (isGreenest || isVeryGreen) {
+      if (hasForest && !usedBadges.has('Parcs & bois')) {
+        candidate = 'Parcs & bois';
+      } else if (!usedBadges.has('Parcs & jardins')) {
+        candidate = 'Parcs & jardins';
+      } else if (!usedBadges.has('Nature & parcs')) {
+        candidate = 'Nature & parcs';
+      }
+    } else if (!ctx.isRain && !ctx.isColdWindy && loop.waterfrontPct >= 20 && !usedBadges.has('Bord de l’eau')) {
+      candidate = 'Bord de l’eau';
+    } else if (ctx.hasDirectSun) {
+      if (ctx.effectivePreference === 'sun') {
+        const isSunLeader = loop.sunPct === maxSun && loop.sunPct >= 20 && (maxSun - minSun >= 4 || idx === 0);
+        if (isSunLeader) {
+          candidate =
+            loop.greenPct >= 25 && !usedBadges.has('Soleil & parcs')
+              ? 'Soleil & parcs'
+              : !usedBadges.has('Max soleil')
+                ? 'Max soleil'
+                : undefined;
+        }
+      } else if (loop.sunPct === minSun && !usedBadges.has('Max fraîcheur')) {
+        candidate = 'Max fraîcheur';
+      }
+    } else if (loop.shelteredFromWind && !usedBadges.has('Abrité du vent')) {
+      candidate = 'Abrité du vent';
+    }
+
+    if (candidate) usedBadges.add(candidate);
+    return candidate;
+  });
 }

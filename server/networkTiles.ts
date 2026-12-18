@@ -3,6 +3,7 @@ import { PbfReader } from 'pbf';
 import type { CityBbox, StopCategory } from '../shared/types.js';
 import { getOpenFreeMapTileTemplate } from './buildingTiles.js';
 import type { NetworkDataset, RawSpot, RawStop, RawWay } from './router.js';
+import type { RawWood } from './shadows.js';
 import { queryOverpass, type OverpassResponse } from './overpass.js';
 import { loadOrBuildCachedTile } from './tileCache.js';
 import {
@@ -13,17 +14,25 @@ import {
   type TileCoord,
 } from './tiles.js';
 
-const NETWORK_TILE_VERSION = 'net-v1';
+const NETWORK_TILE_VERSION = 'net-v2';
 const TTL_NETWORK_SECONDS = 7 * 24 * 3600; // 7 days for full Overpass OSM network
 const TTL_FALLBACK_SECONDS = 60 * 60; // 1 hour for OpenFreeMap fallback (auto-upgrades when Overpass recovers)
 
 interface CachedSpot {
   id: string;
   name: string | null;
-  type: 'plaza' | 'park' | 'quai';
+  type: 'plaza' | 'park' | 'quai' | 'forest';
   lat: number;
   lon: number;
   radius: number;
+}
+
+interface CachedWood {
+  id: string;
+  name: string | null;
+  leafType: 'needleleaved' | 'broadleaved' | 'mixed';
+  /** Flat [lon_u6, lat_u6, ...] closed ring */
+  ring: number[];
 }
 
 interface CachedStop {
@@ -44,6 +53,7 @@ interface CachedNetworkTile {
   plazas: CachedSpot[];
   parks: CachedSpot[];
   stops: CachedStop[];
+  woods?: CachedWood[];
 }
 
 function roundCoord(v: number): number {
@@ -70,11 +80,13 @@ async function fetchNetworkOverpassForBbox(bbox: CityBbox): Promise<OverpassResp
 
   const query = `[out:json][timeout:14];
 (
-  way["highway"~"^(pedestrian|footway|path|living_street|residential|unclassified|tertiary|secondary|primary|steps|cycleway|service)$"]["foot"!="no"]["access"!~"^(private|no)$"]["indoor"!="yes"](${bboxStr});
+  way["highway"~"^(pedestrian|footway|path|track|living_street|residential|unclassified|tertiary|secondary|primary|steps|cycleway|service)$"]["foot"!="no"]["access"!~"^(private|no)$"]["indoor"!="yes"](${bboxStr});
   way["place"="square"](${bboxStr});
   node["place"="square"](${bboxStr});
   way["highway"="pedestrian"]["area"="yes"](${bboxStr});
   way["leisure"~"^(park|garden)$"]["access"!="private"](${bboxStr});
+  way["natural"="wood"](${bboxStr});
+  way["landuse"="forest"](${bboxStr});
   node["amenity"~"^(cafe|restaurant|bar|pub|ice_cream)$"](${bboxStr});
   way["amenity"~"^(cafe|restaurant|bar|pub|ice_cream)$"](${bboxStr});
   node["shop"~"^(coffee|bakery|pastry)$"](${bboxStr});
@@ -119,6 +131,7 @@ function sliceOverpassIntoTile(tile: TileCoord, osm: OverpassResponse): CachedNe
   const plazas: CachedSpot[] = [];
   const parks: CachedSpot[] = [];
   const stops: CachedStop[] = [];
+  const woods: CachedWood[] = [];
   const seenStopKeys = new Set<string>();
 
   const registerStop = (id: string | number, lat: number, lon: number, tags: Record<string, string>) => {
@@ -218,6 +231,47 @@ function sliceOverpassIntoTile(tile: TileCoord, osm: OverpassResponse): CachedNe
       }
     }
 
+    if ((t.natural === 'wood' || t.landuse === 'forest') && pts.length >= 3) {
+      const rawLeaf = String(t.leaf_type ?? '').toLowerCase();
+      const leafType: CachedWood['leafType'] =
+        rawLeaf === 'needleleaved' ? 'needleleaved' : rawLeaf === 'mixed' ? 'mixed' : 'broadleaved';
+      const step = pts.length > 64 ? Math.ceil(pts.length / 64) : 1;
+      const flatRing: number[] = [];
+      for (let i = 0; i < pts.length; i += step) {
+        flatRing.push(Math.round(pts[i].lon * 1e6), Math.round(pts[i].lat * 1e6));
+      }
+      if (flatRing.length >= 6) {
+        if (flatRing[0] !== flatRing[flatRing.length - 2] || flatRing[1] !== flatRing[flatRing.length - 1]) {
+          flatRing.push(flatRing[0], flatRing[1]);
+        }
+        woods.push({
+          id: `w${el.id}`,
+          name: t.name || null,
+          leafType,
+          ring: flatRing,
+        });
+      }
+      if (t.name) {
+        const clat = pts.reduce((acc, p) => acc + p.lat, 0) / pts.length;
+        const clon = pts.reduce((acc, p) => acc + p.lon, 0) / pts.length;
+        let maxR = 0;
+        for (const p of pts) {
+          const d = Math.hypot((p.lon - clon) * mPerLon, (p.lat - clat) * METERS_PER_DEG_LAT);
+          if (d > maxR) maxR = d;
+        }
+        if (maxR >= 25 && inTile(clat, clon)) {
+          parks.push({
+            id: `f${el.id}`,
+            name: t.name,
+            type: 'forest',
+            lat: roundCoord(clat),
+            lon: roundCoord(clon),
+            radius: Math.min(Math.round(maxR), 320),
+          });
+        }
+      }
+    }
+
     if (t.highway) {
       if (
         t.highway === 'service' &&
@@ -257,16 +311,16 @@ function sliceOverpassIntoTile(tile: TileCoord, osm: OverpassResponse): CachedNe
     plazas,
     parks,
     stops,
+    woods,
   };
 }
 
 // -----------------------------------------------------------------------------
-// Ultra-resilient fallback: extract walkable graph + parks + POIs directly from
-// OpenFreeMap z=14 MVT tile when ALL Overpass mirrors are down/rate-limited.
+// Ultra-resilient fallback + OpenFreeMap landcover woods extractor
 // -----------------------------------------------------------------------------
 const MVT_CLASS_TO_HW: Record<string, string> = {
   path: 'footway',
-  track: 'path',
+  track: 'track',
   minor: 'residential',
   service: 'service',
   tertiary: 'tertiary',
@@ -274,23 +328,80 @@ const MVT_CLASS_TO_HW: Record<string, string> = {
   primary: 'primary',
 };
 
-async function buildNetworkTileFromOpenFreeMap(tile: TileCoord): Promise<CachedNetworkTile> {
-  const template = await getOpenFreeMapTileTemplate();
-  const url = template
-    .replace('{z}', String(tile.z))
-    .replace('{x}', String(tile.x))
-    .replace('{y}', String(tile.y));
+function extractOpenFreeMapWoods(vt: VectorTile, tile: TileCoord): CachedWood[] {
+  const woods: CachedWood[] = [];
+  const lc = vt.layers.landcover;
+  if (!lc) return woods;
+  const extent = lc.extent || 4096;
+  const n = 2 ** tile.z;
+  const toLonLat = (px: number, py: number): [number, number] => {
+    const lon = ((tile.x + px / extent) / n) * 360 - 180;
+    const mercY = Math.PI * (1 - (2 * (tile.y + py / extent)) / n);
+    const lat = (Math.atan(Math.sinh(mercY)) * 180) / Math.PI;
+    return [lon, lat];
+  };
 
-  const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
-  if (res.status === 404 || res.status === 204) {
-    return { nodes: {}, ways: [], plazas: [], parks: [], stops: [] };
+  for (let i = 0; i < lc.length; i++) {
+    const feat = lc.feature(i);
+    if (feat.type !== 3 || feat.properties.class !== 'wood') continue;
+    const geom = feat.loadGeometry();
+    for (let rIdx = 0; rIdx < geom.length; rIdx++) {
+      const ring = geom[rIdx];
+      if (!ring || ring.length < 4) continue;
+      // Skip tiny tree patches (< ~250 m² at mid-latitudes)
+      let areaPx = 0;
+      for (let a = 0, b = ring.length - 1; a < ring.length; b = a++) {
+        areaPx += (ring[b].x + ring[a].x) * (ring[b].y - ring[a].y);
+      }
+      if (Math.abs(areaPx * 0.5) < 40) continue;
+
+      const step = ring.length > 64 ? Math.ceil(ring.length / 64) : 1;
+      const flatRing: number[] = [];
+      for (let k = 0; k < ring.length; k += step) {
+        const [lon, lat] = toLonLat(ring[k].x, ring[k].y);
+        flatRing.push(Math.round(lon * 1e6), Math.round(lat * 1e6));
+      }
+      if (flatRing.length >= 6) {
+        if (flatRing[0] !== flatRing[flatRing.length - 2] || flatRing[1] !== flatRing[flatRing.length - 1]) {
+          flatRing.push(flatRing[0], flatRing[1]);
+        }
+        woods.push({
+          id: `ofm-w-${tile.key}-${i}-${rIdx}`,
+          name: typeof feat.properties.name === 'string' ? feat.properties.name : null,
+          leafType: 'broadleaved',
+          ring: flatRing,
+        });
+      }
+    }
   }
-  if (!res.ok) throw new Error(`OpenFreeMap fallback HTTP ${res.status}`);
-  const buf = new Uint8Array(await res.arrayBuffer());
-  if (buf.byteLength === 0) {
-    return { nodes: {}, ways: [], plazas: [], parks: [], stops: [] };
+  return woods;
+}
+
+async function fetchOpenFreeMapVectorTile(tile: TileCoord): Promise<VectorTile | null> {
+  try {
+    const template = await getOpenFreeMapTileTemplate();
+    const url = template
+      .replace('{z}', String(tile.z))
+      .replace('{x}', String(tile.x))
+      .replace('{y}', String(tile.y));
+    const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+    if (!res.ok || res.status === 204) return null;
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.byteLength === 0) return null;
+    return new VectorTile(new PbfReader(buf));
+  } catch {
+    return null;
   }
-  const vt = new VectorTile(new PbfReader(buf));
+}
+
+async function buildNetworkTileFromOpenFreeMap(
+  tile: TileCoord,
+  preloadedVt?: VectorTile | null
+): Promise<CachedNetworkTile> {
+  const vt = preloadedVt !== undefined ? preloadedVt : await fetchOpenFreeMapVectorTile(tile);
+  if (!vt) {
+    return { nodes: {}, ways: [], plazas: [], parks: [], stops: [], woods: [] };
+  }
 
   const n = 2 ** tile.z;
   const toLonLat = (px: number, py: number, extent: number): [number, number] => {
@@ -416,22 +527,30 @@ async function buildNetworkTileFromOpenFreeMap(tile: TileCoord): Promise<CachedN
     }
   }
 
-  return { nodes, ways, plazas: [], parks, stops };
+  const woods = extractOpenFreeMapWoods(vt, tile);
+  return { nodes, ways, plazas: [], parks, stops, woods };
 }
 
 async function buildNetworkTile(
   tile: TileCoord,
   sharedOverpassPromise?: Promise<OverpassResponse | null>
 ): Promise<{ data: CachedNetworkTile; ttlSeconds: number }> {
-  const osm = await (sharedOverpassPromise ?? fetchNetworkOverpassForBbox(tile.bbox));
+  const [osm, ofmVt] = await Promise.all([
+    sharedOverpassPromise ?? fetchNetworkOverpassForBbox(tile.bbox),
+    fetchOpenFreeMapVectorTile(tile),
+  ]);
+  const ofmWoods = ofmVt ? extractOpenFreeMapWoods(ofmVt, tile) : [];
+
   if (osm && osm.elements.length > 0) {
+    const sliced = sliceOverpassIntoTile(tile, osm);
+    const mergedWoods = [...(sliced.woods ?? []), ...ofmWoods];
     return {
-      data: sliceOverpassIntoTile(tile, osm),
+      data: { ...sliced, woods: mergedWoods },
       ttlSeconds: TTL_NETWORK_SECONDS,
     };
   }
   // All Overpass mirrors unavailable -> build clean pedestrian graph from OpenFreeMap MVT!
-  const fallback = await buildNetworkTileFromOpenFreeMap(tile);
+  const fallback = await buildNetworkTileFromOpenFreeMap(tile, ofmVt);
   return {
     data: fallback,
     ttlSeconds: TTL_FALLBACK_SECONDS,
@@ -495,6 +614,8 @@ export async function loadNetworkForBbox(
   const seenParkIds = new Set<string>();
   const stops: RawStop[] = [];
   const seenStopKeys = new Set<string>();
+  const woods: RawWood[] = [];
+  const seenWoodIds = new Set<string>();
 
   const toXY = (lon: number, lat: number): [number, number] => [
     Math.round((lon - originLon) * metersPerDegLon * 10) / 10,
@@ -535,6 +656,33 @@ export async function loadNetworkForBbox(
       seenStopKeys.add(skey);
       stops.push({ ...st, xy: toXY(st.lon, st.lat) });
     }
+
+    for (const w of t.woods ?? []) {
+      if (seenWoodIds.has(w.id) || w.ring.length < 6) continue;
+      seenWoodIds.add(w.id);
+      const r: [number, number][] = [];
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (let i = 0; i + 1 < w.ring.length; i += 2) {
+        const [x, y] = toXY(w.ring[i] / 1e6, w.ring[i + 1] / 1e6);
+        r.push([x, y]);
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+      if (r.length >= 3) {
+        woods.push({
+          id: w.id,
+          name: w.name,
+          leafType: w.leafType,
+          b: [minX, minY, maxX, maxY],
+          r,
+        });
+      }
+    }
   }
 
   return {
@@ -545,6 +693,7 @@ export async function loadNetworkForBbox(
       plazas,
       parks,
       stops,
+      woods,
     },
     cacheStatus,
     tileKeys: tiles.map((t) => t.key),

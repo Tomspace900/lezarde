@@ -6,6 +6,7 @@ import {
   type CompactBuilding,
   type ConfigResponse,
   type StopCategory,
+  type SunPreference,
 } from '../shared/types.js';
 import {
   BUILDING_TILE_ZOOM,
@@ -13,6 +14,7 @@ import {
   loadBuildingsForPoint,
   loadSingleBuildingTile,
 } from './buildingTiles.js';
+import { loadElevationForBbox } from './elevationTiles.js';
 import { geocodeWorldwide, reverseGeocodeWorldwide } from './geocode.js';
 import { loadNetworkForBbox } from './networkTiles.js';
 import { WalkRouter } from './router.js';
@@ -123,12 +125,16 @@ async function getNeighborhoodRouter(
   const task = (async () => {
     // Each z=14 network tile contains 4 z=15 building tiles
     const maxBuildingTiles = Math.min(28, maxTiles * 4 + 4);
-    const [bRes, nRes] = await Promise.all([
+    const [bRes, nRes, eRes] = await Promise.all([
       loadBuildingsForBbox(originLat, originLon, unionBbox, maxBuildingTiles),
       loadNetworkForBbox(originLat, originLon, unionBbox, maxTiles),
+      loadElevationForBbox(originLat, originLon, unionBbox, maxTiles),
     ]);
 
-    const shadowEngine = new ShadowEngine(bRes.buildings, bRes.meta);
+    const shadowEngine = new ShadowEngine(bRes.buildings, bRes.meta, {
+      woods: nRes.dataset.woods,
+      elevation: eRes.grid,
+    });
     const router = new WalkRouter(nRes.dataset, shadowEngine);
 
     const tileCache: 'HIT' | 'PARTIAL' | 'MISS' =
@@ -531,6 +537,9 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
 
   const rawStop = (url.searchParams.get('stop') ?? 'none').trim().toLowerCase() as StopCategory;
   const stopType: StopCategory = VALID_STOPS.has(rawStop) ? rawStop : 'none';
+  const rawPref = (url.searchParams.get('preference') ?? 'auto').trim().toLowerCase();
+  const preference: SunPreference =
+    rawPref === 'sun' || rawPref === 'shade' ? rawPref : 'auto';
   const rawTime = url.searchParams.get('time')?.trim();
   const rawTz = url.searchParams.get('tz')?.trim();
   const hintTz = rawTz && isValidTimeZone(rawTz) ? rawTz : undefined;
@@ -568,7 +577,7 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
   }
 
   const endKey = mode === 'point-to-point' ? `${endLat.toFixed(5)},${endLon.toFixed(5)}` : '-';
-  const routeCacheKey = `${mode}|${lat.toFixed(5)},${lon.toFixed(5)}|${endKey}|${timeStr}|${durationMin}|${sunPriority.toFixed(2)}|${stopType}`;
+  const routeCacheKey = `${mode}|${lat.toFixed(5)},${lon.toFixed(5)}|${endKey}|${timeStr}|${durationMin}|${sunPriority.toFixed(2)}|${stopType}|${preference}`;
   const now = Date.now();
 
   const cached = getServerCachedRoute(routeCacheKey, now);
@@ -629,6 +638,9 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
             weather,
             sunPriority,
             stopType,
+            preference,
+            startDate: date,
+            timeZone: timezone,
           })
         : routerRes.router.generateLoops({
             startLon: lon,
@@ -638,12 +650,16 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
             weather,
             sunPriority,
             stopType,
+            preference,
+            startDate: date,
+            timeZone: timezone,
           });
 
     const body = JSON.stringify({
       mode,
       time: timeStr,
       timezone,
+      preference,
       sun: sunInfo,
       weather,
       tileCache: routerRes.tileCache,

@@ -2,6 +2,8 @@ export type StopCategory = 'none' | 'cafe' | 'restaurant' | 'bakery' | 'bar' | '
 export type RouteMode = 'loop' | 'point-to-point';
 export type SkyCondition = 'sunny' | 'partly-cloudy' | 'overcast' | 'rain' | 'night';
 export type WeatherSlotTier = 'recommended' | 'possible' | 'least-bad' | 'unfavorable';
+export type SunPreference = 'sun' | 'shade' | 'auto';
+export type SunnySide = 'left' | 'right' | 'both' | 'none';
 
 export interface SolarWeatherState {
   skyCondition: SkyCondition;
@@ -13,6 +15,9 @@ export interface SolarWeatherState {
   weatherLabel: string;
   weatherIcon: string;
   temp: number;
+  feelsLike: number;
+  wind: number;
+  windDirDeg?: number;
   summaryText: string;
 }
 
@@ -78,6 +83,7 @@ export interface WeatherHourSlot {
   rainProb: number;
   rainMm: number;
   wind: number;
+  windDirDeg?: number;
   weatherLabel: string;
   weatherIcon: string;
   sunAltitudeDeg: number;
@@ -156,10 +162,15 @@ export interface RouteStop {
   sunPct: number;
   outdoor: boolean;
   detourMeters: number;
+  hours?: string | null;
+  openStatus?: 'open' | 'closed' | 'unknown';
 }
 
 export interface RouteSegment {
   inSun: boolean;
+  inGreenery?: boolean;
+  sunnySide?: SunnySide;
+  streetName?: string | null;
   coords: [number, number][];
 }
 
@@ -171,10 +182,18 @@ export interface RouteLoop {
   badge?: string;
   distanceMeters: number;
   durationMin: number;
+  elevationGainM?: number;
+  effectivePreference?: 'sun' | 'shade';
   sunPct: number;
   skyCondition: SkyCondition;
   hasDirectSun: boolean;
   pleasantPct: number;
+  pedestrianPct?: number;
+  pedestrianOutsideGreenPct?: number;
+  greenPct?: number;
+  waterfrontPct?: number;
+  sunOutsideGreenPct?: number;
+  shelteredFromWind?: boolean;
   busyPct: number;
   overlapPct: number;
   spots: RouteSpot[];
@@ -182,12 +201,15 @@ export interface RouteLoop {
   segments: RouteSegment[];
   fullCoords: [number, number][];
   gmapsUrl: string;
+  appleMapsUrl?: string;
 }
 
 export interface RoutesResponse {
   mode: RouteMode;
   time: string;
   timezone?: string;
+  preference?: SunPreference;
+  effectivePreference?: 'sun' | 'shade';
   sun: {
     altitudeDeg: number;
     azimuthDeg: number;
