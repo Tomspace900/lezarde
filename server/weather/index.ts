@@ -1,3 +1,4 @@
+import { waitUntil } from '@vercel/functions';
 import type {
   SolarWeatherState,
   WeatherHourSlot,
@@ -38,14 +39,16 @@ const DEGRADED_FORECAST_TTL_S = 3 * 60;
 const METAR_TTL_S = 8 * 60;
 const SATELLITE_TTL_S = 15 * 60;
 const FAILED_OBSERVATION_TTL_S = 2 * 60;
+const OBSERVATION_GRACE_MS = 150;
 const NOWCAST_VISIBLE_CHANGE = 0.03;
 
-/** Everything downloaded for a location. JSON-safe: it goes through the shared cache as is. */
+/** Everything downloaded for a location. */
 export interface WeatherInputs {
   base: BaseForecast;
   models: ModelForecasts | null;
   metars: RawMetar[];
   satellite: SatelliteRadiation | null;
+  observationsPending: boolean;
 }
 
 interface HourForecast {
@@ -83,34 +86,61 @@ async function optional<T>(label: string, task: Promise<T>): Promise<T | null> {
   }
 }
 
-async function loadInputs(lat: number, lon: number): Promise<WeatherInputs> {
+/**
+ * The forecast is always awaited. Observation services can take seconds, so by default they only get
+ * a short grace period once the forecast is there: the caller then gets `observationsPending` and asks
+ * again with `waitForObservations`, which joins the downloads already running.
+ */
+async function loadInputs(
+  lat: number,
+  lon: number,
+  waitForObservations: boolean
+): Promise<WeatherInputs> {
   const cell = weatherCell(lat, lon);
-  const [forecast, metars, satellite] = await Promise.all([
-    cachedWeather(
-      `forecast/${cell.key}`,
-      (value: Pick<WeatherInputs, 'base' | 'models'>) =>
-        value.models ? FORECAST_TTL_S : DEGRADED_FORECAST_TTL_S,
-      async () => {
-        const modelIds = modelsForLocation(cell.lat, cell.lon).map((m) => m.id);
-        const [base, models] = await Promise.all([
-          fetchBaseForecast(cell.lat, cell.lon),
-          optional('Multi-model forecast', fetchModelForecasts(cell.lat, cell.lon, modelIds)),
-        ]);
-        return { base, models };
-      }
-    ),
+  let metars: RawMetar[] | null = null;
+  let satellite: SatelliteRadiation | null = null;
+  let observationsPending = true;
+  const observations = Promise.all([
     cachedWeather(
       `metar/${cell.key}`,
       (value: RawMetar[] | null) => (value ? METAR_TTL_S : FAILED_OBSERVATION_TTL_S),
       () => optional('METAR', fetchMetars(cell.lat, cell.lon))
-    ),
+    ).then((value) => {
+      metars = value;
+    }),
     cachedWeather(
       `satellite/${cell.key}`,
       (value: SatelliteRadiation | null) => (value ? SATELLITE_TTL_S : FAILED_OBSERVATION_TTL_S),
       () => optional('Satellite', fetchSatelliteRadiation(cell.lat, cell.lon))
-    ),
-  ]);
-  return { ...forecast, metars: metars ?? [], satellite };
+    ).then((value) => {
+      satellite = value;
+    }),
+  ]).then(() => {
+    observationsPending = false;
+  });
+  // Lets the downloads finish and reach the shared cache after a serverless response is sent
+  if (process.env.VERCEL) waitUntil(observations);
+
+  const forecast = await cachedWeather(
+    `forecast/${cell.key}`,
+    (value: Pick<WeatherInputs, 'base' | 'models'>) =>
+      value.models ? FORECAST_TTL_S : DEGRADED_FORECAST_TTL_S,
+    async () => {
+      const modelIds = modelsForLocation(cell.lat, cell.lon).map((m) => m.id);
+      const [base, models] = await Promise.all([
+        fetchBaseForecast(cell.lat, cell.lon),
+        optional('Multi-model forecast', fetchModelForecasts(cell.lat, cell.lon, modelIds)),
+      ]);
+      return { base, models };
+    }
+  );
+  await (waitForObservations
+    ? observations
+    : Promise.race([
+        observations,
+        new Promise((resolve) => setTimeout(resolve, OBSERVATION_GRACE_MS)),
+      ]));
+  return { ...forecast, metars: metars ?? [], satellite, observationsPending };
 }
 
 function numberAt(values: (number | string | null)[] | undefined, i: number): number | null {
@@ -348,12 +378,22 @@ export function buildWeatherResponse(
     ),
     sources: listSources(inputs, forecast, modelsForLocation(lat, lon)),
     observation: describeObservation(forecast.reports[0]),
+    observationsPending: inputs.observationsPending || undefined,
   };
 }
 
-export async function getLocalWeather(lat: number, lon: number): Promise<WeatherResponse> {
+export async function getLocalWeather(
+  lat: number,
+  lon: number,
+  waitForObservations = false
+): Promise<WeatherResponse> {
   const cell = weatherCell(lat, lon);
-  return buildWeatherResponse(await loadInputs(lat, lon), cell.lat, cell.lon, Date.now());
+  return buildWeatherResponse(
+    await loadInputs(lat, lon, waitForObservations),
+    cell.lat,
+    cell.lon,
+    Date.now()
+  );
 }
 
 export async function getWeatherAndTimezoneForTime(
@@ -361,14 +401,23 @@ export async function getWeatherAndTimezoneForTime(
   lon: number,
   timeStr: string,
   hintTimeZone?: string
-): Promise<{ weather: SolarWeatherState; timezone: string; date: Date }> {
+): Promise<{
+  weather: SolarWeatherState;
+  timezone: string;
+  date: Date;
+  /** True when live observations may still change this answer: do not cache it. */
+  observationsPending?: boolean;
+}> {
   let timeZone = hintTimeZone || fallbackTimeZoneFromLon(lon);
   let forecast: LocalForecast | null = null;
+  let observationsPending = false;
 
   try {
     // Same cell and same assembly as /api/weather, so both always describe the same sky
     const cell = weatherCell(lat, lon);
-    forecast = buildForecast(await loadInputs(lat, lon), cell.lat, cell.lon, Date.now());
+    const inputs = await loadInputs(lat, lon, false);
+    observationsPending = inputs.observationsPending;
+    forecast = buildForecast(inputs, cell.lat, cell.lon, Date.now());
     timeZone = forecast.timeZone;
   } catch (err) {
     console.warn('[Weather] Open-Meteo unavailable, falling back to geometric sun:', err);
@@ -408,6 +457,7 @@ export async function getWeatherAndTimezoneForTime(
         weather: classifyHourWeather({ ...match.conditions, isDay: sun.isDay }),
         timezone: timeZone,
         date,
+        observationsPending,
       };
     }
   }

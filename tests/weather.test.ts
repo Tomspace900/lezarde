@@ -9,7 +9,7 @@ import {
   type FusedHour,
   type ModelHour,
 } from '../server/weather/fusion.js';
-import { buildWeatherResponse, type WeatherInputs } from '../server/weather/index.js';
+import { buildWeatherResponse, getLocalWeather, type WeatherInputs } from '../server/weather/index.js';
 import { parseMetarSky } from '../server/weather/metarSky.js';
 import { applyNowcast, sunFromMetar } from '../server/weather/nowcast.js';
 import { selectReports } from '../server/weather/providers/metar.js';
@@ -160,7 +160,7 @@ function dayInputs(edit: (hourly: WeatherInputs['base']['hourly']) => void): Wea
     wind_speed_10m: all(5), wind_direction_10m: all(90), weather_code: all(0),
   };
   edit(hourly);
-  return { base: { timezone: 'UTC', hourly }, models: null, metars: [], satellite: null };
+  return { base: { timezone: 'UTC', hourly }, models: null, metars: [], satellite: null, observationsPending: false };
 }
 
 const slotAt = (inputs: WeatherInputs, hour: number) => {
@@ -200,4 +200,29 @@ test('an hour of showers and sun is offered for a walk', () => {
   const slot = slotAt(inputs, 13);
   assert.equal(slot.weatherLabel, 'Averses et éclaircies');
   assert.notEqual(slot.tier, 'unfavorable');
+});
+
+test('slow observations do not hold the forecast, and complete it on request', async (t) => {
+  const forecast = dayInputs(() => {}).base;
+  let releaseMetar = () => {};
+  const metarReady = new Promise<void>((resolve) => (releaseMetar = resolve));
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    if (input.includes('aviationweather.gov')) {
+      await metarReady;
+      const obsTime = Math.floor(Date.now() / 1000) - 60;
+      return Response.json([{ icaoId: 'NEAR', lat: 45, lon: 0, obsTime, rawOb: 'NEAR 011200Z FEW030' }]);
+    }
+    if (input.includes('satellite-api')) return Response.json({ hourly: { time: [] } });
+    return Response.json(forecast);
+  });
+
+  const first = await getLocalWeather(45, 0);
+  assert.equal(first.observationsPending, true);
+  assert.equal(first.observation, undefined);
+
+  const final = getLocalWeather(45, 0, true);
+  releaseMetar();
+  assert.equal((await final).observationsPending, undefined);
+  assert.equal((await final).observation?.stationId, 'NEAR');
+  assert.equal((await getLocalWeather(45, 0)).observation?.stationId, 'NEAR');
 });

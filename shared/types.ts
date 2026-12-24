@@ -166,6 +166,8 @@ export interface WeatherResponse {
   days: WeatherDay[];
   sources?: WeatherSource[];
   observation?: WeatherObservation;
+  /** Observation services had not answered yet: ask again with `obs=wait` for the final version. */
+  observationsPending?: boolean;
 }
 
 export interface RouteSpot {

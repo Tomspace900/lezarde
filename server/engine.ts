@@ -324,10 +324,13 @@ export async function handleWeatherRequest(request: Request): Promise<Response> 
     return jsonResponse({ error: 'Coordonnées météo invalides' }, 400);
   }
   try {
-    const weather = await getLocalWeather(lat, lon);
+    const waitForObservations = url.searchParams.get('obs') === 'wait';
+    const weather = await getLocalWeather(lat, lon, waitForObservations);
     // Short on purpose: the current hour follows live observations
     return jsonResponse(weather, 200, {
-      'Cache-Control': 'public, max-age=120, s-maxage=300, stale-while-revalidate=300',
+      'Cache-Control': weather.observationsPending
+        ? 'no-store'
+        : 'public, max-age=120, s-maxage=300, stale-while-revalidate=300',
     });
   } catch (err) {
     console.error('[API /api/weather]', err);
@@ -692,7 +695,7 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
       getNeighborhoodRouter(focusLat, focusLon, searchBbox, maxTiles),
     ]);
 
-    const { weather, timezone, date } = weatherRes;
+    const { weather, timezone, date, observationsPending } = weatherRes;
     if (!Number.isFinite(date.getTime())) {
       return jsonResponse({ error: 'Date/heure invalide.' }, 400);
     }
@@ -750,7 +753,8 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
       ...result,
     });
 
-    if (!result.error) {
+    const isFinal = !result.error && !observationsPending;
+    if (isFinal) {
       setServerCachedRoute(routeCacheKey, body, now);
     }
 
@@ -758,9 +762,9 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
       status: 200,
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': result.error
-          ? 'no-cache'
-          : 'public, max-age=60, s-maxage=300, stale-while-revalidate=60',
+        'Cache-Control': isFinal
+          ? 'public, max-age=60, s-maxage=300, stale-while-revalidate=60'
+          : 'no-store',
         'X-Cache': 'MISS',
         'X-Tile-Cache': routerRes.tileCache,
       },

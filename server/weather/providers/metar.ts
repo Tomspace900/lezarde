@@ -36,7 +36,7 @@ export async function fetchMetars(lat: number, lon: number): Promise<RawMetar[]>
     .join(',');
   const raw = await fetchJson<unknown>(
     `https://aviationweather.gov/api/data/metar?bbox=${bbox}&format=json&hours=2`,
-    4_000
+    10_000
   );
   return Array.isArray(raw) ? (raw as RawMetar[]) : [];
 }

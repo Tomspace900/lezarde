@@ -35,6 +35,7 @@ interface SunDockProps {
   sun: SunPosition;
   weatherSlot: WeatherHourSlot | undefined;
   observation?: WeatherObservation;
+  observationsPending?: boolean;
   skyCondition: SkyCondition;
   hasDirectSun: boolean;
   effectivePreference?: 'sun' | 'shade';
@@ -124,6 +125,7 @@ export function SunDock({
   sun,
   weatherSlot,
   observation,
+  observationsPending = false,
   skyCondition,
   hasDirectSun,
   effectivePreference = 'sun',
@@ -243,6 +245,7 @@ export function SunDock({
             hasDirectSun={hasDirectSun}
             slot={weatherSlot}
             observation={isNowActive ? observation : undefined}
+            observationsPending={isNowActive && observationsPending}
           />
 
           {weatherSlot && weatherSlot.wind >= 20 && (

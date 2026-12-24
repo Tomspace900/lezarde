@@ -702,37 +702,51 @@ export function App() {
   const weatherRef = useRef(weather);
   weatherRef.current = weather;
 
-  // Observations age within minutes: refresh the weather in place while the app stays open
+  /** Loads the final weather (observations included) for the current city and swaps it in place. */
+  const updateWeatherInPlace = useCallback((signal: AbortSignal) => {
+    const center = weatherCenterRef.current;
+    if (!center) return;
+    const url = `/api/weather?lat=${center.lat.toFixed(4)}&lon=${center.lon.toFixed(4)}&obs=wait`;
+    fetch(url, { signal })
+      .then(async (r) => (r.ok ? ((await r.json()) as WeatherResponse) : null))
+      .then((data) => {
+        // The start may have moved to another city meanwhile
+        if (signal.aborted || weatherCenterRef.current !== center || !weatherReadyRef.current) return;
+        if (!data || !Array.isArray(data.days) || data.days.length === 0) return;
+        // Routes are scored with the weather: drop them only when the sky really changed
+        if (hasSkyChanged(weatherRef.current, data)) {
+          routeCacheRef.current.clear();
+          setRoutesRetryTick((t) => t + 1);
+        }
+        setWeather(data);
+        // Past midnight the forecast moves on by one day: keep the selection inside it
+        const idx = Math.max(0, data.days.findIndex((d) => d.date === selectedDateRef.current));
+        setSelectedDayIdx(idx);
+        setSelectedDate(data.days[idx].date);
+      })
+      .catch(() => {
+        // Keep the last known forecast
+      });
+  }, []);
+
+  // The forecast shows first; live observations then complete it as soon as they arrive
+  useEffect(() => {
+    if (!weather?.observationsPending) return;
+    const controller = new AbortController();
+    updateWeatherInPlace(controller.signal);
+    return () => controller.abort();
+  }, [weather, updateWeatherInPlace]);
+
+  // Observations age within minutes: refresh the weather while the app stays open
   useEffect(() => {
     let controller: AbortController | null = null;
     const refresh = () => {
-      const center = weatherCenterRef.current;
-      if (document.hidden || !center || !weatherReadyRef.current) return;
+      if (document.hidden || !weatherReadyRef.current) return;
       if (Date.now() - weatherLoadedAtRef.current < WEATHER_REFRESH_MS) return;
       weatherLoadedAtRef.current = Date.now();
       controller?.abort();
       controller = new AbortController();
-      const { signal } = controller;
-      fetch(`/api/weather?lat=${center.lat.toFixed(4)}&lon=${center.lon.toFixed(4)}`, { signal })
-        .then(async (r) => (r.ok ? ((await r.json()) as WeatherResponse) : null))
-        .then((data) => {
-          // The start may have moved to another city meanwhile
-          if (signal.aborted || weatherCenterRef.current !== center || !weatherReadyRef.current) return;
-          if (!data || !Array.isArray(data.days) || data.days.length === 0) return;
-          // Routes are scored with the weather: drop them only when the sky really changed
-          if (hasSkyChanged(weatherRef.current, data)) {
-            routeCacheRef.current.clear();
-            setRoutesRetryTick((t) => t + 1);
-          }
-          setWeather(data);
-          // Past midnight the forecast moves on by one day: keep the selection inside it
-          const idx = Math.max(0, data.days.findIndex((d) => d.date === selectedDateRef.current));
-          setSelectedDayIdx(idx);
-          setSelectedDate(data.days[idx].date);
-        })
-        .catch(() => {
-          // Keep the last known forecast
-        });
+      updateWeatherInPlace(controller.signal);
     };
     const timer = window.setInterval(refresh, 60_000);
     document.addEventListener('visibilitychange', refresh);
@@ -741,7 +755,7 @@ export function App() {
       document.removeEventListener('visibilitychange', refresh);
       controller?.abort();
     };
-  }, []);
+  }, [updateWeatherInPlace]);
 
   // 3. Adaptive 2D/3D/3D+ quality tier + persistent sliding-window z=15 Worker tile streamer
   const [qualityTier, setQualityTier] = useState<MapQualityTier>(() => loadInitialQualityTier());
@@ -2123,6 +2137,7 @@ export function App() {
               sun={sun}
               weatherSlot={currentWeatherSlot}
               observation={weather?.observation}
+              observationsPending={weather?.observationsPending}
               skyCondition={effectiveSkyCondition}
               hasDirectSun={effectiveHasDirectSun}
               effectivePreference={effectivePreference}
@@ -2283,6 +2298,7 @@ export function App() {
                 sun={sun}
                 weatherSlot={currentWeatherSlot}
                 observation={weather?.observation}
+                observationsPending={weather?.observationsPending}
                 skyCondition={effectiveSkyCondition}
                 hasDirectSun={effectiveHasDirectSun}
                 effectivePreference={effectivePreference}

@@ -77,7 +77,7 @@ Desktop keeps a top-right corner stack `[Installer] [Legend] [(i)]` (with `(i)` 
 - **`SunDock`**:
   - Flank the slider track with `SunHorizon` icons and their numeric sunrise/sunset times (`8h32`, `17h18`).
   - Top micro-row includes weather icon, clock + green `Maintenant` dot (or icon-only/pill button when scrubbed away), temperature/sky pill with **full** sun compass direction (`Sud-Est`, `Sud-Ouest`, etc.) on both Mobile (`min-[340px]:inline`) and Desktop, `Best Window` shortcut, and the segmented **`[Auj. | Dem.]`** day switcher (no timelapse `Play` button).
-  - The temperature/sky pill (`WeatherBadge`) is a `Popover` trigger showing forecast reliability, expected minutes of sun and, when the selected time is now, the latest airport observation. Only `Prévision incertaine` adds an icon (`Question`) to the pill itself.
+  - The temperature/sky pill (`WeatherBadge`) is a `Popover` trigger (hover with a mouse, tap on touch) showing forecast reliability, expected minutes of sun and, when the selected time is now, the latest airport observation. A reliability icon sits just outside the pill on every daytime slot: `CheckCircle` in Park (reliable), `WaveSine` in Shade (medium), `Question` in dark Sun `#9A5508` (uncertain).
   - **Mobile Slim Timeline (`<md`)**: replaces the clickable hourly forecast grid with a passive 5-mark hour scale under the slider. Desktop (`md:`) keeps the full clickable hourly forecast grid.
   - When `isNowActive` is true, display a subtle green live dot beside the clock readout instead of a `Maintenant` button; show the neutral `Maintenant` button only when scrubbed away from current time.
   - Keep `hourSpan` even when `displayStep === 2` so hour ticks align cleanly with the slider track.
