@@ -1,4 +1,4 @@
-import type maplibregl from 'maplibre-gl';
+import type * as maplibregl from 'maplibre-gl';
 import type { SunPosition } from '../../shared/types';
 import type { MapQualityTier } from './mapQuality';
 import {

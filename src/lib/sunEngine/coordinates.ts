@@ -1,4 +1,4 @@
-import maplibregl from 'maplibre-gl';
+import * as maplibregl from 'maplibre-gl';
 import * as THREE from 'three';
 import type { SunPosition } from '../../../shared/types';
 
@@ -48,8 +48,7 @@ export function computeSunDirectionVector(sun: SunPosition): [number, number, nu
 
 /**
  * Samples true absolute elevation in meters ASL at (lon, lat) / scene (x, z).
- * In MapLibre 4.7.1, `queryTerrainElevation()` returns `ASL - transform.elevation` (screen-center-relative),
- * so adding `map.getCameraTargetElevation()` cancels `-transform.elevation` identically.
+ * In MapLibre 6.x, `queryTerrainElevation()` directly returns absolute elevation in meters ASL.
  */
 export function sampleAbsoluteTerrainY(
   map: maplibregl.Map | null,
@@ -62,9 +61,9 @@ export function sampleAbsoluteTerrainY(
 ): number | null {
   if (!terrainEnabled) return 0;
   if (map && map.isSourceLoaded('lezarde-terrain-dem')) {
-    const rel = map.queryTerrainElevation([lon, lat]);
-    if (rel !== null && Number.isFinite(rel)) {
-      return rel + map.getCameraTargetElevation();
+    const elev = map.queryTerrainElevation([lon, lat]);
+    if (elev !== null && Number.isFinite(elev)) {
+      return elev;
     }
   }
   const poolElev = samplePoolElev(x, z);

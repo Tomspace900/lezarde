@@ -1,4 +1,4 @@
-import maplibregl from 'maplibre-gl';
+import * as maplibregl from 'maplibre-gl';
 import * as THREE from 'three';
 import type {
   BuildingsOrigin,
@@ -495,12 +495,10 @@ export class GpuTilePool {
     if (!terrainEnabled || !map || !map.getTerrain() || !map.isSourceLoaded('lezarde-terrain-dem')) {
       return;
     }
-    const camElev = map.getCameraTargetElevation();
     for (const entry of this.tilePool.values()) {
       if (entry.demBiasResolved) continue;
-      const rel = map.queryTerrainElevation([entry.originLon, entry.originLat]);
-      if (rel === null || !Number.isFinite(rel)) continue;
-      const clientElevM = rel + camElev;
+      const clientElevM = map.queryTerrainElevation([entry.originLon, entry.originLat]);
+      if (clientElevM === null || !Number.isFinite(clientElevM)) continue;
       const diff = clientElevM - entry.baseElevM;
       // Guard against unloaded-tile 0m probes: only apply plausible datum offsets (<= 25m)
       if (Math.abs(diff) <= 25) {
@@ -585,7 +583,7 @@ export class GpuTilePool {
         continue;
       }
       const xzScale = entry.tileMeterScale / this.ctx.origin.originMeterScale;
-      const y = terrainEnabled ? entry.baseElevM : 0;
+      const y = terrainEnabled ? entry.baseElevM + entry.demBiasM : 0;
       entry.centerX = dx;
       entry.centerZ = dz;
       entry.group.position.set(dx, y, dz);
@@ -602,6 +600,9 @@ export class GpuTilePool {
         this.disposeTileEntry(entry);
         this.tilePool.delete(k);
       }
+    }
+    if (farKeys.length > 0 && this.tilePool.size === 0) {
+      this.viewportHasSignificantRelief = false;
     }
     if (farKeys.length > 0) {
       this.recomputeRegionReliefFlag();
@@ -960,9 +961,8 @@ export class GpuTilePool {
     let demBiasM = 0;
     let demBiasResolved = false;
     if (mapRef && mapRef.getTerrain() && mapRef.isSourceLoaded('lezarde-terrain-dem')) {
-      const probeElev = mapRef.queryTerrainElevation([origin.lon, origin.lat]);
-      if (probeElev !== null && Number.isFinite(probeElev)) {
-        const clientElevM = probeElev + mapRef.getCameraTargetElevation();
+      const clientElevM = mapRef.queryTerrainElevation([origin.lon, origin.lat]);
+      if (clientElevM !== null && Number.isFinite(clientElevM)) {
         if (!elevation) {
           resolvedBaseElevM = clientElevM;
           demBiasResolved = true;

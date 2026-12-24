@@ -1,5 +1,8 @@
 import { useEffect, useImperativeHandle, useRef, useState, forwardRef } from 'react';
-import maplibregl from 'maplibre-gl';
+import * as maplibregl from 'maplibre-gl';
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
+
+maplibregl.setWorkerUrl(maplibreWorkerUrl);
 import type {
   BuildingsPack,
   BuildingsTilePack,
@@ -530,7 +533,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       minZoom: 2.5,
       maxPitch: initPreset.maxPitch,
       pixelRatio: Math.min(nativeDpr, initMaxDpr),
-      antialias: initAntialias,
+      canvasContextAttributes: { antialias: initAntialias },
       attributionControl: false,
     });
     mapRef.current = map;
@@ -556,8 +559,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       }, 1500 * styleRetryCount);
     });
 
-    // MapLibre 4.7 keeps tile buffers & textures of the lost context (streets & labels never come
-    // back), so the parent rebuilds the whole map from the current camera.
+    // Rebuild the map cleanly on WebGL context restore so tile buffers & Three.js resources recover.
     map.on('webglcontextrestored', () => {
       const c = map.getCenter();
       cbRef.current.onGlRestore?.({
@@ -566,17 +568,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         pitch: map.getPitch(),
         bearing: map.getBearing(),
       });
-    });
-
-    // MapLibre 4.7 easeTo/flyTo/fitBounds freeze the camera elevation when terrain is on and never
-    // release it: late DEM tiles or a terrain toggle then leave the camera at a stale altitude.
-    // (Its `freezeElevation` option releases it but re-derives zoom, which breaks on steep climbs.)
-    map.on('moveend', () => {
-      const m = map as unknown as { _elevationFreeze?: boolean };
-      if (m._elevationFreeze) {
-        m._elevationFreeze = false;
-        if (map.getTerrain()) map.triggerRepaint();
-      }
     });
 
     map.on('load', () => {
@@ -1390,7 +1381,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       map.setPaintProperty(
         'active-route-line',
         'line-gradient',
-        smoothActive?.lineGradient ?? null
+        (smoothActive?.lineGradient as maplibregl.ExpressionSpecification | undefined) ?? undefined
       );
     }
     latestActiveLoopRef.current = activeLoop ?? null;

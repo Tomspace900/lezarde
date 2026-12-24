@@ -1,4 +1,4 @@
-import type maplibregl from 'maplibre-gl';
+import type * as maplibregl from 'maplibre-gl';
 import * as THREE from 'three';
 import type { RouteLoop } from '../../../shared/types';
 import { buildSmoothedRoute } from '../routeSmoothing';

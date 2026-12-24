@@ -1,4 +1,4 @@
-import maplibregl from 'maplibre-gl';
+import * as maplibregl from 'maplibre-gl';
 import * as THREE from 'three';
 import type {
   BuildingsPack,
@@ -24,7 +24,6 @@ import {
   FloatingOrigin,
   smoothstep,
   type MapLibreRenderMatrix,
-  type MapLibreRenderOptions,
 } from './sunEngine/coordinates';
 import {
   applyAtmosphereEnvironment,
@@ -755,7 +754,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       else map.triggerRepaint();
     },
 
-    render(gl, matrixOrOptions, options?: MapLibreRenderOptions) {
+    render(gl, options) {
       if (!renderer || !origin.hasOrigin || isContextLost || gl.isContextLost()) return;
       const telemetryOn = perfTelemetry.isActive();
       const zoom = mapRef ? mapRef.getZoom() : 15.6;
@@ -839,7 +838,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
         sharedUniforms.uRouteMetersPerPx.value = baseMetersPerPx * (widthPxAtZoom / 6.2);
       }
 
-      const rawMatrix = extractProjectionMatrix(matrixOrOptions as MapLibreRenderMatrix);
+      const rawMatrix = extractProjectionMatrix(options as unknown as MapLibreRenderMatrix);
       if (!rawMatrix) return;
       origin.updateCameraProjection(camera, rawMatrix, options, zoom);
 

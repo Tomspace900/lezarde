@@ -67,7 +67,7 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,webmanifest}'],
+        globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,webmanifest}'],
         globIgnores: ['**/screenshot-*.png', '**/og-image.png'],
         navigateFallbackDenylist: [/^\/api\//, /^\/sw\.js$/, /^\/manifest\.webmanifest$/],
         runtimeCaching: [
