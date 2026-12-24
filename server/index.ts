@@ -35,7 +35,7 @@ const MIME: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
-function toWebRequest(req: http.IncomingMessage, url: URL): Request {
+function toWebRequest(req: http.IncomingMessage, url: URL, signal?: AbortSignal): Request {
   const headers = new Headers();
   for (const [k, v] of Object.entries(req.headers)) {
     if (Array.isArray(v)) {
@@ -47,6 +47,7 @@ function toWebRequest(req: http.IncomingMessage, url: URL): Request {
   return new Request(url.toString(), {
     method: req.method ?? 'GET',
     headers,
+    signal,
   });
 }
 
@@ -124,8 +125,13 @@ async function writeWebResponse(
 }
 
 async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<void> {
+  const ac = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) ac.abort();
+  };
+  req.on('close', onClose);
   try {
-    const webReq = toWebRequest(req, url);
+    const webReq = toWebRequest(req, url, ac.signal);
     let response: Response;
 
     switch (url.pathname) {
@@ -152,10 +158,14 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         break;
     }
 
+    if (res.destroyed || res.writableEnded || ac.signal.aborted) return;
     await writeWebResponse(req, res, response);
   } catch (err) {
+    if (res.destroyed || res.writableEnded || ac.signal.aborted) return;
     console.error('[API Error]', url.pathname, err);
     await writeWebResponse(req, res, jsonResponse({ error: 'Erreur interne du serveur' }, 500));
+  } finally {
+    req.off('close', onClose);
   }
 }
 

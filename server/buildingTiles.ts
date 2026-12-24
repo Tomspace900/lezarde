@@ -1365,11 +1365,12 @@ async function buildBuildingTile(
   }
 
   const { buildings, enriched } = enrichTileWithOsmS3dbPayload(tile, base, osm);
-  // Never pin a degraded France OpenFreeMap fallback for 7 days (triggers X-Tile-Partial: 1 + short TTL)
+  // Never pin a degraded France OpenFreeMap fallback for 7 days, but do cache legitimately empty
+  // tiles (ocean, forest, rural) for the full TTL once all upstream sources succeeded.
   const resolvedSource = source as 'ign' | 'openfreemap';
-  const degradedFranceFallback = inFrance && resolvedSource !== 'ign' && buildings.length > 0;
+  const degradedFranceFallback = inFrance && resolvedSource !== 'ign';
   const fullyEnriched = enriched && !degradedFranceFallback;
-  const ttlSeconds = buildings.length > 0 && fullyEnriched ? TTL_FULL_SECONDS : TTL_PARTIAL_SECONDS;
+  const ttlSeconds = fullyEnriched ? TTL_FULL_SECONDS : TTL_PARTIAL_SECONDS;
 
   return {
     data: {

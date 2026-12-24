@@ -30,6 +30,7 @@ import {
   type MapQualityTier,
 } from './lib/mapQuality';
 import {
+  DEFAULT_PERF_DEBUG_OVERRIDES,
   isPerfDebugEnabled,
   loadPerfDebugOverrides,
   savePerfDebugOverrides,
@@ -681,7 +682,7 @@ export function App() {
   // 3. Adaptive 2D/3D/3D+ quality tier + persistent sliding-window z=15 Worker tile streamer
   const [qualityTier, setQualityTier] = useState<MapQualityTier>(() => loadInitialQualityTier());
   const [perfDebugOverrides, setPerfDebugOverrides] = useState<PerfDebugOverrides>(() =>
-    loadPerfDebugOverrides()
+    isPerfDebugEnabled() ? loadPerfDebugOverrides() : DEFAULT_PERF_DEBUG_OVERRIDES
   );
   const qualityPreset = QUALITY_PRESETS[qualityTier];
 

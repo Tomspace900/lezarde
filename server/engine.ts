@@ -17,7 +17,7 @@ import {
 import { loadElevationForBbox, loadTileElevationGrid } from './elevationTiles.js';
 import { geocodeWorldwide, reverseGeocodeWorldwide } from './geocode.js';
 import { loadNetworkForBbox } from './networkTiles.js';
-import { WalkRouter } from './router.js';
+import { RouteAbortedError, WalkRouter } from './router.js';
 import { ShadowEngine } from './shadows.js';
 import { fallbackTimeZoneFromLon, formatLocalNowISO, getSunPosition, parseLocalDateTime } from './sun.js';
 import {
@@ -506,12 +506,8 @@ export async function handleBuildingsRequest(request: Request): Promise<Response
         ...(elevGrid ? { elevation: elevGrid } : {}),
         tileCache: cacheStatus,
       };
-      // Only pin a tile for days when every source answered (buildings, OSM, vegetation and DEM)
-      const isComplete =
-        (compact.length > 0 || vegRes.canopies.length > 0) &&
-        s3db &&
-        vegRes.complete &&
-        elevGrid !== undefined;
+      // Pin a tile for days whenever every upstream source answered (including legitimately empty tiles)
+      const isComplete = s3db && vegRes.complete && elevGrid !== undefined;
       const body = JSON.stringify(payload);
       setCachedBuildingWire(wireKey, body, isComplete, now);
       return new Response(body, {
@@ -708,6 +704,10 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
       isDay: sun.isDay,
     };
 
+    if (request.signal.aborted) {
+      return new Response(null, { status: 499 });
+    }
+
     const result =
       mode === 'point-to-point'
         ? await routerRes.router.generatePointToPoint({
@@ -722,6 +722,7 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
             preference,
             startDate: date,
             timeZone: timezone,
+            signal: request.signal,
           })
         : await routerRes.router.generateLoops({
             startLon: lon,
@@ -734,6 +735,7 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
             preference,
             startDate: date,
             timeZone: timezone,
+            signal: request.signal,
           });
 
     const body = JSON.stringify({
@@ -763,6 +765,9 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
       },
     });
   } catch (err) {
+    if (err instanceof RouteAbortedError || request.signal.aborted) {
+      return new Response(null, { status: 499 });
+    }
     console.error('[API /api/routes]', err);
     return jsonResponse(
       { error: 'Impossible de charger les rues de ce quartier pour le moment. Réessaie dans quelques secondes.' },

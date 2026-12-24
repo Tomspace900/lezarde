@@ -15,21 +15,33 @@ import { getSunPosition } from './sun.js';
 
 const EVENT_LOOP_SLICE_MS = 8;
 
-function yieldToEventLoop(): Promise<void> {
-  return new Promise((resolve) => setImmediate(resolve));
+export class RouteAbortedError extends Error {
+  constructor() {
+    super('Route computation aborted');
+    this.name = 'RouteAbortedError';
+  }
+}
+
+async function yieldToEventLoop(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw new RouteAbortedError();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  if (signal?.aborted) throw new RouteAbortedError();
 }
 
 // Serialize CPU-bound route searches so concurrent /api/routes requests don't stack
 // 8x synchronous slices and starve /api/config, /api/buildings or /api/geocode.
+// Aborted queued requests exit immediately in <1ms without holding the compute slot.
 let routeComputeTail: Promise<void> = Promise.resolve();
-async function withRouteComputeSlot<T>(task: () => Promise<T>): Promise<T> {
+async function withRouteComputeSlot<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) throw new RouteAbortedError();
   const prev = routeComputeTail;
   let release!: () => void;
   routeComputeTail = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await prev;
   try {
+    await prev;
+    if (signal?.aborted) throw new RouteAbortedError();
     return await task();
   } finally {
     release();
@@ -712,7 +724,8 @@ export class WalkRouter {
     radius: number,
     sun: SunPosition,
     hasDirectSun: boolean,
-    month1to12: number
+    month1to12: number,
+    signal?: AbortSignal
   ) {
     const useSun = sun.isDay && hasDirectSun;
     if (!useSun) {
@@ -752,7 +765,7 @@ export class WalkRouter {
     let lastYield = performance.now();
     for (let i = 0; i < this.edges.length; i++) {
       if ((i & 255) === 0 && performance.now() - lastYield >= EVENT_LOOP_SLICE_MS) {
-        await yieldToEventLoop();
+        await yieldToEventLoop(signal);
         lastYield = performance.now();
       }
       const e = this.edges[i];
@@ -887,7 +900,8 @@ export class WalkRouter {
     sunPriority: number,
     isLoopMode: boolean,
     activeStopType: Exclude<StopCategory, 'none'> | null,
-    baseDirectLen = 0
+    baseDirectLen = 0,
+    signal?: AbortSignal
   ): Promise<T[]> {
     if (!hasDirectSun || candidates.length === 0) return candidates;
     const sunByBucket = new Map<number, SunPosition>();
@@ -912,7 +926,7 @@ export class WalkRouter {
     let lastYield = performance.now();
     for (const cand of candidates) {
       if (performance.now() - lastYield >= EVENT_LOOP_SLICE_MS) {
-        await yieldToEventLoop();
+        await yieldToEventLoop(signal);
         lastYield = performance.now();
       }
       let cumDist = 0;
@@ -1106,6 +1120,7 @@ export class WalkRouter {
     preference?: SunPreference;
     startDate?: Date;
     timeZone?: string;
+    signal?: AbortSignal;
   }): Promise<{
     error?: string;
     elapsedMs: number;
@@ -1129,6 +1144,7 @@ export class WalkRouter {
       preference = 'auto',
       startDate = new Date(),
       timeZone = 'UTC',
+      signal,
     } = params;
     const hasDirectSun = sun.isDay && weather.hasDirectSun;
     const effectivePreference: 'sun' | 'shade' =
@@ -1170,7 +1186,8 @@ export class WalkRouter {
       searchRadius,
       sun,
       hasDirectSun,
-      month1to12
+      month1to12,
+      signal
     );
 
     const edgeCost = new Float64Array(this.edges.length);
@@ -1418,7 +1435,7 @@ export class WalkRouter {
     let lastLoopYield = performance.now();
     for (const { A, B } of pairAttempts.slice(0, 22)) {
       if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
-        await yieldToEventLoop();
+        await yieldToEventLoop(signal);
         lastLoopYield = performance.now();
       }
       const loop = this.buildTriangleLoop(startIdx, A.nodeIdx, B.nodeIdx, edgeCost);
@@ -1427,7 +1444,7 @@ export class WalkRouter {
 
     for (const A of topAnchors.slice(0, 12)) {
       if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
-        await yieldToEventLoop();
+        await yieldToEventLoop(signal);
         lastLoopYield = performance.now();
       }
       if (A.dist * 2.4 < targetDist * 0.65 || A.dist * 2.1 > targetDist * 1.35) continue;
@@ -1464,7 +1481,7 @@ export class WalkRouter {
 
       for (const A of scenicAnchors.slice(0, 3)) {
         if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
-          await yieldToEventLoop();
+          await yieldToEventLoop(signal);
           lastLoopYield = performance.now();
         }
         if (A.dist * 2.5 >= targetDist * 0.55 && A.dist * 1.9 <= targetDist * 1.38) {
@@ -1497,7 +1514,7 @@ export class WalkRouter {
       naturePairs.sort((x, y) => y.priority - x.priority);
       for (const { A, B } of naturePairs.slice(0, 3)) {
         if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
-          await yieldToEventLoop();
+          await yieldToEventLoop(signal);
           lastLoopYield = performance.now();
         }
         const loop = this.buildTriangleLoop(startIdx, A.nodeIdx, B.nodeIdx, natureEdgeCost);
@@ -1536,7 +1553,7 @@ export class WalkRouter {
       for (const A of sunSortedAnchors) {
         if (sunAttempts >= 2) break;
         if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
-          await yieldToEventLoop();
+          await yieldToEventLoop(signal);
           lastLoopYield = performance.now();
         }
         if (A.dist * 2.4 < targetDist * 0.65 || A.dist * 2.1 > targetDist * 1.35) continue;
@@ -1548,7 +1565,7 @@ export class WalkRouter {
       }
       if (sunSortedAnchors.length >= 2) {
         if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
-          await yieldToEventLoop();
+          await yieldToEventLoop(signal);
           lastLoopYield = performance.now();
         }
         for (let j = 1; j < sunSortedAnchors.length; j++) {
@@ -1575,7 +1592,7 @@ export class WalkRouter {
     const scoredLoops: ScoredLoop[] = [];
     for (const cand of rawCandidates) {
       if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
-        await yieldToEventLoop();
+        await yieldToEventLoop(signal);
         lastLoopYield = performance.now();
       }
       const ev = this.evaluateCandidateLoop(
@@ -1629,7 +1646,9 @@ export class WalkRouter {
         effectivePreference,
         sunPriority,
         true,
-        activeStopType
+        activeStopType,
+        0,
+        signal
       );
       topReEval.sort((a, b) => b.totalScore - a.totalScore);
       const reEvalSet = new Set(reEvalPool.slice(0, 19));
@@ -1738,7 +1757,7 @@ export class WalkRouter {
       effectivePreference,
       loops: formattedLoops,
     };
-    });
+    }, params.signal);
   }
 
   private markCorridorPenalty(nodeSeq: number[], startIdx: number, keepCleanNodes: Set<number>): Float32Array {
@@ -2150,6 +2169,7 @@ export class WalkRouter {
     preference?: SunPreference;
     startDate?: Date;
     timeZone?: string;
+    signal?: AbortSignal;
   }): Promise<{
     error?: string;
     elapsedMs: number;
@@ -2175,6 +2195,7 @@ export class WalkRouter {
       preference = 'auto',
       startDate = new Date(),
       timeZone = 'UTC',
+      signal,
     } = params;
     const hasDirectSun = sun.isDay && weather.hasDirectSun;
     const effectivePreference: 'sun' | 'shade' =
@@ -2241,9 +2262,10 @@ export class WalkRouter {
       searchRadius,
       sun,
       hasDirectSun,
-      month1to12
+      month1to12,
+      signal
     );
-    await yieldToEventLoop();
+    await yieldToEventLoop(signal);
 
     const buildCostArray = (sunW: number, calmW: number, busyMult: number): Float64Array => {
       const effSunW = hasDirectSun ? sunW * sunScale : 0;
@@ -2581,7 +2603,8 @@ export class WalkRouter {
         sunPriority,
         false,
         activeStopType,
-        baseDirectLen
+        baseDirectLen,
+        signal
       );
     }
 
@@ -2695,7 +2718,7 @@ export class WalkRouter {
       effectivePreference,
       loops: formatted,
     };
-    });
+    }, params.signal);
   }
 }
 

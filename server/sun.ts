@@ -115,11 +115,10 @@ export function formatLocalNowISO(timeZone: string, now = new Date()): string {
  */
 export function parseLocalDateTime(isoLocal: string, timeZone = 'UTC'): Date {
   const trimmed = isoLocal.trim();
-  if (/[zZ]|[+-]\d{2}:\d{2}$/.test(trimmed)) {
-    const parsed = new Date(trimmed);
-    return Number.isFinite(parsed.getTime()) ? parsed : new Date(NaN);
-  }
-  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed);
+  const m =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:([zZ])|([+-])(\d{2}):(\d{2}))?$/.exec(
+      trimmed
+    );
   if (!m) return new Date(NaN);
   const year = Number(m[1]);
   const month = Number(m[2]);
@@ -147,13 +146,24 @@ export function parseLocalDateTime(isoLocal: string, timeZone = 'UTC'): Date {
 
   const guessUtc = Date.UTC(year, month - 1, day, hour, minute, second);
   const check = new Date(guessUtc);
-  // Reject overflowing calendar dates like 2026-02-31
+  // Reject overflowing calendar dates like 2026-02-31 (with or without Z/offset)
   if (
     check.getUTCFullYear() !== year ||
     check.getUTCMonth() !== month - 1 ||
     check.getUTCDate() !== day
   ) {
     return new Date(NaN);
+  }
+
+  if (m[7]) {
+    return check;
+  }
+  if (m[8]) {
+    const offH = Number(m[9]);
+    const offM = Number(m[10]);
+    if (offH > 23 || offM > 59) return new Date(NaN);
+    const sign = m[8] === '+' ? 1 : -1;
+    return new Date(guessUtc - sign * (offH * 60 + offM) * 60000);
   }
 
   const off1 = getTimeZoneOffsetMinutes(check, timeZone);
