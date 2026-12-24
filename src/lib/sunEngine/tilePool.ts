@@ -18,6 +18,7 @@ import {
   type TileGeometryInput,
 } from '../tileGeometryBuilder';
 import type { TileWorkerRequest, TileWorkerResponse } from '../tileGeometry.worker';
+import { BUILDING_TILE_ZOOM } from '../tileMath';
 import { isWorldAabbInFrustum, type FloatingOrigin } from './coordinates';
 import type { SharedSunUniforms, SunMaterials } from './materials';
 import type { SolarShadowRig } from './shadowMapCache';
@@ -56,6 +57,55 @@ async function fetchTilePackWithTimeout(
     signal?.removeEventListener('abort', onAbort);
   }
 }
+
+const DEM_PROBES_PER_AXIS = 5;
+/** Below this many loaded probes the estimate is too local to stand for the whole tile */
+const DEM_MIN_VALID_PROBES = 5;
+/** Smaller corrections are not worth re-rendering the shadow maps */
+const DEM_BIAS_MIN_STEP_M = 0.5;
+
+/**
+ * Median vertical offset between the client terrain and the tile's own elevation, compared point
+ * by point over the tile. A single point is not enough: both DEMs differ by several meters locally
+ * on slopes, so one probe can shift a whole tile further away from the ground.
+ * MapLibre answers exactly 0 m where no DEM is loaded (and at sea): those probes are ignored.
+ */
+function probeDemBias(
+  map: maplibregl.Map,
+  origin: LatLon,
+  elevation: TileElevationGrid | undefined,
+  baseElevM: number
+): number | null {
+  const lonSpan = 360 / 2 ** BUILDING_TILE_ZOOM;
+  const latSpan = lonSpan * Math.cos((origin.lat * Math.PI) / 180);
+  const diffs: number[] = [];
+  for (let iy = 0; iy < DEM_PROBES_PER_AXIS; iy++) {
+    const v = (iy + 0.5) / DEM_PROBES_PER_AXIS;
+    for (let ix = 0; ix < DEM_PROBES_PER_AXIS; ix++) {
+      const u = (ix + 0.5) / DEM_PROBES_PER_AXIS;
+      const clientElevM = map.queryTerrainElevation([
+        origin.lon + (u - 0.5) * lonSpan,
+        origin.lat + (0.5 - v) * latSpan,
+      ]);
+      if (clientElevM === null || !Number.isFinite(clientElevM)) continue;
+      if (Math.abs(clientElevM) < 1e-3) continue;
+      let tileElevM = baseElevM;
+      if (elevation) {
+        const [minX, minY, maxX, maxY] = elevation.bounds;
+        tileElevM = sampleElevationGridXZ(
+          elevation,
+          minX + (maxX - minX) * u,
+          (maxY - minY) * v - maxY
+        );
+      }
+      diffs.push(clientElevM - tileElevM);
+    }
+  }
+  if (diffs.length < DEM_MIN_VALID_PROBES) return null;
+  diffs.sort((a, b) => a - b);
+  return diffs[diffs.length >> 1];
+}
+
 const _tmpPos = new THREE.Vector3();
 const _tmpQuat = new THREE.Quaternion();
 const _tmpScale = new THREE.Vector3();
@@ -336,7 +386,6 @@ export interface TileGpuEntry {
   baseElevM: number;
   /** Constant vertical datum alignment between client Mapterhorn DEM and server Terrarium DEM */
   demBiasM: number;
-  demBiasResolved: boolean;
   elevRange: number;
   hasRelief: boolean;
   maxTopY: number;
@@ -489,23 +538,27 @@ export class GpuTilePool {
 
   /**
    * Aligns each tile's vertical datum (`demBiasM`) to the live client Mapterhorn DEM when
-   * `setTerrain` is loaded, removing the 3.6–8.6 m mean vertical shift vs server AWS Terrarium.
+   * `setTerrain` is loaded, removing the mean vertical shift vs server AWS Terrarium.
+   * Never final: right after a jump MapLibre answers from a coarse parent DEM (tens of meters off
+   * in the mountains), so tiles are re-aligned each time finer DEM data lands. Not gated on
+   * `isSourceLoaded`, which can turn true after the last data event and leave tiles unaligned.
+   * Returns true when at least one tile moved (shadow maps already rendered are then stale).
    */
-  alignTileDatumsToMapTerrain(map: maplibregl.Map | null, terrainEnabled: boolean): void {
-    if (!terrainEnabled || !map || !map.getTerrain() || !map.isSourceLoaded('lezarde-terrain-dem')) {
-      return;
-    }
+  alignTileDatumsToMapTerrain(map: maplibregl.Map | null, terrainEnabled: boolean): boolean {
+    if (!terrainEnabled || !map || !map.getTerrain()) return false;
+    let moved = false;
     for (const entry of this.tilePool.values()) {
-      if (entry.demBiasResolved) continue;
-      const clientElevM = map.queryTerrainElevation([entry.originLon, entry.originLat]);
-      if (clientElevM === null || !Number.isFinite(clientElevM)) continue;
-      const diff = clientElevM - entry.baseElevM;
-      // Guard against unloaded-tile 0m probes: only apply plausible datum offsets (<= 25m)
-      if (Math.abs(diff) <= 25) {
-        entry.demBiasM = diff;
-        entry.demBiasResolved = true;
-      }
+      const biasM = probeDemBias(
+        map,
+        { lat: entry.originLat, lon: entry.originLon },
+        entry.elevation,
+        entry.baseElevM
+      );
+      if (biasM === null || Math.abs(biasM - entry.demBiasM) < DEM_BIAS_MIN_STEP_M) continue;
+      entry.demBiasM = biasM;
+      moved = true;
     }
+    return moved;
   }
 
   private recomputeRegionReliefFlag(): void {
@@ -653,7 +706,7 @@ export class GpuTilePool {
     const density = this.debugOverrides.treeDensity;
 
     for (const entry of this.tilePool.values()) {
-      const y = terrainEnabled ? entry.baseElevM : 0;
+      const y = terrainEnabled ? entry.baseElevM + entry.demBiasM : 0;
       entry.group.position.y = y;
       if (entry.terrainMesh) {
         entry.terrainMesh.position.y = y;
@@ -717,7 +770,7 @@ export class GpuTilePool {
 
       // Exact light-space orthographic frustum culling for castShadow
       const rx = entry.centerX - shadowRig.shadowCenterX;
-      const ry = (terrainEnabled ? entry.baseElevM : 0) - shadowRig.shadowCenterY;
+      const ry = (terrainEnabled ? entry.baseElevM + entry.demBiasM : 0) - shadowRig.shadowCenterY;
       const rz = entry.centerZ - shadowRig.shadowCenterZ;
       const uLight = Math.abs(
         rx * shadowRig.lightRight.x + ry * shadowRig.lightRight.y + rz * shadowRig.lightRight.z
@@ -957,20 +1010,9 @@ export class GpuTilePool {
     const hasAnyVisual = hasGeom || hasTrees;
 
     const mapRef = this.ctx.getMap();
-    let resolvedBaseElevM = built.baseElevM;
     let demBiasM = 0;
-    let demBiasResolved = false;
-    if (mapRef && mapRef.getTerrain() && mapRef.isSourceLoaded('lezarde-terrain-dem')) {
-      const clientElevM = mapRef.queryTerrainElevation([origin.lon, origin.lat]);
-      if (clientElevM !== null && Number.isFinite(clientElevM)) {
-        if (!elevation) {
-          resolvedBaseElevM = clientElevM;
-          demBiasResolved = true;
-        } else if (Math.abs(clientElevM - built.baseElevM) <= 25) {
-          demBiasM = clientElevM - built.baseElevM;
-          demBiasResolved = true;
-        }
-      }
+    if (mapRef && mapRef.getTerrain()) {
+      demBiasM = probeDemBias(mapRef, origin, elevation, built.baseElevM) ?? 0;
     }
 
     let elevRange = 0;
@@ -1004,7 +1046,7 @@ export class GpuTilePool {
     const { sharedUniforms, materials, treeGeoms } = this.ctx;
 
     const group = new THREE.Group();
-    group.position.set(dx, terrainEnabled ? resolvedBaseElevM + demBiasM : 0, dz);
+    group.position.set(dx, terrainEnabled ? built.baseElevM + demBiasM : 0, dz);
     group.scale.set(xzScale, hasAnyVisual ? 0.01 : 1, xzScale);
 
     const solidLimit = sharedUniforms.uFadeStart.value - 640;
@@ -1133,7 +1175,7 @@ export class GpuTilePool {
       terrainMesh.visible = false;
       terrainMesh.renderOrder = 1;
       terrainMesh.frustumCulled = false;
-      terrainMesh.position.set(dx, terrainEnabled ? resolvedBaseElevM + demBiasM : 0, dz);
+      terrainMesh.position.set(dx, terrainEnabled ? built.baseElevM + demBiasM : 0, dz);
       terrainMesh.scale.set(xzScale, 1, xzScale);
     }
 
@@ -1152,9 +1194,8 @@ export class GpuTilePool {
       treeShadowFullCount: totalTreeCount,
       terrainMesh,
       elevation,
-      baseElevM: resolvedBaseElevM,
+      baseElevM: built.baseElevM,
       demBiasM,
-      demBiasResolved,
       elevRange,
       hasRelief: built.hasRelief,
       maxTopY: built.maxTopY || 45,

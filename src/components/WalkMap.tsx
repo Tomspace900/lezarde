@@ -584,7 +584,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
           type: 'raster-dem',
           tiles: ['https://tiles.mapterhorn.com/{z}/{x}/{y}.webp'],
           encoding: 'terrarium',
-          tileSize: 512,
+          tileSize: 256,
           maxzoom: 15,
         });
       }
@@ -665,6 +665,13 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
           terrainRefreshTimerRef.current = null;
           sunLayerRef.current?.refreshTerrainAlignment();
         }, 180);
+      });
+      // DEM tiles coming back from MapLibre's cache fire no sourcedata event. GPS follow ends a move
+      // on every fix, so this path stays cheap unless a tile really has to be re-aligned.
+      map.on('moveend', () => {
+        if (map.getTerrain() && !terrainRefreshTimerRef.current) {
+          sunLayerRef.current?.refreshTerrainAlignment(true);
+        }
       });
 
       const initWater = computeWaterPalette(

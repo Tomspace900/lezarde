@@ -54,7 +54,8 @@ export interface WebGLSunLayer extends maplibregl.CustomLayerInterface {
   fetchAndUpsertTile: (tileKey: string, url: string, signal?: AbortSignal) => Promise<boolean>;
   hasTile: (tileKey: string) => boolean;
   setEnvironment: (params: SunEnvironmentParams) => void;
-  refreshTerrainAlignment: () => void;
+  /** `onlyIfTilesMoved`: skip the route / shadow / visibility refresh when no tile was re-aligned */
+  refreshTerrainAlignment: (onlyIfTilesMoved?: boolean) => void;
   setOnSignificantReliefChange: (cb: ((hasRelief: boolean) => void) | null) => void;
 }
 
@@ -1077,13 +1078,14 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       applyEnvironment(params);
     },
 
-    refreshTerrainAlignment() {
+    refreshTerrainAlignment(onlyIfTilesMoved = false) {
       const terrainEnabled = isTerrainEnabled();
       sharedUniforms.uTerrainMix.value = terrainEnabled ? 1.0 : 0.0;
-      tilePool.alignTileDatumsToMapTerrain(mapRef, terrainEnabled);
+      const tilesMoved = tilePool.alignTileDatumsToMapTerrain(mapRef, terrainEnabled);
+      if (onlyIfTilesMoved && !tilesMoved) return;
       shadowRig.shadowCenterY = terrainEnabled ? (tilePool.sampleElevation(focusX, focusZ) ?? 0) : 0;
-      if (terrainEnabled !== shadowTerrainEnabled) {
-        // Every tile just moved vertically: shadow maps rendered before the toggle are all stale
+      if (tilesMoved || terrainEnabled !== shadowTerrainEnabled) {
+        // Tiles just moved vertically: shadow maps rendered before that are all stale
         shadowTerrainEnabled = terrainEnabled;
         shadowRig.invalidateKeepTargets();
         if (perfOverrides.enableShadows && shadowRig.shadowsWanted && hasBuildings) {
