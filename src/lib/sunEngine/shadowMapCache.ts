@@ -3,7 +3,7 @@ import type { SunPosition } from '../../../shared/types';
 import { MIN_SHADOW_ALT_DEG } from './coordinates';
 import type { SharedSunUniforms } from './materials';
 
-export const SUN_DISTANCE_METERS = 1800;
+export const SUN_DISTANCE_METERS = 2400;
 export const SHADOW_MAP_SIZE_DESKTOP = 2048;
 export const SHADOW_CACHE_MAX_DESKTOP = 3;
 const SHADOW_THROTTLE_MS = 85;
@@ -57,7 +57,7 @@ export class SolarShadowRig {
   private lastShadowRenderTime = 0;
   private shadowThrottleTimer: number | null = null;
   private streamShadowTimer: number | null = null;
-  private lastShadowBandClose = false;
+  private lastShadowBand: 'close' | 'mid' | 'wide' = 'mid';
 
   private readonly sunLight: THREE.DirectionalLight;
   private readonly sharedUniforms: SharedSunUniforms;
@@ -86,19 +86,34 @@ export class SolarShadowRig {
     if (this.shadowRadiusOverride !== null) {
       return this.shadowRadiusOverride;
     }
-    if (this.lastShadowBandClose) {
-      if (zoom < 16.15) this.lastShadowBandClose = false;
-    } else if (zoom >= 16.65) {
-      this.lastShadowBandClose = true;
+    // 3-band hysteresis so panning stays cache-stable while overview zooms (e.g. 1h loops)
+    // still cover the entire visible district without cutting off shadows around the edges.
+    if (this.lastShadowBand === 'close') {
+      if (zoom < 16.1) this.lastShadowBand = zoom < 15.0 ? 'wide' : 'mid';
+    } else if (this.lastShadowBand === 'wide') {
+      if (zoom > 15.35) this.lastShadowBand = zoom >= 16.55 ? 'close' : 'mid';
+    } else {
+      if (zoom >= 16.55) this.lastShadowBand = 'close';
+      else if (zoom < 15.0) this.lastShadowBand = 'wide';
     }
+
     if (isCoarseDevice) {
-      return this.lastShadowBandClose
-        ? Math.min(820, Math.max(680, circleR * 0.48))
-        : Math.min(1040, Math.max(860, circleR * 0.62));
+      if (this.lastShadowBand === 'close') {
+        return Math.min(820, Math.max(660, circleR * 0.46));
+      }
+      if (this.lastShadowBand === 'wide') {
+        return Math.min(1480, Math.max(1160, circleR * 0.68));
+      }
+      return Math.min(1140, Math.max(900, circleR * 0.6));
     }
-    return this.lastShadowBandClose
-      ? Math.min(820, Math.max(660, circleR * 0.42))
-      : Math.min(1080, Math.max(900, circleR * 0.56));
+
+    if (this.lastShadowBand === 'close') {
+      return Math.min(820, Math.max(660, circleR * 0.42));
+    }
+    if (this.lastShadowBand === 'wide') {
+      return Math.min(1760, Math.max(1340, circleR * 0.74));
+    }
+    return Math.min(1280, Math.max(960, circleR * 0.58));
   }
 
   updateShadowCameraFrustum(activeCircleRadius: number): void {
@@ -110,8 +125,8 @@ export class SolarShadowRig {
     cam.updateProjectionMatrix();
 
     this.sharedUniforms.uShadowCenter.value.set(this.shadowCenterX, this.shadowCenterZ);
-    const shadowOuter = Math.min(this.shadowHalfSpan * 0.94, activeCircleRadius * 0.94);
-    this.sharedUniforms.uShadowFadeStart.value = shadowOuter * 0.65;
+    const shadowOuter = Math.min(this.shadowHalfSpan * 0.98, activeCircleRadius * 0.96);
+    this.sharedUniforms.uShadowFadeStart.value = shadowOuter * 0.84;
     this.sharedUniforms.uShadowFadeEnd.value = shadowOuter;
   }
 

@@ -379,7 +379,7 @@ varying vec2 vShadowWorldXZ;`
         `float shDist = length(vShadowWorldXZ - uShadowCenter);
 float shFrustumFade = 1.0 - smoothstep(uShadowFadeStart, uShadowFadeEnd, shDist);
 float shOuterDist = length(vShadowWorldXZ - uFadeCenter);
-float shOuterFade = 1.0 - smoothstep(uFadeStart * 0.88, uFadeEnd * 0.98, shOuterDist);
+float shOuterFade = 1.0 - smoothstep(uFadeStart * 0.96, uFadeEnd * 0.99, shOuterDist);
 gl_FragColor.a *= shFrustumFade * shOuterFade * uZoomFade;
 #include <fog_fragment>`
       );

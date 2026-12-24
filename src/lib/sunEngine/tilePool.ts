@@ -63,6 +63,8 @@ const DEM_PROBES_PER_AXIS = 5;
 const DEM_MIN_VALID_PROBES = 5;
 /** Smaller corrections are not worth re-rendering the shadow maps */
 const DEM_BIAS_MIN_STEP_M = 0.5;
+/** Lift ground shadow-catcher slightly above MapLibre's rendered Mapterhorn mesh */
+const TERRAIN_SHADOW_LIFT_M = 0.35;
 
 /**
  * Median vertical offset between the client terrain and the tile's own elevation, compared point
@@ -382,6 +384,7 @@ export interface TileGpuEntry {
   treeShadowMesh: THREE.InstancedMesh | null;
   treeShadowFullCount: number;
   terrainMesh: THREE.Mesh | null;
+  terrainMeshDemSynced: boolean;
   elevation?: TileElevationGrid;
   baseElevM: number;
   /** Constant vertical datum alignment between client Mapterhorn DEM and server Terrarium DEM */
@@ -392,6 +395,8 @@ export interface TileGpuEntry {
   halfSpanM: number;
   originLat: number;
   originLon: number;
+  metersPerDegLat: number;
+  metersPerDegLon: number;
   tileMeterScale: number;
   centerX: number;
   centerZ: number;
@@ -496,6 +501,65 @@ export class GpuTilePool {
   }
 
   /**
+   * Conforms a tile's 17x17 ground shadow-catcher mesh directly to MapLibre's rendered Mapterhorn
+   * DEM (+0.35m lift), eliminating depth-buffer shadow clipping on plazas, quays, rivers & slopes.
+   */
+  private conformTerrainMeshToMap(map: maplibregl.Map, entry: TileGpuEntry): boolean {
+    const mesh = entry.terrainMesh;
+    if (!mesh) return false;
+    const posAttr = mesh.geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
+    if (!posAttr || posAttr.count === 0) return false;
+
+    const count = posAttr.count;
+    const sampled = new Float32Array(count);
+    const valid = new Uint8Array(count);
+    let nonZeroCount = 0;
+
+    for (let i = 0; i < count; i++) {
+      const lx = posAttr.getX(i);
+      const lz = posAttr.getZ(i);
+      const lon = entry.originLon + lx / entry.metersPerDegLon;
+      const lat = entry.originLat - lz / entry.metersPerDegLat;
+      const elevM = map.queryTerrainElevation([lon, lat]);
+      if (elevM === null || !Number.isFinite(elevM)) continue;
+      sampled[i] = elevM;
+      if (Math.abs(elevM) >= 1e-3) {
+        valid[i] = 1;
+        nonZeroCount++;
+      }
+    }
+
+    // Distinguish loaded water/coastal 0m from an unloaded DEM tile (which also returns 0m)
+    const allowWaterZero =
+      nonZeroCount > 0 || (entry.baseElevM < 2.5 && map.isSourceLoaded('lezarde-terrain-dem'));
+    if (!allowWaterZero) return false;
+
+    const tileBaseY = entry.baseElevM + entry.demBiasM;
+    let applied = 0;
+    let changed = false;
+    for (let i = 0; i < count; i++) {
+      if (!valid[i]) {
+        if (!allowWaterZero || entry.baseElevM >= 8) continue;
+        // Water / river / flat coastal vertex at 0m on a loaded tile
+      }
+      const nextY = sampled[i] - tileBaseY + TERRAIN_SHADOW_LIFT_M;
+      if (Math.abs(nextY - posAttr.getY(i)) > 0.04) {
+        posAttr.setY(i, nextY);
+        changed = true;
+      }
+      applied++;
+    }
+
+    if (changed) {
+      posAttr.needsUpdate = true;
+    }
+    if (applied >= Math.floor(count * 0.8)) {
+      entry.terrainMeshDemSynced = true;
+    }
+    return changed;
+  }
+
+  /**
    * Aligns each tile's vertical datum (`demBiasM`) to the live client Mapterhorn DEM when
    * `setTerrain` is loaded, removing the mean vertical shift vs server AWS Terrarium.
    * Never final: right after a jump MapLibre answers from a coarse parent DEM (tens of meters off
@@ -513,22 +577,31 @@ export class GpuTilePool {
         entry.elevation,
         entry.baseElevM
       );
-      if (biasM === null || Math.abs(biasM - entry.demBiasM) < DEM_BIAS_MIN_STEP_M) continue;
-      entry.demBiasM = biasM;
-      moved = true;
+      let biasChanged = false;
+      if (biasM !== null && Math.abs(biasM - entry.demBiasM) >= DEM_BIAS_MIN_STEP_M) {
+        entry.demBiasM = biasM;
+        entry.terrainMeshDemSynced = false;
+        biasChanged = true;
+        moved = true;
+      }
+      if (entry.terrainMesh && (biasChanged || !entry.terrainMeshDemSynced)) {
+        if (this.conformTerrainMeshToMap(map, entry)) {
+          moved = true;
+        }
+      }
     }
     return moved;
   }
 
   private recomputeRegionReliefFlag(): void {
-    let anyRelief = false;
+    let anyTerrain = false;
     for (const entry of this.tilePool.values()) {
-      if (entry.hasRelief && entry.terrainMesh) {
-        anyRelief = true;
+      if (entry.terrainMesh) {
+        anyTerrain = true;
         break;
       }
     }
-    this.regionHasRelief = anyRelief;
+    this.regionHasRelief = anyTerrain;
   }
 
   sampleElevation(x: number, z: number): number | null {
@@ -874,7 +947,7 @@ export class GpuTilePool {
         ? isWorldAabbInFrustum(
             projElems,
             entry.centerX - pad,
-            baseY - 12,
+            baseY - Math.max(12, entry.elevRange * 0.65),
             entry.centerZ - pad,
             entry.centerX + pad,
             baseY + entry.maxTopY,
@@ -1140,7 +1213,7 @@ export class GpuTilePool {
     }
     this.tilesGroup.add(group);
 
-    this.tilePool.set(tileKey, {
+    const tileEntry: TileGpuEntry = {
       key: tileKey,
       group,
       mesh,
@@ -1149,6 +1222,7 @@ export class GpuTilePool {
       treeShadowMesh,
       treeShadowFullCount: totalTreeCount,
       terrainMesh,
+      terrainMeshDemSynced: false,
       elevation,
       baseElevM: built.baseElevM,
       demBiasM,
@@ -1158,6 +1232,8 @@ export class GpuTilePool {
       halfSpanM,
       originLat: origin.lat,
       originLon: origin.lon,
+      metersPerDegLat: origin.metersPerDegLat,
+      metersPerDegLon: origin.metersPerDegLon,
       tileMeterScale,
       centerX: dx,
       centerZ: dz,
@@ -1169,9 +1245,15 @@ export class GpuTilePool {
       inEdgeRange: false,
       hasGeom,
       hasTrees,
-    });
+    };
 
-    if (built.hasRelief) {
+    if (terrainEnabled && mapRef && mapRef.getTerrain() && terrainMesh) {
+      this.conformTerrainMeshToMap(mapRef, tileEntry);
+    }
+
+    this.tilePool.set(tileKey, tileEntry);
+
+    if (hasTerrain) {
       this.regionHasRelief = true;
     }
 

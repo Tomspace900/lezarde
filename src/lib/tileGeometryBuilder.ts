@@ -1824,10 +1824,9 @@ function populateCanopyTrees(
  */
 function buildTerrainMesh(
   elevation: TileElevationGrid | undefined,
-  baseElevM: number,
-  useRelief: boolean
+  baseElevM: number
 ): { terrainPositions: Float32Array; terrainNormals: Int8Array; terrainIndices: Uint16Array } {
-  if (!useRelief || !elevation || elevation.size < 2) {
+  if (!elevation || elevation.size < 2) {
     return {
       terrainPositions: new Float32Array(0),
       terrainNormals: new Int8Array(0),
@@ -1835,41 +1834,49 @@ function buildTerrainMesh(
     };
   }
 
-  const size = elevation.size;
+  const srcSize = elevation.size;
   const [minX, minY, maxX, maxY] = elevation.bounds;
   const elev = elevation.elevM;
+  // Build a compact 17x17 ground shadow catcher (512 tris vs 2048 at 33x33) for EVERY tile
+  // including flat plazas & rivers so water/quays always receive shadows cleanly.
+  const stride = srcSize >= 33 ? 2 : 1;
+  const size = Math.floor((srcSize - 1) / stride) + 1;
   const cells = size - 1;
   const dx = (maxX - minX) / cells;
   const dz = (maxY - minY) / cells;
 
-  // Lift slightly (+0.65m) above MapLibre's raster-dem mesh so shadows never clip on steep slopes
-  const LIFT_M = 0.65;
+  // Lift slightly (+0.35m) above MapLibre's rendered Mapterhorn DEM so shadows never clip
+  const LIFT_M = 0.35;
 
   const vertCount = size * size;
   const positions = new Float32Array(vertCount * 3);
   const normals = new Int8Array(vertCount * 4);
 
   for (let r = 0; r < size; r++) {
+    const sr = Math.min(srcSize - 1, r * stride);
     const z = -(maxY - r * dz);
     for (let c = 0; c < size; c++) {
+      const sc = Math.min(srcSize - 1, c * stride);
       const idx = r * size + c;
       positions[idx * 3] = minX + c * dx;
-      positions[idx * 3 + 1] = elev[idx] - baseElevM + LIFT_M;
+      positions[idx * 3 + 1] = elev[sr * srcSize + sc] - baseElevM + LIFT_M;
       positions[idx * 3 + 2] = z;
     }
   }
 
   for (let r = 0; r < size; r++) {
-    const rPrev = Math.max(0, r - 1);
-    const rNext = Math.min(size - 1, r + 1);
-    const spanZ = Math.max(1e-3, (rNext - rPrev) * dz);
+    const sr = Math.min(srcSize - 1, r * stride);
+    const srPrev = Math.max(0, (r - 1) * stride);
+    const srNext = Math.min(srcSize - 1, (r + 1) * stride);
+    const spanZ = Math.max(1e-3, ((srNext - srPrev) / stride) * dz);
     for (let c = 0; c < size; c++) {
-      const cPrev = Math.max(0, c - 1);
-      const cNext = Math.min(size - 1, c + 1);
-      const spanX = Math.max(1e-3, (cNext - cPrev) * dx);
+      const sc = Math.min(srcSize - 1, c * stride);
+      const scPrev = Math.max(0, (c - 1) * stride);
+      const scNext = Math.min(srcSize - 1, (c + 1) * stride);
+      const spanX = Math.max(1e-3, ((scNext - scPrev) / stride) * dx);
 
-      const dYdX = (elev[r * size + cNext] - elev[r * size + cPrev]) / spanX;
-      const dYdZ = (elev[rNext * size + c] - elev[rPrev * size + c]) / spanZ;
+      const dYdX = (elev[sr * srcSize + scNext] - elev[sr * srcSize + scPrev]) / spanX;
+      const dYdZ = (elev[srNext * srcSize + sc] - elev[srPrev * srcSize + sc]) / spanZ;
 
       let nx = -dYdX;
       let ny = 1;
@@ -2084,7 +2091,7 @@ export function buildPackedTileGeometry(input: TileGeometryInput): PackedTileGeo
   const hasRelief = Boolean(elevation?.hasRelief);
 
   const bldg = buildBuildingsPacked(input, baseElevM, hasRelief);
-  const terrain = buildTerrainMesh(elevation, baseElevM, hasRelief);
+  const terrain = buildTerrainMesh(elevation, baseElevM);
   const treeArchetypes = buildTreeArchetypeBuffers(
     input.trees,
     input.canopies,

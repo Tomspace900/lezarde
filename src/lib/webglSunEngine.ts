@@ -74,7 +74,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
   sunLight.shadow.normalBias = 0.28;
   sunLight.shadow.radius = 2.05;
   sunLight.shadow.camera.near = 50;
-  sunLight.shadow.camera.far = 4800;
+  sunLight.shadow.camera.far = 5600;
   sunLight.shadow.camera.left = -1350;
   sunLight.shadow.camera.right = 1350;
   sunLight.shadow.camera.top = 1350;
