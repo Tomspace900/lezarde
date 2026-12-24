@@ -2,7 +2,8 @@ import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
 import type { CityBbox, DatasetMeta } from '../shared/types.js';
 import type { RawBuilding } from './shadows.js';
-import { queryOverpass, type OverpassResponse } from './overpass.js';
+import { fetchIgnWfsJson } from './ignClient.js';
+import { getCombinedZ14OverpassEnrichment, type OverpassResponse } from './overpass.js';
 import { loadOrBuildCachedTile } from './tileCache.js';
 import {
   bboxAroundPoint,
@@ -24,10 +25,9 @@ import {
  * and clean circular neighborhood assembly.
  */
 export const BUILDING_TILE_ZOOM = 15;
-const BUILDINGS_TILE_VERSION = 'bldg-v2';
-const S3DB_TILE_VERSION = 's3db-v1';
+const BUILDINGS_TILE_VERSION = 'bldg-v4';
 const TTL_FULL_SECONDS = 7 * 24 * 3600; // 7 days when LoD1 + S3DB succeeded
-const TTL_PARTIAL_SECONDS = 2 * 3600; // 2 hours when S3DB enrichment timed out
+const TTL_PARTIAL_SECONDS = 600; // 10 min when S3DB enrichment timed out so retries recover quickly
 
 interface CachedGeoBuilding {
   h: number;
@@ -396,14 +396,54 @@ function queryGrid(
 // -----------------------------------------------------------------------------
 // Source 1: IGN BD TOPO WFS (France, z=15, COUNT=5000 + parallel full pagination)
 // -----------------------------------------------------------------------------
+interface IgnBuildingProps {
+  cleabs?: string;
+  hauteur?: number | null;
+  nombre_d_etages?: number | null;
+  altitude_minimale_sol?: number | null;
+  altitude_maximale_sol?: number | null;
+  altitude_minimale_toit?: number | null;
+  altitude_maximale_toit?: number | null;
+  materiaux_des_murs?: string | null;
+  materiaux_de_la_toiture?: string | null;
+  nature?: string | null;
+  usage_1?: string | null;
+  construction_legere?: boolean | string | null;
+}
+
 interface IgnWfsResponse {
   totalFeatures?: number;
   numberMatched?: number;
   features?: {
     id?: string;
-    properties?: { cleabs?: string; hauteur?: number; nombre_d_etages?: number };
+    properties?: IgnBuildingProps;
     geometry?: { type: string; coordinates: unknown };
   }[];
+}
+
+function parseIgnRoofMaterial(code: string | null | undefined): number {
+  if (!code) return 0;
+  const c = String(code).trim();
+  if (!c) return 0;
+  const first = c[0];
+  if (first === '1') return 2; // Tuiles -> terracotta
+  if (first === '2') return 1; // Ardoises -> slate
+  if (first === '3') return 3; // Zinc / alu -> metal/zinc
+  if (first === '4') return 4; // Béton / terrasse -> stone/concrete
+  return 0;
+}
+
+function parseIgnWallColor(code: string | null | undefined): number {
+  if (!code) return 0;
+  const c = String(code).trim();
+  if (!c) return 0;
+  const first = c[0];
+  if (first === '1') return 0xefe5d4; // Pierre -> warm limestone
+  if (first === '2') return 0xdfd0b8; // Meulière -> ochre-stone
+  if (first === '3') return 0xdedad2; // Béton -> cool light grey-beige
+  if (first === '4') return 0xd6b29a; // Briques -> warm muted brick
+  if (first === '6') return 0xcbb89d; // Bois -> warm timber
+  return 0;
 }
 
 async function fetchIgnWfsPage(
@@ -415,133 +455,299 @@ async function fetchIgnWfsPage(
     `https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature` +
     `&TYPENAMES=BDTOPO_V3:batiment&OUTPUTFORMAT=application/json` +
     `&COUNT=${count}&STARTINDEX=${startIndex}` +
-    `&PROPERTYNAME=cleabs,hauteur,nombre_d_etages,geometrie` +
+    `&PROPERTYNAME=cleabs,hauteur,nombre_d_etages,altitude_minimale_sol,altitude_minimale_toit,altitude_maximale_toit,materiaux_des_murs,materiaux_de_la_toiture,nature,usage_1,construction_legere,geometrie` +
     `&BBOX=${bboxStr},CRS:84`;
 
-  const res = await fetch(url, { signal: AbortSignal.timeout(12_000) });
-  if (!res.ok) throw new Error(`IGN WFS HTTP ${res.status}`);
-  return (await res.json()) as IgnWfsResponse;
+  return await fetchIgnWfsJson<IgnWfsResponse>(url, { timeoutMs: 8_500, maxRetries: 1 });
 }
 
-async function fetchIgnTileBuildings(tile: TileCoord): Promise<CachedGeoBuilding[]> {
-  const mPerLon = metersPerDegLonAt(tile.centerLat);
-  const padLat = 15 / METERS_PER_DEG_LAT;
-  const padLon = 15 / mPerLon;
-  const bboxStr = `${(tile.bbox.west - padLon).toFixed(6)},${(tile.bbox.south - padLat).toFixed(6)},${(tile.bbox.east + padLon).toFixed(6)},${(tile.bbox.north + padLat).toFixed(6)}`;
+interface IgnParentZ14Buckets {
+  /** Keyed by z=15 tileKey (`15_x_y`) -> buildings owned by that child tile */
+  byZ15: Record<string, CachedGeoBuilding[]>;
+}
 
-  const pageSize = 5000;
-  const firstPage = await fetchIgnWfsPage(bboxStr, pageSize, 0);
-  const firstFeats = firstPage.features ?? [];
-  const step = firstFeats.length;
-  const rawTotal = firstPage.numberMatched ?? firstPage.totalFeatures;
-  const totalMatched = rawTotal !== undefined ? Number(rawTotal) : NaN;
+const ignParentMemo = new Map<string, Promise<IgnParentZ14Buckets>>();
 
-  const allPages: IgnWfsResponse['features'][] = [firstFeats];
-  if (step > 0 && Number.isFinite(totalMatched) && totalMatched > step) {
-    // Fetch all remaining pages in parallel using actual server page size so dense tiles NEVER truncate!
-    const remainingOffsets: number[] = [];
-    for (let offset = step; offset < Math.min(totalMatched, 25_000); offset += step) {
-      remainingOffsets.push(offset);
-    }
-    const extraPages = await Promise.all(
-      remainingOffsets.map((offset) => fetchIgnWfsPage(bboxStr, pageSize, offset))
-    );
-    for (const ep of extraPages) {
-      if (ep.features && ep.features.length > 0) allPages.push(ep.features);
-    }
-  } else if (step >= pageSize && !Number.isFinite(totalMatched)) {
-    // Fallback sequential pagination when WFS returns numberMatched="unknown"
-    for (let offset = step; offset < 25_000; offset += step) {
-      const nextPage = await fetchIgnWfsPage(bboxStr, pageSize, offset);
-      const feats = nextPage.features ?? [];
-      if (feats.length === 0) break;
-      allPages.push(feats);
-      if (feats.length < step) break;
-    }
-  }
+/**
+ * Fetches IGN BD TOPO v3 buildings once per z=14 parent tile (~1.7 km x 1.7 km) and slices
+ * into its 4 z=15 children by centroid — cutting IGN WFS requests by 3.35x-4x and eliminating 429 bursts!
+ */
+async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buckets> {
+  const memoKey = parentTile.key;
+  const inflight = ignParentMemo.get(memoKey);
+  if (inflight) return inflight;
 
-  const seen = new Set<string>();
-  const out: CachedGeoBuilding[] = [];
+  const task = (async (): Promise<IgnParentZ14Buckets> => {
+    const mPerLon = metersPerDegLonAt(parentTile.centerLat);
+    const padLat = 15 / METERS_PER_DEG_LAT;
+    const padLon = 15 / mPerLon;
+    const bboxStr = `${(parentTile.bbox.west - padLon).toFixed(6)},${(parentTile.bbox.south - padLat).toFixed(6)},${(parentTile.bbox.east + padLon).toFixed(6)},${(parentTile.bbox.north + padLat).toFixed(6)}`;
 
-  for (const feats of allPages) {
-    if (!feats) continue;
-    for (const f of feats) {
-      const id = f.properties?.cleabs || f.id;
-      if (id) {
-        if (seen.has(id)) continue;
-        seen.add(id);
+    const pageSize = 5000;
+    const firstPage = await fetchIgnWfsPage(bboxStr, pageSize, 0);
+    const firstFeats = firstPage.features ?? [];
+    const step = firstFeats.length;
+    const rawTotal = firstPage.numberMatched ?? firstPage.totalFeatures;
+    const totalMatched = rawTotal !== undefined ? Number(rawTotal) : NaN;
+
+    const allPages: IgnWfsResponse['features'][] = [firstFeats];
+    if (step > 0 && Number.isFinite(totalMatched) && totalMatched > step) {
+      const remainingOffsets: number[] = [];
+      for (let offset = step; offset < Math.min(totalMatched, 25_000) && remainingOffsets.length < 4; offset += step) {
+        remainingOffsets.push(offset);
       }
+      const extraPages = await Promise.all(
+        remainingOffsets.map((offset) => fetchIgnWfsPage(bboxStr, pageSize, offset))
+      );
+      for (const ep of extraPages) {
+        if (ep.features && ep.features.length > 0) allPages.push(ep.features);
+      }
+    } else if (step >= pageSize && !Number.isFinite(totalMatched)) {
+      for (let offset = step; offset < 25_000; offset += step) {
+        const nextPage = await fetchIgnWfsPage(bboxStr, pageSize, offset);
+        const feats = nextPage.features ?? [];
+        if (feats.length === 0) break;
+        allPages.push(feats);
+        if (feats.length < step) break;
+      }
+    }
 
-      const props = f.properties ?? {};
-      let h = Number(props.hauteur);
-      if (!Number.isFinite(h) || h <= 0) {
+    const seen = new Set<string>();
+    const byZ15: Record<string, CachedGeoBuilding[]> = {};
+    const z15MinX = parentTile.x << 1;
+    const z15MaxX = z15MinX + 1;
+    const z15MinY = parentTile.y << 1;
+    const z15MaxY = z15MinY + 1;
+
+    for (const feats of allPages) {
+      if (!feats) continue;
+      for (const f of feats) {
+        const id = f.properties?.cleabs || f.id;
+        if (id) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+        }
+
+        const props = f.properties ?? {};
+        const isLight =
+          props.construction_legere === true || String(props.construction_legere) === 'true';
+        const nature = String(props.nature ?? '').toLowerCase();
+        const usage = String(props.usage_1 ?? '').toLowerCase();
+        const roofMat = parseIgnRoofMaterial(props.materiaux_de_la_toiture);
+        const wallCol = parseIgnWallColor(props.materiaux_des_murs);
+        const rawRoofCode = String(props.materiaux_de_la_toiture ?? '').trim();
+
+        const rawH = Number(props.hauteur);
         const floors = Number(props.nombre_d_etages);
-        h = Number.isFinite(floors) && floors > 0 ? floors * 3.1 : 7.5;
-      }
-      if (h < 2.5) continue;
+        const altMinSol = Number(props.altitude_minimale_sol);
+        const altMinToit = Number(props.altitude_minimale_toit);
+        const altMaxToit = Number(props.altitude_maximale_toit);
 
-      const geom = f.geometry;
-      if (!geom) continue;
-      const polys: [number, number][][][] =
-        geom.type === 'MultiPolygon'
-          ? (geom.coordinates as [number, number][][][])
-          : geom.type === 'Polygon'
-            ? [geom.coordinates as [number, number][][]]
-            : [];
+        const hasAltSol = Number.isFinite(altMinSol) && altMinSol > -50 && altMinSol < 4500;
+        const hasAltMinToit = Number.isFinite(altMinToit) && altMinToit > -50 && altMinToit < 4500;
+        const hasAltMaxToit = Number.isFinite(altMaxToit) && altMaxToit > -50 && altMaxToit < 4500;
 
-      for (const poly of polys) {
-        const outer = poly[0];
-        if (!outer || outer.length < 4) continue;
-        const flat: number[] = [];
-        let minLon = Infinity;
-        let maxLon = -Infinity;
-        let minLat = Infinity;
-        let maxLat = -Infinity;
-        for (let k = 0; k < outer.length; k++) {
-          const lon = outer[k][0];
-          const lat = outer[k][1];
-          if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
-          const lonU6 = Math.round(lon * 1e6);
-          const latU6 = Math.round(lat * 1e6);
+        let eaveH = Number.isFinite(rawH) && rawH > 0 ? rawH : NaN;
+        if (!Number.isFinite(eaveH) && hasAltMinToit && hasAltSol && altMinToit - altMinSol >= 2.0) {
+          eaveH = altMinToit - altMinSol;
+        }
+        if (!Number.isFinite(eaveH) && Number.isFinite(floors) && floors > 0) {
+          eaveH = floors * 3.1;
+        }
+        if (!Number.isFinite(eaveH) && hasAltMaxToit && hasAltSol && altMaxToit - altMinSol >= 2.5) {
+          eaveH = Math.max(2.5, (altMaxToit - altMinSol) * 0.85);
+        }
+        if (!Number.isFinite(eaveH)) {
+          eaveH = isLight ? 3.0 : 7.5;
+        }
+
+        if (
+          hasAltMaxToit &&
+          hasAltSol &&
+          Number.isFinite(floors) &&
+          floors >= 2 &&
+          eaveH < floors * 2.2
+        ) {
+          const altTotal = altMaxToit - altMinSol;
+          if (altTotal > eaveH + 3.0 && altTotal < 180) {
+            eaveH = Math.max(eaveH, Math.min(floors * 3.1, altTotal * 0.86));
+          }
+        }
+
+        let measuredRise = 0;
+        if (hasAltMaxToit && hasAltMinToit && altMaxToit > altMinToit + 0.3) {
+          measuredRise = altMaxToit - altMinToit;
+        } else if (hasAltMaxToit && hasAltSol && altMaxToit - altMinSol > eaveH + 0.6) {
+          const diff = altMaxToit - altMinSol - eaveH;
+          if (diff <= 14) measuredRise = diff;
+        }
+
+        if (eaveH + measuredRise < 2.5) continue;
+
+        const geom = f.geometry;
+        if (!geom) continue;
+        const polys: [number, number][][][] =
+          geom.type === 'MultiPolygon'
+            ? (geom.coordinates as [number, number][][][])
+            : geom.type === 'Polygon'
+              ? [geom.coordinates as [number, number][][]]
+              : [];
+
+        for (const poly of polys) {
+          const outer = poly[0];
+          if (!outer || outer.length < 4) continue;
+          const flat: number[] = [];
+          let minLon = Infinity;
+          let maxLon = -Infinity;
+          let minLat = Infinity;
+          let maxLat = -Infinity;
+          for (let k = 0; k < outer.length; k++) {
+            const lon = outer[k][0];
+            const lat = outer[k][1];
+            if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+            const lonU6 = Math.round(lon * 1e6);
+            const latU6 = Math.round(lat * 1e6);
+            if (
+              flat.length >= 2 &&
+              flat[flat.length - 2] === lonU6 &&
+              flat[flat.length - 1] === latU6
+            ) {
+              continue;
+            }
+            flat.push(lonU6, latU6);
+            if (lon < minLon) minLon = lon;
+            if (lon > maxLon) maxLon = lon;
+            if (lat < minLat) minLat = lat;
+            if (lat > maxLat) maxLat = lat;
+          }
+          if (flat.length < 6) continue;
+          if (flat[0] !== flat[flat.length - 2] || flat[1] !== flat[flat.length - 1]) {
+            flat.push(flat[0], flat[1]);
+          }
+          if (flat.length < 8) continue;
+
+          const cLon = (minLon + maxLon) * 0.5;
+          const cLat = (minLat + maxLat) * 0.5;
+          const owner = lonLatToTile(cLon, cLat, BUILDING_TILE_ZOOM);
           if (
-            flat.length >= 2 &&
-            flat[flat.length - 2] === lonU6 &&
-            flat[flat.length - 1] === latU6
+            owner.x < z15MinX ||
+            owner.x > z15MaxX ||
+            owner.y < z15MinY ||
+            owner.y > z15MaxY
           ) {
             continue;
           }
-          flat.push(lonU6, latU6);
-          if (lon < minLon) minLon = lon;
-          if (lon > maxLon) maxLon = lon;
-          if (lat < minLat) minLat = lat;
-          if (lat > maxLat) maxLat = lat;
+
+          const spanX = (maxLon - minLon) * mPerLon;
+          const spanY = (maxLat - minLat) * METERS_PER_DEG_LAT;
+          if (spanX < 1.5 && spanY < 1.5) continue;
+
+          const shortSpan = Math.min(spanX, spanY);
+          const longSpan = Math.max(spanX, spanY);
+          const aspect = shortSpan > 0.5 ? longSpan / shortSpan : 1.0;
+
+          const maxPlausibleRise = Math.min(12.0, Math.max(2.2, shortSpan * 0.62));
+          let roofH = Math.min(measuredRise, maxPlausibleRise);
+          let roofShape = 0;
+
+          const isFlatMaterial =
+            rawRoofCode.startsWith('4') || (usage.includes('industriel') && roofH < 1.3);
+          const isPitchedMaterial =
+            rawRoofCode.startsWith('1') ||
+            rawRoofCode.startsWith('2') ||
+            rawRoofCode.startsWith('3');
+
+          if (!isLight && !isFlatMaterial) {
+            if (
+              nature.includes('eglise') ||
+              nature.includes('église') ||
+              nature.includes('chapelle')
+            ) {
+              roofShape = 2;
+              if (roofH < 2.2) roofH = Math.min(Math.max(2.6, shortSpan * 0.34), 8.0);
+            } else if ((nature.includes('tour') || nature.includes('donjon')) && longSpan < 16) {
+              roofShape = 1;
+              if (roofH < 1.8) roofH = Math.min(Math.max(2.2, shortSpan * 0.45), 7.0);
+            } else if (roofH >= 0.9) {
+              if (eaveH >= 13.0 && (roofMat === 1 || roofMat === 3)) {
+                roofShape = 6;
+              } else if (aspect > 1.35) {
+                roofShape = 2;
+              } else {
+                roofShape = 3;
+              }
+            } else if (!hasAltMaxToit && isPitchedMaterial && shortSpan >= 4.0) {
+              if (eaveH >= 12.0 && (roofMat === 1 || roofMat === 3)) {
+                roofShape = 6;
+                roofH = 2.4;
+              } else if (eaveH < 12.5 && (roofMat === 1 || roofMat === 2)) {
+                roofShape = aspect > 1.35 ? 2 : 3;
+                roofH = Math.min(Math.max(1.4, shortSpan * 0.2), 2.8);
+              }
+            }
+          }
+
+          const totalH = Math.max(2.5, eaveH + (roofShape > 0 ? roofH : measuredRise * 0.35));
+          const simplified = simplifyClosedGeoRing(flat, cLat, 0.35);
+          const entry: CachedGeoBuilding = {
+            h: Math.round(totalH * 10) / 10,
+            r: simplified,
+          };
+          if (roofShape > 0 && roofH >= 0.8) {
+            entry.rs = roofShape;
+            entry.rh = Math.round(roofH * 10) / 10;
+          }
+          if (roofMat > 0) {
+            entry.rm = roofMat;
+          } else if (isLight) {
+            entry.rm = 3;
+          }
+          if (wallCol > 0) {
+            entry.wc = wallCol;
+          } else if (isLight) {
+            entry.wc = 0xd6d1c8;
+          }
+
+          const childKey = `${BUILDING_TILE_ZOOM}_${owner.x}_${owner.y}`;
+          let arr = byZ15[childKey];
+          if (!arr) {
+            arr = [];
+            byZ15[childKey] = arr;
+          }
+          arr.push(entry);
         }
-        if (flat.length < 6) continue;
-        if (flat[0] !== flat[flat.length - 2] || flat[1] !== flat[flat.length - 1]) {
-          flat.push(flat[0], flat[1]);
-        }
-        if (flat.length < 8) continue;
-
-        // Exact centroid ownership at tile.z so neighboring tiles have 0 duplicate buildings
-        const cLon = (minLon + maxLon) * 0.5;
-        const cLat = (minLat + maxLat) * 0.5;
-        const owner = lonLatToTile(cLon, cLat, tile.z);
-        if (owner.x !== tile.x || owner.y !== tile.y) continue;
-
-        const spanX = (maxLon - minLon) * mPerLon;
-        const spanY = (maxLat - minLat) * METERS_PER_DEG_LAT;
-        if (spanX < 1.5 && spanY < 1.5) continue;
-
-        const simplified = simplifyClosedGeoRing(flat, cLat, 0.35);
-        out.push({
-          h: Math.round(h * 10) / 10,
-          r: simplified,
-        });
       }
     }
-  }
 
-  return out;
+    return { byZ15 };
+  })();
+
+  ignParentMemo.set(memoKey, task);
+  try {
+    const result = await task;
+    // Keep parent slice warm for 30s so sibling z=15 requests coalesce with 0 extra WFS calls
+    const timer = setTimeout(() => ignParentMemo.delete(memoKey), 30_000);
+    if (typeof timer === 'object' && 'unref' in timer) timer.unref();
+    return result;
+  } catch (err) {
+    ignParentMemo.delete(memoKey);
+    throw err;
+  }
+}
+
+async function fetchIgnTileBuildings(tile: TileCoord): Promise<CachedGeoBuilding[]> {
+  const z14x = tile.z === 15 ? tile.x >> 1 : tile.x;
+  const z14y = tile.z === 15 ? tile.y >> 1 : tile.y;
+  const parentTile = makeTileCoord(z14x, z14y, TILE_ZOOM);
+  const buckets = await fetchIgnParentZ14(parentTile);
+  if (tile.z === 15) {
+    return buckets.byZ15[tile.key] ?? [];
+  }
+  const all: CachedGeoBuilding[] = [];
+  for (const list of Object.values(buckets.byZ15)) {
+    for (const b of list) all.push(b);
+  }
+  return all;
 }
 
 // -----------------------------------------------------------------------------
@@ -586,6 +792,42 @@ function mvtRingSignedArea(ring: { x: number; y: number }[]): number {
   return s;
 }
 
+const ofmRawMvtMemo = new Map<string, Promise<Uint8Array | null>>();
+
+/**
+ * Shared memoized OpenFreeMap Planet z=14 MVT buffer fetch (eliminates duplicate downloads
+ * between buildingTiles.ts and vegetationTiles.ts on the same parent tile).
+ */
+export async function fetchOpenFreeMapRawMvtZ14(z14x: number, z14y: number): Promise<Uint8Array | null> {
+  const key = `14_${z14x}_${z14y}`;
+  const existing = ofmRawMvtMemo.get(key);
+  if (existing) return existing;
+
+  const task = (async (): Promise<Uint8Array | null> => {
+    const template = await getOpenFreeMapTileTemplate();
+    const url = template
+      .replace('{z}', '14')
+      .replace('{x}', String(z14x))
+      .replace('{y}', String(z14y));
+    const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+    if (res.status === 404 || res.status === 204) return null;
+    if (!res.ok) throw new Error(`OpenFreeMap tile HTTP ${res.status}`);
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return buf.byteLength > 0 ? buf : null;
+  })();
+
+  ofmRawMvtMemo.set(key, task);
+  try {
+    const result = await task;
+    const timer = setTimeout(() => ofmRawMvtMemo.delete(key), 20_000);
+    if (typeof timer === 'object' && 'unref' in timer) timer.unref();
+    return result;
+  } catch (err) {
+    ofmRawMvtMemo.delete(key);
+    throw err;
+  }
+}
+
 const ofmParentMemo = new Map<string, Promise<CachedGeoBuilding[]>>();
 
 async function fetchOpenFreeMapParentZ14(z14x: number, z14y: number): Promise<CachedGeoBuilding[]> {
@@ -594,18 +836,8 @@ async function fetchOpenFreeMapParentZ14(z14x: number, z14y: number): Promise<Ca
   if (inflight) return inflight;
 
   const task = (async () => {
-    const template = await getOpenFreeMapTileTemplate();
-    const url = template
-      .replace('{z}', '14')
-      .replace('{x}', String(z14x))
-      .replace('{y}', String(z14y));
-
-    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
-    if (res.status === 404 || res.status === 204) return [];
-    if (!res.ok) throw new Error(`OpenFreeMap tile HTTP ${res.status}`);
-
-    const buf = new Uint8Array(await res.arrayBuffer());
-    if (buf.byteLength === 0) return [];
+    const buf = await fetchOpenFreeMapRawMvtZ14(z14x, z14y);
+    if (!buf || buf.byteLength === 0) return [];
 
     const vt = new VectorTile(new PbfReader(buf));
     const layer = vt.layers.building;
@@ -665,11 +897,31 @@ async function fetchOpenFreeMapParentZ14(z14x: number, z14y: number): Promise<Ca
           flat.push(flat[0], flat[1]);
         }
         if (flat.length < 8) continue;
-        if ((maxLon - minLon) * 70_000 < 1.5 && (maxLat - minLat) * METERS_PER_DEG_LAT < 1.5) continue;
-
         const cLat = (minLat + maxLat) * 0.5;
+        const mPerLonAtLat = metersPerDegLonAt(cLat);
+        const spanX = (maxLon - minLon) * mPerLonAtLat;
+        const spanY = (maxLat - minLat) * METERS_PER_DEG_LAT;
+        if (spanX < 1.5 && spanY < 1.5) continue;
+
+        // OpenMapTiles sets untagged buildings to a uniform 5 m default.
+        // Infer realistic footprint-scaled heights + gentle deterministic variation so non-France cities aren't flat pancakes.
+        let finalH = h;
+        if (Math.abs(h - 5.0) < 0.05 && mh <= 0.1) {
+          const approxArea = spanX * spanY * 0.72;
+          const seed = Math.abs(Math.sin(minLon * 12731.7 + minLat * 31177.3) * 43758.5453) % 1;
+          if (approxArea < 45) {
+            finalH = 3.4 + seed * 1.4; // garage / shed / annex
+          } else if (approxArea < 160) {
+            finalH = 6.2 + seed * 2.4; // townhouse / detached house
+          } else if (approxArea < 450) {
+            finalH = 8.8 + seed * 3.6; // small urban block
+          } else {
+            finalH = 11.5 + seed * 4.5; // larger urban / commercial building
+          }
+        }
+
         const b: CachedGeoBuilding = {
-          h: Math.round(h * 10) / 10,
+          h: Math.round(finalH * 10) / 10,
           r: simplifyClosedGeoRing(flat, cLat, 0.35),
         };
         if (mh > 0.1) b.mh = mh;
@@ -771,54 +1023,9 @@ function toCachedGeoBuilding(b: LocalWorkingBuilding): CachedGeoBuilding {
   return out;
 }
 
-async function fetchS3dbOverpassForBbox(bbox: CityBbox): Promise<OverpassResponse | null> {
-  const bboxStr = `${bbox.south.toFixed(6)},${bbox.west.toFixed(6)},${bbox.north.toFixed(6)},${bbox.east.toFixed(6)}`;
-  const query = `[out:json][timeout:5];
-(
-  way["building:part"]["building:part"!="no"](${bboxStr});
-  way["building"]["roof:shape"]["roof:shape"!="flat"](${bboxStr});
-  way["building"]["roof:height"](${bboxStr});
-  way["building"]["height"](${bboxStr});
-  way["building"]["roof:material"](${bboxStr});
-  way["building"]["roof:colour"](${bboxStr});
-  way["building"]["building:colour"](${bboxStr});
-);
-out body;
->;
-out skel qt;`;
-
-  try {
-    return await queryOverpass(query, { timeoutMs: 3500, maxEndpoints: 2 });
-  } catch (err) {
-    console.warn(`[BuildingsTile] OSM S3DB enrichment skipped:`, err instanceof Error ? err.message : err);
-    return null;
-  }
-}
-
-// Short in-memory negative cache so transient Overpass S3DB timeouts are NOT persisted for 2h to cache
-const s3dbNegativeUntil = new Map<string, number>();
-
 async function getCachedParentS3db(z14Tile: TileCoord): Promise<OverpassResponse | null> {
-  const key = `${S3DB_TILE_VERSION}/${z14Tile.key}`;
-  const negUntil = s3dbNegativeUntil.get(key) ?? 0;
-  if (negUntil > Date.now()) return null;
-
-  try {
-    const res = await loadOrBuildCachedTile<{ ok: true; osm: OverpassResponse }>(key, async () => {
-      const osm = await fetchS3dbOverpassForBbox(z14Tile.bbox);
-      if (osm === null) {
-        s3dbNegativeUntil.set(key, Date.now() + 60_000);
-        throw new Error('S3DB_UNAVAILABLE');
-      }
-      return {
-        data: { ok: true as const, osm },
-        ttlSeconds: TTL_FULL_SECONDS,
-      };
-    });
-    return res.value.osm;
-  } catch {
-    return null;
-  }
+  const includeWoods = !isInFranceCoverage(z14Tile.centerLat, z14Tile.centerLon);
+  return getCombinedZ14OverpassEnrichment(z14Tile, includeWoods);
 }
 
 function enrichTileWithOsmS3dbPayload(
@@ -861,6 +1068,7 @@ function enrichTileWithOsmS3dbPayload(
     }
     const tags = el.tags;
     const isPart = Boolean(tags['building:part'] && tags['building:part'] !== 'no');
+    if (!isPart && (!tags.building || tags.building === 'no')) continue;
 
     const localRing: [number, number][] = [];
     const geoRing: number[] = [];
@@ -1064,7 +1272,7 @@ function enrichTileWithOsmS3dbPayload(
     const wantsGeometryUpgrade =
       (ob.rs ?? 0) > 0 ||
       (ob.mh ?? 0) > 0.2 ||
-      (ob.hasExplicitHeight && (bestIdx < 0 || ob.h > baseWorking[bestIdx].h * 1.18 + 2.5));
+      (ob.hasExplicitHeight && (bestIdx < 0 || ob.h > baseWorking[bestIdx].h * 1.08 + 1.5));
 
     if (bestIdx >= 0) {
       const base = baseUpgraded[bestIdx];
@@ -1082,6 +1290,9 @@ function enrichTileWithOsmS3dbPayload(
           ...ob,
           h: Math.round(finalH * 10) / 10,
           rh: Math.round(finalRoofH * 10) / 10,
+          rm: ob.rm || base.rm,
+          rc: ob.rc || base.rc,
+          wc: ob.wc || base.wc,
           osm: 1,
         };
         baseGeometryUpgraded[bestIdx] = 1;
@@ -1119,8 +1330,9 @@ async function buildBuildingTile(
   let source: 'ign' | 'openfreemap' = 'openfreemap';
   let baseSucceeded = false;
 
+  const inFrance = isInFranceCoverage(tile.centerLat, tile.centerLon);
   const basePromise = (async () => {
-    if (isInFranceCoverage(tile.centerLat, tile.centerLon)) {
+    if (inFrance) {
       try {
         const ign = await fetchIgnTileBuildings(tile);
         if (ign.length > 0) {
@@ -1153,12 +1365,16 @@ async function buildBuildingTile(
   }
 
   const { buildings, enriched } = enrichTileWithOsmS3dbPayload(tile, base, osm);
-  const ttlSeconds = buildings.length > 0 && enriched ? TTL_FULL_SECONDS : TTL_PARTIAL_SECONDS;
+  // Never pin a degraded France OpenFreeMap fallback for 7 days (triggers X-Tile-Partial: 1 + short TTL)
+  const resolvedSource = source as 'ign' | 'openfreemap';
+  const degradedFranceFallback = inFrance && resolvedSource !== 'ign' && buildings.length > 0;
+  const fullyEnriched = enriched && !degradedFranceFallback;
+  const ttlSeconds = buildings.length > 0 && fullyEnriched ? TTL_FULL_SECONDS : TTL_PARTIAL_SECONDS;
 
   return {
     data: {
       source,
-      s3db: enriched,
+      s3db: fullyEnriched,
       buildings,
     },
     ttlSeconds,

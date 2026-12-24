@@ -13,6 +13,29 @@ import { evaluateOpeningHours, type OpenStatus } from './openingHours.js';
 import type { RawWood, ShadowEngine } from './shadows.js';
 import { getSunPosition } from './sun.js';
 
+const EVENT_LOOP_SLICE_MS = 8;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+// Serialize CPU-bound route searches so concurrent /api/routes requests don't stack
+// 8x synchronous slices and starve /api/config, /api/buildings or /api/geocode.
+let routeComputeTail: Promise<void> = Promise.resolve();
+async function withRouteComputeSlot<T>(task: () => Promise<T>): Promise<T> {
+  const prev = routeComputeTail;
+  let release!: () => void;
+  routeComputeTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await task();
+  } finally {
+    release();
+  }
+}
+
 export interface RawWay {
   id: number;
   hw: string;
@@ -684,7 +707,7 @@ export class WalkRouter {
     };
   }
 
-  private evaluateEdgeSun(
+  private async evaluateEdgeSun(
     startNode: CoreNode,
     radius: number,
     sun: SunPosition,
@@ -726,7 +749,12 @@ export class WalkRouter {
     const sx = bucketX * 150;
     const sy = bucketY * 150;
 
+    let lastYield = performance.now();
     for (let i = 0; i < this.edges.length; i++) {
+      if ((i & 255) === 0 && performance.now() - lastYield >= EVENT_LOOP_SLICE_MS) {
+        await yieldToEventLoop();
+        lastYield = performance.now();
+      }
       const e = this.edges[i];
       const d2 = (e.midX - sx) * (e.midX - sx) + (e.midY - sy) * (e.midY - sy);
       if (d2 > r2) continue;
@@ -849,7 +877,7 @@ export class WalkRouter {
     }
   }
 
-  private rescoreWithTemporalSun<T extends ScoredLoop>(
+  private async rescoreWithTemporalSun<T extends ScoredLoop>(
     candidates: T[],
     startDate: Date,
     month1to12: number,
@@ -860,7 +888,7 @@ export class WalkRouter {
     isLoopMode: boolean,
     activeStopType: Exclude<StopCategory, 'none'> | null,
     baseDirectLen = 0
-  ): T[] {
+  ): Promise<T[]> {
     if (!hasDirectSun || candidates.length === 0) return candidates;
     const sunByBucket = new Map<number, SunPosition>();
     const edgeBucketMemo = new Map<string, { ratio: number; bits: Uint8Array; sides: Uint8Array }>();
@@ -880,7 +908,13 @@ export class WalkRouter {
     const isRain = weather.skyCondition === 'rain';
     const isColdWindy = weather.wind >= 22 && weather.feelsLike < 14;
 
-    return candidates.map((cand) => {
+    const rescored: T[] = [];
+    let lastYield = performance.now();
+    for (const cand of candidates) {
+      if (performance.now() - lastYield >= EVENT_LOOP_SLICE_MS) {
+        await yieldToEventLoop();
+        lastYield = performance.now();
+      }
       let cumDist = 0;
       let sunLen = 0;
       let nonGreenSunLen = 0;
@@ -983,15 +1017,16 @@ export class WalkRouter {
           cand.busyRatio * 1.8;
       }
 
-      return {
+      rescored.push({
         ...cand,
         avgSun,
         sunPct,
         sunOutsideGreenPct,
         segments,
         totalScore,
-      };
-    });
+      });
+    }
+    return rescored;
   }
 
   private dijkstra(
@@ -1060,7 +1095,7 @@ export class WalkRouter {
     return { edgeSeq, nodeSeq, cost: dist[dst] };
   }
 
-  generateLoops(params: {
+  async generateLoops(params: {
     startLon: number;
     startLat: number;
     durationMin?: number;
@@ -1071,7 +1106,7 @@ export class WalkRouter {
     preference?: SunPreference;
     startDate?: Date;
     timeZone?: string;
-  }): {
+  }): Promise<{
     error?: string;
     elapsedMs: number;
     start: { lon: number; lat: number };
@@ -1080,7 +1115,8 @@ export class WalkRouter {
     validCount: number;
     effectivePreference: 'sun' | 'shade';
     loops: RouteLoop[];
-  } {
+  }> {
+    return withRouteComputeSlot(async () => {
     const t0 = performance.now();
     const {
       startLon,
@@ -1129,7 +1165,7 @@ export class WalkRouter {
     const targetDist = Math.max(700, Math.min(5200, durationMin * 60 * WALK_SPEED_MPS));
     const searchRadius = Math.min(2500, Math.max(950, targetDist * 0.65));
 
-    const { sunRatio, edgeSampleBits, edgeSampleSides } = this.evaluateEdgeSun(
+    const { sunRatio, edgeSampleBits, edgeSampleSides } = await this.evaluateEdgeSun(
       startNode,
       searchRadius,
       sun,
@@ -1379,12 +1415,21 @@ export class WalkRouter {
     }
     pairAttempts.sort((x, y) => y.priority - x.priority);
 
+    let lastLoopYield = performance.now();
     for (const { A, B } of pairAttempts.slice(0, 22)) {
+      if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
+        await yieldToEventLoop();
+        lastLoopYield = performance.now();
+      }
       const loop = this.buildTriangleLoop(startIdx, A.nodeIdx, B.nodeIdx, edgeCost);
       if (loop) rawCandidates.push(loop);
     }
 
     for (const A of topAnchors.slice(0, 12)) {
+      if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
+        await yieldToEventLoop();
+        lastLoopYield = performance.now();
+      }
       if (A.dist * 2.4 < targetDist * 0.65 || A.dist * 2.1 > targetDist * 1.35) continue;
       const loop = this.buildOvalLoop(startIdx, A.nodeIdx, edgeCost);
       if (loop) rawCandidates.push(loop);
@@ -1418,6 +1463,10 @@ export class WalkRouter {
       }
 
       for (const A of scenicAnchors.slice(0, 3)) {
+        if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
+          await yieldToEventLoop();
+          lastLoopYield = performance.now();
+        }
         if (A.dist * 2.5 >= targetDist * 0.55 && A.dist * 1.9 <= targetDist * 1.38) {
           const loop = this.buildOvalLoop(startIdx, A.nodeIdx, natureEdgeCost);
           if (loop) rawCandidates.push(loop);
@@ -1447,6 +1496,10 @@ export class WalkRouter {
       }
       naturePairs.sort((x, y) => y.priority - x.priority);
       for (const { A, B } of naturePairs.slice(0, 3)) {
+        if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
+          await yieldToEventLoop();
+          lastLoopYield = performance.now();
+        }
         const loop = this.buildTriangleLoop(startIdx, A.nodeIdx, B.nodeIdx, natureEdgeCost);
         if (loop) rawCandidates.push(loop);
       }
@@ -1482,6 +1535,10 @@ export class WalkRouter {
       let sunAttempts = 0;
       for (const A of sunSortedAnchors) {
         if (sunAttempts >= 2) break;
+        if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
+          await yieldToEventLoop();
+          lastLoopYield = performance.now();
+        }
         if (A.dist * 2.4 < targetDist * 0.65 || A.dist * 2.1 > targetDist * 1.35) continue;
         const loop = this.buildOvalLoop(startIdx, A.nodeIdx, sunBoostCost);
         if (loop) {
@@ -1490,6 +1547,10 @@ export class WalkRouter {
         }
       }
       if (sunSortedAnchors.length >= 2) {
+        if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
+          await yieldToEventLoop();
+          lastLoopYield = performance.now();
+        }
         for (let j = 1; j < sunSortedAnchors.length; j++) {
           const A = sunSortedAnchors[0];
           const B = sunSortedAnchors[j];
@@ -1513,6 +1574,10 @@ export class WalkRouter {
 
     const scoredLoops: ScoredLoop[] = [];
     for (const cand of rawCandidates) {
+      if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
+        await yieldToEventLoop();
+        lastLoopYield = performance.now();
+      }
       const ev = this.evaluateCandidateLoop(
         cand,
         startIdx,
@@ -1555,7 +1620,7 @@ export class WalkRouter {
         if (waterTop[0]) addToPool(waterTop[0]);
       }
 
-      const topReEval = this.rescoreWithTemporalSun(
+      const topReEval = await this.rescoreWithTemporalSun(
         reEvalPool.slice(0, 19),
         startDate,
         month1to12,
@@ -1673,6 +1738,7 @@ export class WalkRouter {
       effectivePreference,
       loops: formattedLoops,
     };
+    });
   }
 
   private markCorridorPenalty(nodeSeq: number[], startIdx: number, keepCleanNodes: Set<number>): Float32Array {
@@ -2072,7 +2138,7 @@ export class WalkRouter {
    * 2. Direct / fast (balanced shortest path for comparison)
    * 3. Alternative sunny/cool route (or routed via a stop along the corridor A -> B)
    */
-  generatePointToPoint(params: {
+  async generatePointToPoint(params: {
     startLon: number;
     startLat: number;
     endLon: number;
@@ -2084,7 +2150,7 @@ export class WalkRouter {
     preference?: SunPreference;
     startDate?: Date;
     timeZone?: string;
-  }): {
+  }): Promise<{
     error?: string;
     elapsedMs: number;
     start: { lon: number; lat: number };
@@ -2094,7 +2160,8 @@ export class WalkRouter {
     validCount: number;
     effectivePreference: 'sun' | 'shade';
     loops: RouteLoop[];
-  } {
+  }> {
+    return withRouteComputeSlot(async () => {
     const t0 = performance.now();
     const {
       startLon,
@@ -2169,13 +2236,14 @@ export class WalkRouter {
       lat: (startNode.lat + endNode.lat) * 0.5,
     };
     const searchRadius = Math.min(2800, Math.max(950, straightDist * 0.85 + 450));
-    const { sunRatio, edgeSampleBits, edgeSampleSides } = this.evaluateEdgeSun(
+    const { sunRatio, edgeSampleBits, edgeSampleSides } = await this.evaluateEdgeSun(
       midNode,
       searchRadius,
       sun,
       hasDirectSun,
       month1to12
     );
+    await yieldToEventLoop();
 
     const buildCostArray = (sunW: number, calmW: number, busyMult: number): Float64Array => {
       const effSunW = hasDirectSun ? sunW * sunScale : 0;
@@ -2503,7 +2571,7 @@ export class WalkRouter {
 
     let rankedEvaluated = evaluated;
     if (hasDirectSun && evaluated.length > 0) {
-      rankedEvaluated = this.rescoreWithTemporalSun(
+      rankedEvaluated = await this.rescoreWithTemporalSun(
         evaluated,
         startDate,
         month1to12,
@@ -2627,6 +2695,7 @@ export class WalkRouter {
       effectivePreference,
       loops: formatted,
     };
+    });
   }
 }
 

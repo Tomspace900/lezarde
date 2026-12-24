@@ -1,15 +1,19 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzip, gzip } from 'node:zlib';
 import { getCache, waitUntil } from '@vercel/functions';
+
+const gzipAsync = promisify(gzip);
+const gunzipAsync = promisify(gunzip);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOCAL_CACHE_DIR = path.join(__dirname, '..', 'data', 'tile-cache');
 
 const IS_VERCEL = Boolean(process.env.VERCEL);
 
-const MEMORY_CACHE_MAX = 36;
+const MEMORY_CACHE_MAX = 240;
 const RUNTIME_CACHE_MAX_BYTES = 1_600_000; // stay safely under Vercel Runtime Cache 2 MB item limit
 
 interface MemoryEntry<T> {
@@ -72,7 +76,7 @@ async function readPersistent<T>(key: string): Promise<T | null> {
     try {
       const b64 = (await runtimeCache.get(key)) as string | null;
       if (typeof b64 === 'string' && b64.length > 0) {
-        const json = gunzipSync(Buffer.from(b64, 'base64')).toString('utf8');
+        const json = (await gunzipAsync(Buffer.from(b64, 'base64'))).toString('utf8');
         const parsed = JSON.parse(json) as StoredEnvelope<T>;
         if (parsed && parsed.data !== undefined && now - parsed.cachedAt < parsed.ttlSeconds * 1000) {
           return parsed.data;
@@ -88,7 +92,7 @@ async function readPersistent<T>(key: string): Promise<T | null> {
     try {
       const file = safeFilePath(key);
       const compressed = await fs.readFile(file);
-      const parsed = JSON.parse(gunzipSync(compressed).toString('utf8')) as StoredEnvelope<T>;
+      const parsed = JSON.parse((await gunzipAsync(compressed)).toString('utf8')) as StoredEnvelope<T>;
       if (parsed && parsed.data !== undefined && now - parsed.cachedAt < parsed.ttlSeconds * 1000) {
         return parsed.data;
       }
@@ -106,7 +110,7 @@ async function writePersistent<T>(key: string, data: T, ttlSeconds: number): Pro
     ttlSeconds,
     data,
   };
-  const compressed = gzipSync(Buffer.from(JSON.stringify(envelope), 'utf8'), { level: 6 });
+  const compressed = await gzipAsync(Buffer.from(JSON.stringify(envelope), 'utf8'), { level: 4 });
 
   const tasks: Promise<unknown>[] = [];
 
@@ -140,12 +144,10 @@ async function writePersistent<T>(key: string, data: T, ttlSeconds: number): Pro
 
   const all = Promise.all(tasks);
   if (IS_VERCEL) {
-    // Keep function alive until persistent cache write completes, while also racing a short
-    // await so back-to-back requests (e.g. /api/buildings + /api/routes) see the cached tile immediately.
+    // Non-blocking background persistence: L1 memory is already warm for immediate sibling hits
     waitUntil(all);
-    await Promise.race([all, new Promise((r) => setTimeout(r, 350))]);
   } else {
-    await all;
+    void all;
   }
 }
 

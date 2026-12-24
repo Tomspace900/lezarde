@@ -1,12 +1,20 @@
 import { inflateSync } from 'node:zlib';
-import type { CityBbox, DatasetMeta } from '../shared/types.js';
+import type { CityBbox, DatasetMeta, TileElevationGrid } from '../shared/types.js';
 import { loadOrBuildCachedTile } from './tileCache.js';
-import { clampLat, getTilesForBbox, TILE_ZOOM, type TileCoord } from './tiles.js';
+import {
+  clampLat,
+  getTilesForBbox,
+  makeTileCoord,
+  METERS_PER_DEG_LAT,
+  metersPerDegLonAt,
+  TILE_ZOOM,
+  type TileCoord,
+} from './tiles.js';
 
 const DEM_TILE_VERSION = 'dem-v1';
 const GRID_SIZE = 128;
 const TTL_DEM_SECONDS = 30 * 24 * 3600;
-const TTL_FALLBACK_SECONDS = 3600;
+const TTL_FALLBACK_SECONDS = 60;
 
 interface CachedElevationTile {
   gridSize: number;
@@ -14,6 +22,8 @@ interface CachedElevationTile {
   b64: string;
   minM: number;
   maxM: number;
+  /** Upstream DEM failed: flat 0 m placeholder, never to be shown as real ground */
+  degraded?: boolean;
 }
 
 interface DecodedDemTile {
@@ -211,11 +221,25 @@ async function fetchTerrariumTile(tile: TileCoord): Promise<{ data: CachedElevat
     };
   } catch (err) {
     console.warn(`[ElevationTile] ${tile.key} fallback to 0m:`, err instanceof Error ? err.message : err);
-    return { data: encodeFlatDemTile(), ttlSeconds: TTL_FALLBACK_SECONDS };
+    return {
+      data: { ...encodeFlatDemTile(), degraded: true },
+      ttlSeconds: TTL_FALLBACK_SECONDS,
+    };
   }
 }
 
-function decodeCachedDem(cached: CachedElevationTile): DecodedDemTile {
+const decodedDemCache = new Map<string, DecodedDemTile>();
+const DECODED_DEM_CACHE_MAX = 64;
+
+function decodeCachedDem(cached: CachedElevationTile, cacheKey?: string): DecodedDemTile {
+  if (cacheKey) {
+    const hit = decodedDemCache.get(cacheKey);
+    if (hit) {
+      decodedDemCache.delete(cacheKey);
+      decodedDemCache.set(cacheKey, hit);
+      return hit;
+    }
+  }
   const gs = cached.gridSize || GRID_SIZE;
   const raw = Buffer.from(cached.b64, 'base64');
   const count = gs * gs;
@@ -223,12 +247,20 @@ function decodeCachedDem(cached: CachedElevationTile): DecodedDemTile {
   for (let i = 0; i < count && i * 2 + 1 < raw.length; i++) {
     elevM[i] = raw.readInt16LE(i * 2) / 10;
   }
-  return {
+  const decoded: DecodedDemTile = {
     gridSize: gs,
     elevM,
     minM: cached.minM,
     maxM: cached.maxM,
   };
+  if (cacheKey) {
+    if (decodedDemCache.size >= DECODED_DEM_CACHE_MAX) {
+      const oldest = decodedDemCache.keys().next().value;
+      if (oldest !== undefined) decodedDemCache.delete(oldest);
+    }
+    decodedDemCache.set(cacheKey, decoded);
+  }
+  return decoded;
 }
 
 export class ElevationGrid {
@@ -313,14 +345,17 @@ export async function loadElevationForBbox(
         tileKey: t.key,
         decoded: decodeCachedDem(res.value),
         hit: res.hit,
+        degraded: res.value.degraded === true,
       }));
     })
   );
 
+  // Mixing real elevations with a 0 m placeholder would fake a cliff: fall back to a flat area
+  const anyDegraded = loaded.some((item) => item.degraded);
   const map = new Map<string, DecodedDemTile>();
   let hits = 0;
   for (const item of loaded) {
-    map.set(item.tileKey, item.decoded);
+    if (!anyDegraded) map.set(item.tileKey, item.decoded);
     if (item.hit) hits++;
   }
   const cacheStatus: 'HIT' | 'PARTIAL' | 'MISS' =
@@ -338,4 +373,80 @@ export async function loadElevationForBbox(
     grid: new ElevationGrid(map, gridMeta, TILE_ZOOM),
     cacheStatus,
   };
+}
+
+/**
+ * Samples a compact N×N elevation grid for a single z=15 tile by reading its cached
+ * parent z=14 Terrarium DEM tile (zero duplicate DEM fetches across the 4 child tiles).
+ */
+export async function loadTileElevationGrid(
+  tile: TileCoord,
+  gridSize = 33
+): Promise<TileElevationGrid | undefined> {
+  const z14x = tile.z === 15 ? tile.x >> 1 : tile.x;
+  const z14y = tile.z === 15 ? tile.y >> 1 : tile.y;
+  const parentTile = makeTileCoord(z14x, z14y, TILE_ZOOM);
+  const key = `${DEM_TILE_VERSION}/${parentTile.key}`;
+
+  try {
+    const res = await loadOrBuildCachedTile(key, () => fetchTerrariumTile(parentTile));
+    // No grid (rather than a fake 0 m one) lets the tile be flagged partial and retried
+    if (res.value.degraded) return undefined;
+    const dem = decodeCachedDem(res.value, key);
+    const parentHasRelief = dem.maxM - dem.minM > 3.0;
+
+    const mPerLon = metersPerDegLonAt(tile.centerLat);
+    const minX = Math.round(((tile.bbox.west - tile.centerLon) * mPerLon) * 10) / 10;
+    const maxX = Math.round(((tile.bbox.east - tile.centerLon) * mPerLon) * 10) / 10;
+    const minY = Math.round(((tile.bbox.south - tile.centerLat) * METERS_PER_DEG_LAT) * 10) / 10;
+    const maxY = Math.round(((tile.bbox.north - tile.centerLat) * METERS_PER_DEG_LAT) * 10) / 10;
+
+    // Quadrant offset inside the parent z=14 tile (each z=15 tile is half of a z=14 tile)
+    const subX = tile.z === 15 ? (tile.x & 1) * 0.5 : 0;
+    const subY = tile.z === 15 ? (tile.y & 1) * 0.5 : 0;
+    const subSpan = tile.z === 15 ? 0.5 : 1.0;
+
+    const gs = dem.gridSize;
+    const d = dem.elevM;
+    const elevM: number[] = new Array(gridSize * gridSize);
+    let sumElev = 0;
+
+    for (let ry = 0; ry < gridSize; ry++) {
+      const fy = subY + (ry / (gridSize - 1)) * subSpan;
+      const gy = Math.max(0, Math.min(gs - 1, fy * gs - 0.5));
+      const y0 = Math.floor(gy);
+      const y1 = Math.min(gs - 1, y0 + 1);
+      const wy = gy - y0;
+
+      for (let rx = 0; rx < gridSize; rx++) {
+        const fx = subX + (rx / (gridSize - 1)) * subSpan;
+        const gx = Math.max(0, Math.min(gs - 1, fx * gs - 0.5));
+        const x0 = Math.floor(gx);
+        const x1 = Math.min(gs - 1, x0 + 1);
+        const wx = gx - x0;
+
+        const e00 = d[y0 * gs + x0];
+        const e10 = d[y0 * gs + x1];
+        const e01 = d[y1 * gs + x0];
+        const e11 = d[y1 * gs + x1];
+        const top = e00 + (e10 - e00) * wx;
+        const bot = e01 + (e11 - e01) * wx;
+        const val = Math.round((top + (bot - top) * wy) * 10) / 10;
+        elevM[ry * gridSize + rx] = val;
+        sumElev += val;
+      }
+    }
+
+    const baseElevM = Math.round((sumElev / elevM.length) * 10) / 10;
+    return {
+      size: gridSize,
+      bounds: [minX, minY, maxX, maxY],
+      elevM,
+      baseElevM,
+      hasRelief: parentHasRelief,
+    };
+  } catch (err) {
+    console.warn(`[ElevationTile] z=15 grid failed for ${tile.key}:`, err instanceof Error ? err.message : err);
+    return undefined;
+  }
 }

@@ -14,7 +14,7 @@ import {
   loadBuildingsForPoint,
   loadSingleBuildingTile,
 } from './buildingTiles.js';
-import { loadElevationForBbox } from './elevationTiles.js';
+import { loadElevationForBbox, loadTileElevationGrid } from './elevationTiles.js';
 import { geocodeWorldwide, reverseGeocodeWorldwide } from './geocode.js';
 import { loadNetworkForBbox } from './networkTiles.js';
 import { WalkRouter } from './router.js';
@@ -25,8 +25,10 @@ import {
   bboxAroundTwoPoints,
   distanceMeters,
   getTilesForBbox,
+  makeTileCoord,
   TILE_ZOOM,
 } from './tiles.js';
+import { loadVegetationForZ15Tile } from './vegetationTiles.js';
 import { getLocalWeather, getWeatherAndTimezoneForTime } from './weather.js';
 
 const VALID_STOPS = new Set<StopCategory>(['none', 'cafe', 'restaurant', 'bakery', 'bar', 'park']);
@@ -38,6 +40,43 @@ const FALLBACK_LABEL = process.env.DEFAULT_START_LABEL ?? 'Bordeaux, France';
 
 const SERVER_ROUTE_CACHE_MAX = 100;
 const SERVER_ROUTE_CACHE_TTL_MS = 15 * 60 * 1000;
+
+const BUILDING_WIRE_CACHE_MAX = 96;
+const BUILDING_WIRE_PARTIAL_TTL_MS = 60_000;
+
+interface CachedBuildingWireEntry {
+  body: string;
+  complete: boolean;
+  expiresAt: number;
+}
+
+const buildingWireCache = new Map<string, CachedBuildingWireEntry>();
+
+function getCachedBuildingWire(key: string, now: number): CachedBuildingWireEntry | null {
+  const entry = buildingWireCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= now) {
+    buildingWireCache.delete(key);
+    return null;
+  }
+  buildingWireCache.delete(key);
+  buildingWireCache.set(key, entry);
+  return entry;
+}
+
+function setCachedBuildingWire(key: string, body: string, complete: boolean, now: number): void {
+  if (buildingWireCache.has(key)) {
+    buildingWireCache.delete(key);
+  } else if (buildingWireCache.size >= BUILDING_WIRE_CACHE_MAX) {
+    const oldest = buildingWireCache.keys().next().value;
+    if (oldest !== undefined) buildingWireCache.delete(oldest);
+  }
+  buildingWireCache.set(key, {
+    body,
+    complete,
+    expiresAt: complete ? Infinity : now + BUILDING_WIRE_PARTIAL_TTL_MS,
+  });
+}
 
 interface CachedRouteEntry {
   body: string;
@@ -418,8 +457,35 @@ export async function handleBuildingsRequest(request: Request): Promise<Response
       return jsonResponse({ error: 'Coordonnées de tuile bâtiments invalides' }, 400);
     }
 
+    const vParam = url.searchParams.get('v') ?? '';
+    const wireKey = `${z}_${x}_${y}_${vParam}`;
+    const now = Date.now();
+    const wireHit = getCachedBuildingWire(wireKey, now);
+    if (wireHit !== null) {
+      return new Response(wireHit.body, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': wireHit.complete
+            ? 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=2592000'
+            : 'public, max-age=300, s-maxage=1800, stale-while-revalidate=3600',
+          'Vercel-CDN-Cache-Control': wireHit.complete
+            ? 'public, s-maxage=604800, stale-while-revalidate=2592000'
+            : 'public, s-maxage=1800, stale-while-revalidate=3600',
+          'X-Tile-Cache': 'HIT',
+          ...(wireHit.complete ? { 'X-Tile-Complete': '1' } : { 'X-Tile-Partial': '1' }),
+        },
+      });
+    }
+
     try {
-      const { tile, meta, buildings, s3db, cacheStatus } = await loadSingleBuildingTile(z, x, y);
+      const tileCoord = makeTileCoord(x, y, z);
+      const [bldgRes, vegRes, elevGrid] = await Promise.all([
+        loadSingleBuildingTile(z, x, y),
+        loadVegetationForZ15Tile(tileCoord),
+        loadTileElevationGrid(tileCoord, 33),
+      ]);
+      const { tile, meta, buildings, s3db, cacheStatus } = bldgRes;
       const compact = compactBuildingsList(buildings);
       const payload: BuildingsTilePack = {
         schemaVersion: 2,
@@ -435,17 +501,32 @@ export async function handleBuildingsRequest(request: Request): Promise<Response
         },
         count: compact.length,
         buildings: compact,
+        ...(vegRes.canopies.length > 0 ? { canopies: vegRes.canopies } : {}),
+        ...(vegRes.trees.length > 0 ? { trees: vegRes.trees } : {}),
+        ...(elevGrid ? { elevation: elevGrid } : {}),
         tileCache: cacheStatus,
       };
-      const isComplete = compact.length > 0 && s3db;
-      return jsonResponse(payload, 200, {
-        'Cache-Control': isComplete
-          ? 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=2592000'
-          : 'public, max-age=300, s-maxage=1800, stale-while-revalidate=3600',
-        'Vercel-CDN-Cache-Control': isComplete
-          ? 'public, s-maxage=604800, stale-while-revalidate=2592000'
-          : 'public, s-maxage=1800, stale-while-revalidate=3600',
-        'X-Tile-Cache': cacheStatus,
+      // Only pin a tile for days when every source answered (buildings, OSM, vegetation and DEM)
+      const isComplete =
+        (compact.length > 0 || vegRes.canopies.length > 0) &&
+        s3db &&
+        vegRes.complete &&
+        elevGrid !== undefined;
+      const body = JSON.stringify(payload);
+      setCachedBuildingWire(wireKey, body, isComplete, now);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': isComplete
+            ? 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=2592000'
+            : 'public, max-age=300, s-maxage=1800, stale-while-revalidate=3600',
+          'Vercel-CDN-Cache-Control': isComplete
+            ? 'public, s-maxage=604800, stale-while-revalidate=2592000'
+            : 'public, s-maxage=1800, stale-while-revalidate=3600',
+          'X-Tile-Cache': cacheStatus,
+          ...(isComplete ? { 'X-Tile-Complete': '1' } : { 'X-Tile-Partial': '1' }),
+        },
       });
     } catch (err) {
       console.error('[API /api/buildings tile]', err);
@@ -629,7 +710,7 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
 
     const result =
       mode === 'point-to-point'
-        ? routerRes.router.generatePointToPoint({
+        ? await routerRes.router.generatePointToPoint({
             startLon: lon,
             startLat: lat,
             endLon,
@@ -642,7 +723,7 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
             startDate: date,
             timeZone: timezone,
           })
-        : routerRes.router.generateLoops({
+        : await routerRes.router.generateLoops({
             startLon: lon,
             startLat: lat,
             durationMin,

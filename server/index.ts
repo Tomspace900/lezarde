@@ -3,6 +3,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
+import { promisify } from 'node:util';
+import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib';
+
+const gzipAsync = promisify(gzip);
+const brotliAsync = promisify(brotliCompress);
 
 import {
   handleBuildingsRequest,
@@ -45,14 +50,77 @@ function toWebRequest(req: http.IncomingMessage, url: URL): Request {
   });
 }
 
-async function writeWebResponse(res: http.ServerResponse, response: Response): Promise<void> {
+const SECURITY_HEADERS: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'X-Frame-Options': 'SAMEORIGIN',
+};
+
+const STATIC_404_EXTS = new Set([
+  '.js',
+  '.mjs',
+  '.css',
+  '.map',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.svg',
+  '.ico',
+  '.json',
+  '.webmanifest',
+  '.woff',
+  '.woff2',
+]);
+
+async function sendCompressed(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  status: number,
+  headersObj: Record<string, string>,
+  body: Buffer
+): Promise<void> {
+  const mergedHeaders = { ...SECURITY_HEADERS, ...headersObj };
+  const ct = (mergedHeaders['content-type'] ?? mergedHeaders['Content-Type'] ?? '').toLowerCase();
+  const compressible =
+    body.byteLength >= 1024 &&
+    (ct.includes('json') ||
+      ct.includes('javascript') ||
+      ct.includes('text/') ||
+      ct.includes('svg') ||
+      ct.includes('manifest'));
+  const acceptEnc = String(req.headers['accept-encoding'] ?? '').toLowerCase();
+
+  if (compressible && acceptEnc.includes('br')) {
+    const out = await brotliAsync(body, {
+      params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+    });
+    res.writeHead(status, { ...mergedHeaders, 'Content-Encoding': 'br', Vary: 'Accept-Encoding' });
+    res.end(out);
+    return;
+  }
+  if (compressible && acceptEnc.includes('gzip')) {
+    const out = await gzipAsync(body, { level: 5 });
+    res.writeHead(status, { ...mergedHeaders, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' });
+    res.end(out);
+    return;
+  }
+
+  res.writeHead(status, mergedHeaders);
+  res.end(body);
+}
+
+async function writeWebResponse(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  response: Response
+): Promise<void> {
   const headersObj: Record<string, string> = {};
   response.headers.forEach((value, key) => {
     headersObj[key] = value;
   });
-  res.writeHead(response.status, headersObj);
   const body = Buffer.from(await response.arrayBuffer());
-  res.end(body);
+  await sendCompressed(req, res, response.status, headersObj, body);
 }
 
 async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<void> {
@@ -84,14 +152,18 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         break;
     }
 
-    await writeWebResponse(res, response);
+    await writeWebResponse(req, res, response);
   } catch (err) {
     console.error('[API Error]', url.pathname, err);
-    await writeWebResponse(res, jsonResponse({ error: 'Erreur interne du serveur' }, 500));
+    await writeWebResponse(req, res, jsonResponse({ error: 'Erreur interne du serveur' }, 500));
   }
 }
 
-async function handleStatic(res: http.ServerResponse, pathname: string): Promise<void> {
+async function handleStatic(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string
+): Promise<void> {
   let decoded: string;
   try {
     decoded = decodeURIComponent(pathname);
@@ -122,18 +194,35 @@ async function handleStatic(res: http.ServerResponse, pathname: string): Promise
     const cacheControl = rel.startsWith('/assets/')
       ? 'public, max-age=31536000, immutable'
       : 'no-cache';
-    res.writeHead(200, {
-      'Content-Type': MIME[ext] ?? 'application/octet-stream',
-      'Cache-Control': cacheControl,
-    });
-    res.end(content);
+    await sendCompressed(
+      req,
+      res,
+      200,
+      {
+        'Content-Type': MIME[ext] ?? 'application/octet-stream',
+        'Cache-Control': cacheControl,
+      },
+      content
+    );
   } catch {
+    // Missing asset or static file must return 404 (never index.html in 200, which breaks PWA/module chunks)
+    const ext = path.extname(rel).toLowerCase();
+    if (rel.startsWith('/assets/') || STATIC_404_EXTS.has(ext)) {
+      res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+      return;
+    }
     try {
       const indexHtml = await fs.readFile(path.join(DIST_DIR, 'index.html'));
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
-      res.end(indexHtml);
+      await sendCompressed(
+        req,
+        res,
+        200,
+        { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' },
+        indexHtml
+      );
     } catch {
-      res.writeHead(404);
+      res.writeHead(404, SECURITY_HEADERS);
       res.end('Build not found — run npm run build');
     }
   }
@@ -170,7 +259,7 @@ function main(): void {
     if (url.pathname.startsWith('/api/')) {
       void handleApi(req, res, url);
     } else {
-      void handleStatic(res, url.pathname);
+      void handleStatic(req, res, url.pathname);
     }
   });
 

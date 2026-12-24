@@ -279,6 +279,41 @@ export interface BuildingsPack {
   tileCache?: 'HIT' | 'PARTIAL' | 'MISS';
 }
 
+export type CanopyKind = 'wood' | 'park' | 'open' | 'orchard' | 'hedge' | 'poplar';
+
+export interface CompactCanopy {
+  /** Canopy height in meters (typically 11..18 m for woods, 8..13 m for parks, 4..7 m for orchards/hedges) */
+  h: number;
+  /** 0 = broadleaved, 1 = needleleaved, 2 = mixed */
+  lt: 0 | 1 | 2;
+  /** Botanical zone typology for realistic spatial layout & silhouette choice */
+  kind?: CanopyKind;
+  /** Flat [x0, y0, x1, y1, ...] local-meter outer ring relative to tile origin */
+  r: number[];
+  /** Optional flat [x0, y0, ...] interior clearing/hole/water-mask rings relative to tile origin */
+  holes?: number[][];
+}
+
+/**
+ * Flat packed isolated/row trees relative to tile origin (stride 5):
+ * [x0, y0, heightM0, radiusM0, species0, x1, y1, heightM1, radiusM1, species1, ...]
+ * species: 0 = broadleaf, 1 = conifer, 2 = columnar (poplar/cypress/birch), 3 = ornamental
+ */
+export type CompactTrees = number[];
+
+export interface TileElevationGrid {
+  /** Grid dimension N (N x N elevation samples covering tile bounds) */
+  size: number;
+  /** Local metric extent relative to tile origin: [minX, minY, maxX, maxY] */
+  bounds: [number, number, number, number];
+  /** Row-major elevation in meters (north/maxY row 0 -> south/minY row size-1) */
+  elevM: number[];
+  /** Reference base elevation (meters ASL) for this tile */
+  baseElevM: number;
+  /** True when the surrounding z=14 DEM tile has meaningful relief (> 3 m range) */
+  hasRelief: boolean;
+}
+
 export interface BuildingsTilePack {
   schemaVersion: 2;
   tileKey: string;
@@ -288,6 +323,9 @@ export interface BuildingsTilePack {
   origin: BuildingsOrigin;
   count: number;
   buildings: CompactBuilding[];
+  canopies?: CompactCanopy[];
+  trees?: CompactTrees;
+  elevation?: TileElevationGrid;
   tileCache?: 'HIT' | 'PARTIAL' | 'MISS';
 }
 
