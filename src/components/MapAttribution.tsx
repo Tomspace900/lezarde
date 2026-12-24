@@ -72,6 +72,8 @@ export function MapAttribution({
               >
                 Open-Meteo
               </a>
+              {' '}(Météo-France, DWD, ECMWF, Met Office, NOAA, Environnement Canada) · Observations NOAA
+              Aviation Weather Center et EUMETSAT
             </p>
           </Popover.Popup>
         </Popover.Positioner>

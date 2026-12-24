@@ -1,7 +1,13 @@
 import { Slider } from '@base-ui/react/slider';
 import { Tabs } from '@base-ui/react/tabs';
 import { Check, Clock, Star, Sun, SunHorizon, Wind } from '@phosphor-icons/react';
-import type { SkyCondition, SunPosition, WeatherDay, WeatherHourSlot } from '../../shared/types';
+import type {
+  SkyCondition,
+  SunPosition,
+  WeatherDay,
+  WeatherHourSlot,
+  WeatherObservation,
+} from '../../shared/types';
 import {
   compassDirectionLabel,
   formatMinutes,
@@ -10,6 +16,7 @@ import {
   parseTimeToMinutes,
 } from '../lib/sun';
 import { WeatherIcon } from './Icons';
+import { WeatherBadge } from './WeatherBadge';
 
 export interface DaylightFallbackContext {
   dateStr: string;
@@ -27,6 +34,7 @@ interface SunDockProps {
   minutesOfDay: number;
   sun: SunPosition;
   weatherSlot: WeatherHourSlot | undefined;
+  observation?: WeatherObservation;
   skyCondition: SkyCondition;
   hasDirectSun: boolean;
   effectivePreference?: 'sun' | 'shade';
@@ -115,6 +123,7 @@ export function SunDock({
   minutesOfDay,
   sun,
   weatherSlot,
+  observation,
   skyCondition,
   hasDirectSun,
   effectivePreference = 'sun',
@@ -187,7 +196,7 @@ export function SunDock({
         : effectiveSky === 'overcast'
           ? `Couvert${weatherSlot ? ` · ${Math.round(weatherSlot.temp)}°` : ''}`
           : weatherSlot
-            ? `${Math.round(weatherSlot.temp)}°`
+            ? `${weatherSlot.weatherLabel.startsWith('Averses') ? 'Averses · ' : ''}${Math.round(weatherSlot.temp)}°`
             : `${Math.round(sun.altitudeDeg)}°`;
 
   const compassDir = compassDirectionLabel(sun.azimuthDeg);
@@ -228,18 +237,13 @@ export function SunDock({
             </span>
           )}
 
-          <span
-            className={`inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap min-[388px]:gap-1 min-[388px]:text-[10.5px] md:px-2 md:text-[11px] ${
-              hasDirectSun
-                ? 'bg-[#FEF3C7] text-[#9A5508]'
-                : 'bg-[#4A5D73]/12 text-[#334155]'
-            }`}
-          >
-            <span className="tabular-nums">{weatherBadgeText}</span>
-            {hasDirectSun && (
-              <span className="hidden text-[#9A5508]/75 min-[340px]:inline">· {compassDir}</span>
-            )}
-          </span>
+          <WeatherBadge
+            text={weatherBadgeText}
+            compassDir={compassDir}
+            hasDirectSun={hasDirectSun}
+            slot={weatherSlot}
+            observation={isNowActive ? observation : undefined}
+          />
 
           {weatherSlot && weatherSlot.wind >= 20 && (
             <span
