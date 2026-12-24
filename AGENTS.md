@@ -18,7 +18,7 @@ Project-wide instructions for coding agents working on **Lézarde** (`Ta pause a
   - `src/lib/webglSunEngine.ts`, `src/lib/tileMath.ts` — Custom Three.js WebGL 3D building (`z=15` GPU pool) & GPU shadow layer mounted in MapLibre
   - `src/index.css` — Tailwind v4 `@theme` design tokens and MapLibre DOM marker styles
   - `api/` — Thin Vercel Serverless Function entrypoints (`config.ts`, `weather.ts`, `geocode.ts`, `reverse.ts`, `buildings.ts`, `routes.ts`)
-  - `server/` — `engine.ts` (shared Web Standard API handlers), `index.ts` (local HTTP server), `tiles.ts`, `tileCache.ts` (multi-tier LRU + Vercel Runtime Cache / disk), `buildingTiles.ts` (`z=15` IGN + OpenFreeMap + S3DB), `networkTiles.ts` (`z=14` Overpass + OpenFreeMap fallback), `overpass.ts`, `geocode.ts`, `router.ts` (`WalkRouter`), `shadows.ts`, `sun.ts`, `weather.ts`
+  - `server/` — `engine.ts` (shared Web Standard API handlers), `index.ts` (local HTTP server), `tiles.ts`, `tileCache.ts` (multi-tier LRU + Vercel Runtime Cache / disk), `buildingTiles.ts` (`z=15` IGN + OpenFreeMap + S3DB), `networkTiles.ts` (`z=14` Overpass + OpenFreeMap fallback), `overpass.ts`, `geocode.ts`, `router.ts` (`WalkRouter`), `shadows.ts`, `sun.ts`, `weather/` (multi-model fusion, live-observation nowcast; rescore any weight change with `scripts/weather-backtest.ts`)
   - `shared/types.ts` — Shared TypeScript contracts between client and server
   - `vercel.json` — Vercel Fluid Compute, `cdg1` region, PWA headers & SPA routing
 
@@ -26,6 +26,7 @@ Project-wide instructions for coding agents working on **Lézarde** (`Ta pause a
 
 ```bash
 npm run build        # Strict typecheck (tsc --noEmit) + Vite & PWA production build
+npm test             # Unit tests (node:test via tsx)
 npm start            # Run API server + built PWA on http://localhost:3456 (on-demand tiles)
 npm run dev:server   # Watch-mode TypeScript API server on :3456
 npm run dev:web      # Vite dev server on :5173 (proxies /api -> :3456)
