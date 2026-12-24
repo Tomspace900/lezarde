@@ -108,12 +108,21 @@ export default defineConfig({
             },
           },
           {
+            urlPattern: /^https:\/\/tiles\.mapterhorn\.com\/.*/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'mapterhorn-dem-tiles',
+              cacheableResponse: { statuses: [0, 200] },
+              expiration: { maxEntries: 150, maxAgeSeconds: 60 * 60 * 24 * 30 },
+            },
+          },
+          {
             urlPattern: /\/api\/buildings.*/i,
             handler: 'CacheFirst',
             options: {
-              cacheName: 'lezarde-buildings-tiles',
-              cacheableResponse: { statuses: [0, 200] },
-              expiration: { maxEntries: 120, maxAgeSeconds: 60 * 60 * 24 * 7 },
+              cacheName: 'lezarde-buildings-tiles-v7',
+              cacheableResponse: { statuses: [200], headers: { 'X-Tile-Complete': '1' } },
+              expiration: { maxEntries: 180, maxAgeSeconds: 60 * 60 * 24 * 7 },
             },
           },
           {

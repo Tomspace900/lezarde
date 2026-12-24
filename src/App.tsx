@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Tabs } from '@base-ui/react/tabs';
 import { Crosshair, DownloadSimple, Sun, Tree } from '@phosphor-icons/react';
 import type {
-  BuildingsTilePack,
   ConfigResponse,
   LatLon,
   RouteLoop,
@@ -11,6 +10,7 @@ import type {
   SkyCondition,
   StartPoint,
   StopCategory,
+  SunPosition,
   SunPreference,
   WeatherDay,
   WeatherResponse,
@@ -22,11 +22,30 @@ import {
   getSunPositionClient,
   getTodayDateInTimeZone,
 } from './lib/sun';
-import { getCircularBuildingTiles } from './lib/tileMath';
+import { getViewportBuildingTiles, ZOOM_3D_MIN, type ClientTileCoord } from './lib/tileMath';
+import {
+  loadInitialQualityTier,
+  QUALITY_PRESETS,
+  saveQualityTier,
+  type MapQualityTier,
+} from './lib/mapQuality';
+import {
+  isPerfDebugEnabled,
+  loadPerfDebugOverrides,
+  savePerfDebugOverrides,
+  type PerfDebugOverrides,
+} from './lib/perfDebug';
 import { computeWalkGuidance } from './lib/gpx';
 import { setWalkActiveForPwa } from './lib/pwaUpdate';
-import { WalkMap, type MapPickedLocation, type WalkMapHandle } from './components/WalkMap';
+import {
+  WalkMap,
+  type MapCameraState,
+  type MapPickedLocation,
+  type MapViewportState,
+  type WalkMapHandle,
+} from './components/WalkMap';
 import { CompassButton, TopHud } from './components/TopHud';
+import { QualitySelector } from './components/QualitySelector';
 import { SunDock } from './components/SunDock';
 import { FilterChipsBar } from './components/FilterChipsBar';
 import { RouteDeck } from './components/RouteDeck';
@@ -34,6 +53,7 @@ import { WalkHud } from './components/WalkHud';
 import { MapClickMenu } from './components/MapClickMenu';
 import { MapAttribution } from './components/MapAttribution';
 import { IosInstallDialog } from './components/IosInstallDialog';
+import { PerfDebugOverlay } from './components/PerfDebugOverlay';
 import { SunLoader, WeatherIcon } from './components/Icons';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -160,7 +180,7 @@ function approxDistMeters(a: LatLon, b: LatLon): number {
   return Math.hypot((a.lat - b.lat) * 111132, (a.lon - b.lon) * mPerLon);
 }
 
-const CLIENT_ROUTE_CACHE_MAX = 48;
+const CLIENT_ROUTE_CACHE_MAX = 96;
 
 function buildRouteCacheKey(args: {
   mode: RouteMode;
@@ -296,7 +316,10 @@ export function App() {
 
   const [showTileLoadingPill, setShowTileLoadingPill] = useState(false);
   const [glRestoreTick, setGlRestoreTick] = useState(0);
+  const restoredCameraRef = useRef<MapCameraState | null>(null);
   const weatherCenterRef = useRef<LatLon | null>(null);
+  /** False while the weather of the last requested city is missing (in flight, aborted or failed) */
+  const weatherReadyRef = useRef(false);
   const lastRouteAreaRef = useRef<LatLon | null>(null);
 
   const [routesData, setRoutesData] = useState<RoutesResponse | null>(null);
@@ -331,6 +354,7 @@ export function App() {
   const [walkSunnySideLabel, setWalkSunnySideLabel] = useState<string | null>(null);
   const gpsWatchRef = useRef<number | null>(null);
   const prevGpsFixRef = useRef<LatLon | null>(null);
+  const lastCompassAtRef = useRef(0);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const walkSessionIdRef = useRef(0);
   const walkProgressIdxRef = useRef(0);
@@ -344,6 +368,7 @@ export function App() {
   const [iosInstallOpen, setIosInstallOpen] = useState(false);
 
   const [toast, setToast] = useState<string | null>(null);
+  const [benchSunOverride, setBenchSunOverride] = useState<SunPosition | null>(null);
   const [announcement, setAnnouncement] = useState('');
   const toastTimerRef = useRef<number | null>(null);
 
@@ -604,10 +629,13 @@ export function App() {
   useEffect(() => {
     if (!bootReady) return;
     const prev = weatherCenterRef.current;
-    if (prev && approxDistMeters(prev, start) < 5000) return;
+    if (prev && weatherReadyRef.current && approxDistMeters(prev, start) < 5000) return;
 
-    const isMajorCityJump = prev !== null && approxDistMeters(prev, start) >= 15000;
+    // A missing weather after an aborted jump also needs the timezone sync, even back near `prev`
+    const isMajorCityJump =
+      prev !== null && (!weatherReadyRef.current || approxDistMeters(prev, start) >= 15000);
     if (isMajorCityJump) {
+      weatherReadyRef.current = false;
       // Clear stale weather & hold route fetch briefly so routes use the new city's real timezone
       setWeather(null);
       setWeatherSyncPending(true);
@@ -625,6 +653,7 @@ export function App() {
         if (controller.signal.aborted || !Array.isArray(data?.days)) return;
         const isFirstWeather = weatherCenterRef.current === null;
         weatherCenterRef.current = { lat: start.lat, lon: start.lon };
+        weatherReadyRef.current = true;
         setWeather(data);
         const today = data.days[0];
         if (today && (isFirstWeather || isMajorCityJump)) {
@@ -644,86 +673,349 @@ export function App() {
 
     return () => {
       controller.abort();
+      // The aborted fetch no longer reaches its own reset: release the route hold here
+      setWeatherSyncPending(false);
     };
   }, [bootReady, start.lat, start.lon]);
 
-  // 3. Incremental z=15 circular 3D tile streaming scaled to walk duration (up to 2050m = 4.1 km diameter for 50 min)
+  // 3. Adaptive 2D/3D/3D+ quality tier + persistent sliding-window z=15 Worker tile streamer
+  const [qualityTier, setQualityTier] = useState<MapQualityTier>(() => loadInitialQualityTier());
+  const [perfDebugOverrides, setPerfDebugOverrides] = useState<PerfDebugOverrides>(() =>
+    loadPerfDebugOverrides()
+  );
+  const qualityPreset = QUALITY_PRESETS[qualityTier];
+
+  const handlePerfDebugChange = useCallback((next: PerfDebugOverrides) => {
+    setPerfDebugOverrides(next);
+    savePerfDebugOverrides(next);
+  }, []);
+
+  const handleQualityChange = useCallback(
+    (next: MapQualityTier) => {
+      setQualityTier(next);
+      saveQualityTier(next);
+      const p = QUALITY_PRESETS[next];
+      showToast(`Carte ${p.label} · ${p.description}`, 2000);
+    },
+    [showToast]
+  );
+
+  const [viewportFocus, setViewportFocus] = useState<MapViewportState | null>(null);
+  const viewportFocusRef = useRef<MapViewportState | null>(null);
+  viewportFocusRef.current = viewportFocus;
+  const focusOriginKeyRef = useRef<string | null>(null);
+  const tileInFlightRef = useRef<Map<string, AbortController>>(new Map());
+  const tileQueueRef = useRef<ClientTileCoord[]>([]);
+  const tileNeededMapRef = useRef<Map<string, ClientTileCoord>>(new Map());
+  const tileRetryCountRef = useRef<Map<string, number>>(new Map());
+  const tileRetryTimersRef = useRef<Map<string, number>>(new Map());
+  const tilePumpRef = useRef<(() => void) | null>(null);
+  const tileCoreKeysRef = useRef<Set<string>>(new Set());
+  const tilePillTimerRef = useRef<number | null>(null);
+  const lastGlRestoreTickRef = useRef<number>(0);
+
   const desiredBuildingsRadius = useMemo(() => {
+    if (!qualityPreset.enable3D) return 0;
+    const isCoarse =
+      typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
+    const baseRadius = isCoarse
+      ? qualityPreset.streamRadiusMobile
+      : qualityPreset.streamRadiusDesktop;
     if (mode === 'point-to-point' && destination) {
       const dist = approxDistMeters(start, destination);
-      return Math.min(2150, Math.max(1650, Math.round(dist * 0.65 + 750)));
+      const cap = isCoarse
+        ? Math.round(baseRadius * 1.12)
+        : Math.round(baseRadius * 1.08);
+      return Math.min(cap, Math.max(baseRadius, Math.round(dist * 0.65 + 750)));
     }
-    if (durationMin >= 45) return 2050;
-    if (durationMin >= 35) return 1850;
-    return 1650;
-  }, [mode, start, destination, durationMin]);
+    if (durationMin >= 45 && qualityTier === '3d-plus') {
+      return isCoarse ? 2250 : 2950;
+    }
+    return baseRadius;
+  }, [mode, start, destination, durationMin, qualityPreset, qualityTier]);
 
+  // Reset viewport streaming focus onto the new walk origin whenever start/destination changes.
+  // A radius-only change (quality tier, duration) keeps streaming around the live camera instead.
   useEffect(() => {
     if (!bootReady) return;
     const focusLat = mode === 'point-to-point' && destination ? (start.lat + destination.lat) / 2 : start.lat;
     const focusLon = mode === 'point-to-point' && destination ? (start.lon + destination.lon) / 2 : start.lon;
+    const originKey = `${mode}|${focusLat}|${focusLon}`;
+    const liveFocus = viewportFocusRef.current;
+    if (focusOriginKeyRef.current === originKey && liveFocus) {
+      if (desiredBuildingsRadius > 0) {
+        mapRef.current?.setBuildingFocus(liveFocus.lookAhead, desiredBuildingsRadius);
+      }
+      setViewportFocus({ ...liveFocus, radiusMeters: desiredBuildingsRadius });
+      return;
+    }
+    focusOriginKeyRef.current = originKey;
+    const center = { lat: focusLat, lon: focusLon };
+    if (desiredBuildingsRadius > 0) {
+      mapRef.current?.setBuildingFocus(center, desiredBuildingsRadius);
+    }
+    setViewportFocus({
+      center,
+      lookAhead: center,
+      zoom: 15.6,
+      radiusMeters: desiredBuildingsRadius,
+    });
+  }, [bootReady, start.lat, start.lon, destination, mode, desiredBuildingsRadius]);
 
-    // Immediately shift circular fade & focus on the GPU (0 unload, 0 flash!)
-    const endpointHalfSpan =
-      mode === 'point-to-point' && destination ? approxDistMeters(start, destination) * 0.5 + 650 : 1850;
-    mapRef.current?.setBuildingFocus(
-      { lat: focusLat, lon: focusLon },
-      desiredBuildingsRadius,
-      Math.max(1850, endpointHalfSpan)
-    );
+  const handleViewportSettled = useCallback((vp: MapViewportState) => {
+    setViewportFocus((prev) => {
+      const crossedStreamThreshold =
+        prev !== null && (prev.zoom < ZOOM_3D_MIN) !== (vp.zoom < ZOOM_3D_MIN);
+      if (
+        prev &&
+        !crossedStreamThreshold &&
+        Math.abs(prev.center.lat - vp.center.lat) < 0.00025 &&
+        Math.abs(prev.center.lon - vp.center.lon) < 0.00035 &&
+        Math.abs(prev.zoom - vp.zoom) < 0.25 &&
+        Math.abs(prev.radiusMeters - vp.radiusMeters) < 50
+      ) {
+        return prev;
+      }
+      return vp;
+    });
+  }, []);
 
-    const neededTiles = getCircularBuildingTiles(focusLat, focusLon, desiredBuildingsRadius);
-    const missingTiles = neededTiles.filter((t) => !mapRef.current?.hasBuildingTile(t.key));
-    if (missingTiles.length === 0) {
+  // Cleanup all in-flight tile requests and retry timers only on unmount
+  useEffect(() => {
+    return () => {
+      if (tilePillTimerRef.current !== null) {
+        window.clearTimeout(tilePillTimerRef.current);
+        tilePillTimerRef.current = null;
+      }
+      for (const timerId of tileRetryTimersRef.current.values()) {
+        window.clearTimeout(timerId);
+      }
+      tileRetryTimersRef.current.clear();
+      tileRetryCountRef.current.clear();
+      tileNeededMapRef.current.clear();
+      tilePumpRef.current = null;
+      for (const ctrl of tileInFlightRef.current.values()) ctrl.abort();
+      tileInFlightRef.current.clear();
+      tileQueueRef.current = [];
+    };
+  }, []);
+
+  useEffect(() => {
+    const clearPill = () => {
+      if (tilePillTimerRef.current !== null) {
+        window.clearTimeout(tilePillTimerRef.current);
+        tilePillTimerRef.current = null;
+      }
       setShowTileLoadingPill(false);
+    };
+
+    const clearAllRetries = () => {
+      for (const timerId of tileRetryTimersRef.current.values()) {
+        window.clearTimeout(timerId);
+      }
+      tileRetryTimersRef.current.clear();
+      tileRetryCountRef.current.clear();
+    };
+
+    if (!bootReady || !viewportFocus || !qualityPreset.enable3D) {
+      for (const ctrl of tileInFlightRef.current.values()) ctrl.abort();
+      tileInFlightRef.current.clear();
+      tileQueueRef.current = [];
+      tileNeededMapRef.current.clear();
+      tileCoreKeysRef.current.clear();
+      tilePumpRef.current = null;
+      clearAllRetries();
+      clearPill();
       return;
     }
 
-    const controller = new AbortController();
-    // Show subtle loading pill only if fetching missing tiles takes > 350ms
-    const pillTimer = window.setTimeout(() => {
-      if (!controller.signal.aborted) setShowTileLoadingPill(true);
-    }, 350);
+    const isCoarse =
+      typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
+    const minStreamZoom = ZOOM_3D_MIN;
 
-    (async () => {
-      try {
-        // Center-outward waves: first the 4 innermost tiles right around the start point
-        // for an instant premium bloom from the center, then rings of 6 tiles outward.
-        let cursor = 0;
-        let waveIdx = 0;
-        while (cursor < missingTiles.length) {
-          if (controller.signal.aborted) return;
-          const waveSize = waveIdx === 0 ? 4 : 6;
-          const wave = missingTiles.slice(cursor, cursor + waveSize);
-          cursor += wave.length;
-          waveIdx++;
-          await Promise.all(
-            wave.map(async (tile) => {
-              try {
-                const res = await fetch(`/api/buildings?z=${tile.z}&x=${tile.x}&y=${tile.y}`, {
-                  signal: controller.signal,
-                });
-                if (!res.ok) return;
-                const pack = (await res.json()) as BuildingsTilePack;
-                if (controller.signal.aborted || !Array.isArray(pack?.buildings)) return;
-                mapRef.current?.upsertBuildingTile(pack);
-              } catch {
-                // Ignore individual aborted/transient tile fetches
-              }
-            })
-          );
-        }
-      } finally {
-        window.clearTimeout(pillTimer);
-        if (!controller.signal.aborted) setShowTileLoadingPill(false);
+    // Pause 3D z=15 streaming cleanly ONLY when 3D buildings are fully faded out (< ZOOM_3D_MIN)
+    if (viewportFocus.zoom < minStreamZoom) {
+      for (const ctrl of tileInFlightRef.current.values()) ctrl.abort();
+      tileInFlightRef.current.clear();
+      tileQueueRef.current = [];
+      tileNeededMapRef.current.clear();
+      tileCoreKeysRef.current.clear();
+      tilePumpRef.current = null;
+      clearAllRetries();
+      clearPill();
+      return;
+    }
+
+    const baseRadius = Math.max(desiredBuildingsRadius, viewportFocus.radiusMeters);
+    const radius =
+      perfDebugOverrides.renderRadiusM === 'auto'
+        ? baseRadius
+        : perfDebugOverrides.renderRadiusM;
+    const baseMaxTiles = isCoarse ? qualityPreset.maxTilesMobile : qualityPreset.maxTilesDesktop;
+
+    // Adapt streaming tile count smoothly when zoomed out (z13.0..14.8) so panning at wide zoom
+    // loads the central neighborhood cleanly without flooding cold upstream tiles.
+    let maxTiles: number;
+    if (perfDebugOverrides.maxTilePool !== 'auto') {
+      maxTiles = perfDebugOverrides.maxTilePool;
+    } else if (viewportFocus.zoom < 14.8) {
+      const zoomFrac = Math.max(
+        0,
+        Math.min(1, (viewportFocus.zoom - minStreamZoom) / (14.8 - minStreamZoom))
+      );
+      const minBudget = Math.min(baseMaxTiles, isCoarse ? 10 : 14);
+      const lowBudget = Math.max(minBudget, Math.round(baseMaxTiles * 0.4));
+      maxTiles = Math.round(lowBudget + (baseMaxTiles - lowBudget) * zoomFrac);
+    } else {
+      maxTiles = baseMaxTiles;
+    }
+
+    const neededTiles = getViewportBuildingTiles(
+      viewportFocus.center.lat,
+      viewportFocus.center.lon,
+      viewportFocus.lookAhead.lat,
+      viewportFocus.lookAhead.lon,
+      radius,
+      maxTiles
+    );
+    const neededMap = new Map<string, ClientTileCoord>();
+    for (const t of neededTiles) neededMap.set(t.key, t);
+    tileNeededMapRef.current = neededMap;
+
+    const forceResetInFlight = glRestoreTick !== lastGlRestoreTickRef.current;
+    lastGlRestoreTickRef.current = glRestoreTick;
+
+    // Only abort tiles that are NO LONGER needed (or all in-flight after WebGL context restore)
+    for (const [k, ctrl] of tileInFlightRef.current.entries()) {
+      if (forceResetInFlight || !neededMap.has(k)) {
+        ctrl.abort();
+        tileInFlightRef.current.delete(k);
       }
-    })();
+    }
 
-    return () => {
-      window.clearTimeout(pillTimer);
-      controller.abort();
+    // Cancel stale retry timers for tiles outside the active viewport (or on GL context restore)
+    for (const [k, timerId] of tileRetryTimersRef.current.entries()) {
+      if (forceResetInFlight || !neededMap.has(k)) {
+        window.clearTimeout(timerId);
+        tileRetryTimersRef.current.delete(k);
+      }
+    }
+    for (const k of Array.from(tileRetryCountRef.current.keys())) {
+      if (forceResetInFlight || !neededMap.has(k)) {
+        tileRetryCountRef.current.delete(k);
+      }
+    }
+
+    // Core = closest 6-8 tiles right around the camera; dismiss loading pill as soon as Core settles
+    const coreCount = Math.min(isCoarse ? 6 : 8, neededTiles.length);
+    const coreKeys = new Set<string>();
+    for (let i = 0; i < coreCount; i++) coreKeys.add(neededTiles[i].key);
+    tileCoreKeysRef.current = coreKeys;
+
+    tileQueueRef.current = neededTiles.filter(
+      (t) =>
+        !mapRef.current?.hasBuildingTile(t.key) &&
+        !tileInFlightRef.current.has(t.key) &&
+        !tileRetryTimersRef.current.has(t.key)
+    );
+
+    const hasPendingCore = (): boolean => {
+      for (const k of tileCoreKeysRef.current) {
+        if (!mapRef.current?.hasBuildingTile(k)) {
+          if (tileInFlightRef.current.has(k) || tileQueueRef.current.some((t) => t.key === k)) {
+            return true;
+          }
+        }
+      }
+      return false;
     };
-  }, [bootReady, start.lat, start.lon, destination, mode, desiredBuildingsRadius, glRestoreTick]);
+
+    if (!hasPendingCore()) {
+      clearPill();
+    } else if (tilePillTimerRef.current === null) {
+      tilePillTimerRef.current = window.setTimeout(() => {
+        tilePillTimerRef.current = null;
+        if (hasPendingCore()) setShowTileLoadingPill(true);
+      }, 350);
+    }
+
+    const concurrency =
+      viewportFocus.zoom < 14.4 ? (isCoarse ? 2 : 3) : isCoarse ? 3 : 4;
+    const pumpQueue = () => {
+      while (tileInFlightRef.current.size < concurrency && tileQueueRef.current.length > 0) {
+        const nextTile = tileQueueRef.current.shift();
+        if (!nextTile) break;
+        if (mapRef.current?.hasBuildingTile(nextTile.key) || tileInFlightRef.current.has(nextTile.key)) {
+          continue;
+        }
+        const ctrl = new AbortController();
+        tileInFlightRef.current.set(nextTile.key, ctrl);
+        const url = `/api/buildings?z=${nextTile.z}&x=${nextTile.x}&y=${nextTile.y}&v=7`;
+        const handle = mapRef.current;
+        if (!handle) {
+          tileInFlightRef.current.delete(nextTile.key);
+          continue;
+        }
+        void handle
+          .fetchAndUpsertBuildingTile(nextTile.key, url, ctrl.signal)
+          .then((ok) => {
+            if (ok) {
+              tileRetryCountRef.current.delete(nextTile.key);
+              const pendingTimer = tileRetryTimersRef.current.get(nextTile.key);
+              if (pendingTimer !== undefined) {
+                window.clearTimeout(pendingTimer);
+                tileRetryTimersRef.current.delete(nextTile.key);
+              }
+              return;
+            }
+            // Schedule bounded automatic backoff retry for transient network/502/timeout failures
+            if (!ctrl.signal.aborted && tileNeededMapRef.current.has(nextTile.key)) {
+              const prevAttempts = tileRetryCountRef.current.get(nextTile.key) ?? 0;
+              if (prevAttempts < 2 && !tileRetryTimersRef.current.has(nextTile.key)) {
+                const nextAttempts = prevAttempts + 1;
+                tileRetryCountRef.current.set(nextTile.key, nextAttempts);
+                const delayMs = nextAttempts === 1 ? 1800 : 4200;
+                const timerId = window.setTimeout(() => {
+                  tileRetryTimersRef.current.delete(nextTile.key);
+                  const target = tileNeededMapRef.current.get(nextTile.key);
+                  if (
+                    !target ||
+                    mapRef.current?.hasBuildingTile(nextTile.key) ||
+                    tileInFlightRef.current.has(nextTile.key) ||
+                    tileQueueRef.current.some((t) => t.key === nextTile.key)
+                  ) {
+                    return;
+                  }
+                  tileQueueRef.current.push(target);
+                  tilePumpRef.current?.();
+                }, delayMs);
+                tileRetryTimersRef.current.set(nextTile.key, timerId);
+              }
+            }
+          })
+          .finally(() => {
+            if (tileInFlightRef.current.get(nextTile.key) === ctrl) {
+              tileInFlightRef.current.delete(nextTile.key);
+            }
+            if (!hasPendingCore()) {
+              clearPill();
+            }
+            tilePumpRef.current?.();
+          });
+      }
+    };
+
+    tilePumpRef.current = pumpQueue;
+    pumpQueue();
+  }, [
+    bootReady,
+    viewportFocus,
+    desiredBuildingsRadius,
+    qualityPreset,
+    glRestoreTick,
+    perfDebugOverrides.renderRadiusM,
+    perfDebugOverrides.maxTilePool,
+  ]);
 
   useEffect(() => {
     if (!pickedPoint) return;
@@ -858,7 +1150,15 @@ export function App() {
     const controller = new AbortController();
 
     const timer = window.setTimeout(async () => {
-      setRoutesLoading(true);
+      let loadingTimer: number | null = null;
+      if (geometryChanged) {
+        setRoutesLoading(true);
+      } else {
+        // Avoid flickering loading state during fast warm-cache time scrubbing
+        loadingTimer = window.setTimeout(() => {
+          if (!controller.signal.aborted) setRoutesLoading(true);
+        }, 420);
+      }
       const slowTimer = window.setTimeout(() => {
         if (!controller.signal.aborted) setIsColdTileRouteLoad(true);
       }, 650);
@@ -912,6 +1212,7 @@ export function App() {
         setRoutesData(null);
         setSelectedLoopId(null);
       } finally {
+        if (loadingTimer !== null) window.clearTimeout(loadingTimer);
         window.clearTimeout(slowTimer);
         if (!controller.signal.aborted) {
           setRoutesLoading(false);
@@ -939,6 +1240,128 @@ export function App() {
     stopType,
     sunPreference,
     applyRoutesResponse,
+  ]);
+
+  // Background prefetcher: once the initial walk loads (warming the server WalkRouter),
+  // silently pre-cache hourly slots across the active day so scrubbing the timeline is instant (0 ms).
+  const hasLoadedInitialRoutes = routesData !== null && !routesLoading && !routesError;
+  const minutesOfDayRef = useRef(minutesOfDay);
+  minutesOfDayRef.current = minutesOfDay;
+  useEffect(() => {
+    if (!bootReady || !hasLoadedInitialRoutes || weatherSyncPending) return;
+    if (mode === 'point-to-point' && !destination) return;
+
+    const hoursList =
+      activeDay && activeDay.hours.length > 0
+        ? activeDay.hours.map((h) => h.hour)
+        : [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+
+    const curMin = minutesOfDayRef.current;
+    const curHour = Math.floor(curMin / 60);
+    const preferredHours = new Set<number>();
+    if (activeDay?.bestWindow) {
+      preferredHours.add(activeDay.bestWindow.startHour);
+    }
+    for (const h of hoursList) {
+      if (Math.abs(h - curHour) === 1) preferredHours.add(h);
+    }
+    const candidateMinutes = Array.from(preferredHours)
+      .filter((h) => hoursList.includes(h))
+      .map((h) => h * 60)
+      .sort((a, b) => Math.abs(a - curMin) - Math.abs(b - curMin))
+      .slice(0, 3);
+
+    const missing = candidateMinutes.filter((min) => {
+      const key = buildRouteCacheKey({
+        mode,
+        startLat: start.lat,
+        startLon: start.lon,
+        destLat: destination?.lat,
+        destLon: destination?.lon,
+        date: selectedDate,
+        minutes: min,
+        duration: durationMin,
+        stop: stopType,
+        pref: sunPreference,
+        tz: activeTimeZone,
+      });
+      return !routeCacheRef.current.has(key);
+    });
+    if (missing.length === 0) return;
+
+    const controller = new AbortController();
+    const startTimer = window.setTimeout(async () => {
+      // Gentle sequential prefetch (max 3 neighboring/best slots, 350ms spacing) to avoid CPU bursts
+      for (let i = 0; i < missing.length; i++) {
+        if (controller.signal.aborted) return;
+        const min = missing[i];
+        const key = buildRouteCacheKey({
+          mode,
+          startLat: start.lat,
+          startLon: start.lon,
+          destLat: destination?.lat,
+          destLon: destination?.lon,
+          date: selectedDate,
+          minutes: min,
+          duration: durationMin,
+          stop: stopType,
+          pref: sunPreference,
+          tz: activeTimeZone,
+        });
+        if (routeCacheRef.current.has(key)) continue;
+        const hh = String(Math.floor(min / 60)).padStart(2, '0');
+        const mm = String(min % 60).padStart(2, '0');
+        const params = new URLSearchParams({
+          mode,
+          lat: String(start.lat),
+          lon: String(start.lon),
+          time: `${selectedDate}T${hh}:${mm}`,
+          tz: activeTimeZone,
+          duration: String(durationMin),
+          sunPriority: '0.82',
+          stop: stopType,
+          preference: sunPreference,
+        });
+        if (mode === 'point-to-point' && destination) {
+          params.set('endLat', String(destination.lat));
+          params.set('endLon', String(destination.lon));
+        }
+        try {
+          const res = await fetch(`/api/routes?${params.toString()}`, {
+            signal: controller.signal,
+          });
+          if (!res.ok || controller.signal.aborted) continue;
+          const data = (await res.json().catch(() => null)) as RoutesResponse | null;
+          if (data && 'loops' in data && !data.error) {
+            setCachedRoute(routeCacheRef.current, key, data);
+          }
+        } catch {
+          // Ignore aborted or transient background prefetches
+        }
+        if (i + 1 < missing.length && !controller.signal.aborted) {
+          await new Promise((r) => window.setTimeout(r, 350));
+        }
+      }
+    }, 450);
+
+    return () => {
+      window.clearTimeout(startTimer);
+      controller.abort();
+    };
+  }, [
+    bootReady,
+    hasLoadedInitialRoutes,
+    weatherSyncPending,
+    mode,
+    start.lat,
+    start.lon,
+    destination,
+    selectedDate,
+    activeDay,
+    activeTimeZone,
+    durationMin,
+    stopType,
+    sunPreference,
   ]);
 
   const reverseAndApplyStart = useCallback(async (lat: number, lon: number, knownLabel?: string) => {
@@ -1024,6 +1447,7 @@ export function App() {
     walkSessionIdRef.current++;
     walkProgressIdxRef.current = 0;
     prevGpsFixRef.current = null;
+    lastCompassAtRef.current = 0;
     setWalkingLoop(null);
     setUserHeadingDeg(null);
     setWalkNextCue(null);
@@ -1085,17 +1509,21 @@ export function App() {
           if (walkSessionIdRef.current !== sessionId) return;
           const { latitude, longitude, accuracy, heading } = pos.coords;
           const prevFix = prevGpsFixRef.current;
-          prevGpsFixRef.current = { lat: latitude, lon: longitude };
           setUserGpsPos({ lat: latitude, lon: longitude });
+
+          // Keep the anchor until the walker moved enough to derive a stable bearing (1 Hz fixes are ~1.3 m apart)
+          const movedEnough =
+            !prevFix || approxDistMeters(prevFix, { lat: latitude, lon: longitude }) >= 4;
+          if (movedEnough) prevGpsFixRef.current = { lat: latitude, lon: longitude };
 
           if (heading !== null && Number.isFinite(heading)) {
             setUserHeadingDeg(heading);
-          } else if (prevFix && approxDistMeters(prevFix, { lat: latitude, lon: longitude }) >= 4) {
+          } else if (prevFix && movedEnough && Date.now() - lastCompassAtRef.current > 3000) {
             const mPerLon = 111320 * Math.cos((latitude * Math.PI) / 180);
             const dx = (longitude - prevFix.lon) * mPerLon;
             const dy = (latitude - prevFix.lat) * 111132;
             const brg = ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360;
-            setUserHeadingDeg((cur) => cur ?? brg);
+            setUserHeadingDeg(brg);
           }
 
           const prog = computeWalkGuidance(loop, latitude, longitude, walkProgressIdxRef.current);
@@ -1231,12 +1659,19 @@ export function App() {
   // Device compass listener while walking
   useEffect(() => {
     if (!walkingLoop) return;
+    const applyCompass = (deg: number) => {
+      lastCompassAtRef.current = Date.now();
+      // Sensors fire at up to 60 Hz: ignore sub-2 deg jitter to avoid re-rendering the whole app
+      setUserHeadingDeg((cur) =>
+        cur !== null && Math.abs(((deg - cur + 540) % 360) - 180) < 2 ? cur : deg
+      );
+    };
     const onOrient = (e: Event) => {
       const ev = e as DeviceOrientationEvent & { webkitCompassHeading?: number };
       if (typeof ev.webkitCompassHeading === 'number' && Number.isFinite(ev.webkitCompassHeading)) {
-        setUserHeadingDeg(ev.webkitCompassHeading);
+        applyCompass(ev.webkitCompassHeading);
       } else if (ev.absolute && typeof ev.alpha === 'number' && Number.isFinite(ev.alpha)) {
-        setUserHeadingDeg((360 - ev.alpha) % 360);
+        applyCompass((360 - ev.alpha) % 360);
       }
     };
     window.addEventListener('deviceorientationabsolute', onOrient);
@@ -1422,16 +1857,20 @@ export function App() {
       {/* FULL-BLEED 3D MAP */}
       <main className="absolute inset-0" aria-label="Carte 3D interactive Lézarde">
         <WalkMap
+          key={glRestoreTick}
           ref={mapRef}
+          initialCamera={restoredCameraRef.current}
           mode={mode}
+          qualityTier={qualityTier}
+          perfDebugOverrides={perfDebugOverrides}
           start={start}
           isStartGps={isStartGps}
           destination={destination}
           pickedPoint={pickedPoint}
-          sun={sun}
-          hasDirectSun={effectiveHasDirectSun}
-          skyCondition={effectiveSkyCondition}
-          sunshineFactor={effectiveSunshineFactor}
+          sun={benchSunOverride ?? sun}
+          hasDirectSun={benchSunOverride ? true : effectiveHasDirectSun}
+          skyCondition={benchSunOverride ? 'sunny' : effectiveSkyCondition}
+          sunshineFactor={benchSunOverride ? 1 : effectiveSunshineFactor}
           loops={loops}
           selectedLoopId={selectedLoopId}
           fitTrigger={fitTrigger}
@@ -1450,7 +1889,11 @@ export function App() {
             if (!walkingLoop) setMobileDeckCollapsed(true);
           }}
           onBearingChange={handleBearingChange}
-          onGlRestore={() => setGlRestoreTick((v) => v + 1)}
+          onViewportSettled={handleViewportSettled}
+          onGlRestore={(camera) => {
+            restoredCameraRef.current = camera;
+            setGlRestoreTick((v) => v + 1);
+          }}
         />
 
         {pickedPoint && !walkingLoop && (
@@ -1478,6 +1921,8 @@ export function App() {
           <TopHud
             subscribeBearing={subscribeBearing}
             canInstallPwa={Boolean(installPrompt) || isIosInstallable}
+            qualityTier={qualityTier}
+            onQualityChange={handleQualityChange}
             onResetNorth={handleResetNorth}
             onRecenter={handleRecenter}
             onInstallPwa={() => void handleInstallPwa()}
@@ -1579,17 +2024,26 @@ export function App() {
           </div>
         )}
 
-        {/* Desktop Recenter Button — far right edge, above SunDock */}
+        {/* Desktop Right-Edge Controls: Quality Tier (2D/3D/3D+) + Recenter */}
         {!walkingLoop && (
-          <button
-            type="button"
-            onClick={handleRecenter}
-            aria-label="Recentrer sur le trajet"
-            title="Recentrer"
-            className="absolute right-[max(14px,env(safe-area-inset-right))] bottom-[max(156px,calc(env(safe-area-inset-bottom)+156px))] z-10 hidden h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-[#1F1B16]/10 bg-[#FAF6EE]/92 text-[#1F1B16] shadow-sm backdrop-blur-md transition hover:bg-white md:inline-flex"
-          >
-            <Crosshair weight="bold" size={17} aria-hidden="true" />
-          </button>
+          <div className="pointer-events-none absolute right-[max(14px,env(safe-area-inset-right))] bottom-[max(156px,calc(env(safe-area-inset-bottom)+156px))] z-10 hidden flex-col items-end gap-1.5 select-none md:flex">
+            <QualitySelector
+              value={qualityTier}
+              onChange={handleQualityChange}
+              side="left"
+              align="end"
+              className="pointer-events-auto"
+            />
+            <button
+              type="button"
+              onClick={handleRecenter}
+              aria-label="Recentrer sur le trajet"
+              title="Recentrer"
+              className="pointer-events-auto inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-[#1F1B16]/10 bg-[#FAF6EE]/92 text-[#1F1B16] shadow-sm backdrop-blur-md transition hover:bg-white"
+            >
+              <Crosshair weight="bold" size={17} aria-hidden="true" />
+            </button>
+          </div>
         )}
 
         {/* Desktop Bottom-Center Floating SunDock over the 3D Map */}
@@ -1698,7 +2152,7 @@ export function App() {
           </header>
 
           <div className="pointer-events-none absolute right-[env(safe-area-inset-right)] bottom-0 left-[env(safe-area-inset-left)] z-20 flex flex-col gap-1.5 pb-[max(12px,env(safe-area-inset-bottom))] select-none md:hidden">
-            <div className="flex items-center justify-between gap-2 px-3">
+            <div className="flex items-end justify-between gap-2 px-3">
               <div className="flex items-center gap-1.5">
                 {loops.length > 0 && (
                   <div
@@ -1733,15 +2187,24 @@ export function App() {
                 <MapAttribution side="top" align="start" className="pointer-events-auto" />
               </div>
 
-              <button
-                type="button"
-                onClick={handleRecenter}
-                aria-label="Recentrer sur le trajet"
-                title="Recentrer"
-                className="pointer-events-auto inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-[#1F1B16]/10 bg-[#FAF6EE]/92 text-[#1F1B16] shadow-sm backdrop-blur-md transition hover:bg-white"
-              >
-                <Crosshair weight="bold" size={17} aria-hidden="true" />
-              </button>
+              <div className="flex flex-col items-end gap-1.5">
+                <QualitySelector
+                  value={qualityTier}
+                  onChange={handleQualityChange}
+                  side="top"
+                  align="end"
+                  className="pointer-events-auto"
+                />
+                <button
+                  type="button"
+                  onClick={handleRecenter}
+                  aria-label="Recentrer sur le trajet"
+                  title="Recentrer"
+                  className="pointer-events-auto inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-[#1F1B16]/10 bg-[#FAF6EE]/92 text-[#1F1B16] shadow-sm backdrop-blur-md transition hover:bg-white"
+                >
+                  <Crosshair weight="bold" size={17} aria-hidden="true" />
+                </button>
+              </div>
             </div>
 
             <div className="pointer-events-auto px-3">
@@ -1827,6 +2290,19 @@ export function App() {
             <RouteDeck {...sharedDeckProps} layout="desktop" />
           </div>
         </aside>
+      )}
+
+      {/* Local/LAN/opt-in (?debug=1) Performance Auto-Test Overlay — hidden in public prod */}
+      {isPerfDebugEnabled() && (
+        <PerfDebugOverlay
+          overrides={perfDebugOverrides}
+          onChangeOverrides={handlePerfDebugChange}
+          qualityTier={qualityTier}
+          onChangeQualityTier={handleQualityChange}
+          getMapInstance={() => mapRef.current?.getMapInstance() ?? null}
+          onSetBenchSunOverride={setBenchSunOverride}
+          walkingMode={walkingLoop !== null}
+        />
       )}
 
       {/* iOS Safari Install Guide Dialog */}

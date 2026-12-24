@@ -1,4 +1,8 @@
 export const BUILDING_TILE_ZOOM = 15;
+/** Zoom at which 3D buildings begin fading in AND z=15 tile streaming activates (no dead zone). */
+export const ZOOM_3D_MIN = 13.0;
+/** Zoom at which 3D buildings reach full opacity (and 2D basemap buildings reach 0). */
+export const ZOOM_3D_FULL = 13.8;
 const METERS_PER_DEG_LAT = 111132.92;
 
 export interface ClientTileCoord {
@@ -91,4 +95,90 @@ export function getCircularBuildingTiles(
 
   tiles.sort((a, b) => a.distMeters - b.distMeters);
   return tiles;
+}
+
+/**
+ * Returns up to `maxTiles` z=15 tiles intersecting a circle of `radiusMeters` around
+ * `(lookAheadLat, lookAheadLon)`, sorted center-outward from `(centerLat, centerLon)`
+ * while clustering sibling z=15 tiles by their z=14 parent so server-side Overpass/DEM
+ * parent caches coalesce instead of bursting 4x separate upstream queries.
+ */
+export function getViewportBuildingTiles(
+  centerLat: number,
+  centerLon: number,
+  lookAheadLat: number,
+  lookAheadLon: number,
+  radiusMeters: number,
+  maxTiles: number,
+  z = BUILDING_TILE_ZOOM
+): ClientTileCoord[] {
+  const mPerLon = metersPerDegLonAt(lookAheadLat);
+  const dLat = radiusMeters / METERS_PER_DEG_LAT;
+  const dLon = radiusMeters / mPerLon;
+
+  const nw = lonLatToTile(Math.max(-180, lookAheadLon - dLon), clampLat(lookAheadLat + dLat), z);
+  const se = lonLatToTile(Math.min(180, lookAheadLon + dLon), clampLat(lookAheadLat - dLat), z);
+
+  const minX = Math.min(nw.x, se.x);
+  const maxX = Math.max(nw.x, se.x);
+  const minY = Math.min(nw.y, se.y);
+  const maxY = Math.max(nw.y, se.y);
+
+  const cMPerLon = metersPerDegLonAt(centerLat);
+  const candidates: ClientTileCoord[] = [];
+
+  for (let x = minX; x <= maxX; x++) {
+    for (let y = minY; y <= maxY; y++) {
+      const b = tileBbox(x, y, z);
+      const clampedLon = Math.max(b.west, Math.min(lookAheadLon, b.east));
+      const clampedLat = Math.max(b.south, Math.min(lookAheadLat, b.north));
+      const edgeDist = Math.hypot(
+        (clampedLon - lookAheadLon) * mPerLon,
+        (clampedLat - lookAheadLat) * METERS_PER_DEG_LAT
+      );
+      if (edgeDist > radiusMeters + 45) continue;
+
+      const cLat = (b.south + b.north) * 0.5;
+      const cLon = (b.west + b.east) * 0.5;
+      const centerDist = Math.hypot(
+        (cLon - centerLon) * cMPerLon,
+        (cLat - centerLat) * METERS_PER_DEG_LAT
+      );
+
+      candidates.push({
+        key: `${z}_${x}_${y}`,
+        z,
+        x,
+        y,
+        distMeters: centerDist,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => a.distMeters - b.distMeters);
+  const capped = candidates.length > maxTiles ? candidates.slice(0, maxTiles) : candidates;
+
+  // Group siblings by z=14 parent ordered by each parent's closest tile so waves coalesce
+  const parentBestDist = new Map<string, number>();
+  for (const t of capped) {
+    const pKey = `${t.x >> 1}_${t.y >> 1}`;
+    const prev = parentBestDist.get(pKey);
+    if (prev === undefined || t.distMeters < prev) {
+      parentBestDist.set(pKey, t.distMeters);
+    }
+  }
+
+  capped.sort((a, b) => {
+    const pKeyA = `${a.x >> 1}_${a.y >> 1}`;
+    const pKeyB = `${b.x >> 1}_${b.y >> 1}`;
+    if (pKeyA !== pKeyB) {
+      const pA = parentBestDist.get(pKeyA) ?? a.distMeters;
+      const pB = parentBestDist.get(pKeyB) ?? b.distMeters;
+      if (pA !== pB) return pA - pB;
+      return pKeyA < pKeyB ? -1 : 1;
+    }
+    return a.distMeters - b.distMeters;
+  });
+
+  return capped;
 }

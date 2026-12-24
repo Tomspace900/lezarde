@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Crosshair, DownloadSimple } from '@phosphor-icons/react';
+import type { MapQualityTier } from '../lib/mapQuality';
+import { QualitySelector } from './QualitySelector';
 
 interface CompassButtonProps {
   /** Subscribes to live map bearing updates without re-rendering App on every gesture frame */
@@ -69,6 +71,8 @@ export function CompassButton({
 interface TopHudProps {
   subscribeBearing: (listener: (bearingDeg: number) => void) => () => void;
   canInstallPwa: boolean;
+  qualityTier: MapQualityTier;
+  onQualityChange: (tier: MapQualityTier) => void;
   onResetNorth: () => void;
   onRecenter: () => void;
   onInstallPwa: () => void;
@@ -78,6 +82,8 @@ interface TopHudProps {
 export function TopHud({
   subscribeBearing,
   canInstallPwa,
+  qualityTier,
+  onQualityChange,
   onResetNorth,
   onRecenter,
   onInstallPwa,
@@ -102,6 +108,13 @@ export function TopHud({
         )}
 
         <CompassButton subscribeBearing={subscribeBearing} onResetNorth={onResetNorth} />
+
+        <QualitySelector
+          value={qualityTier}
+          onChange={onQualityChange}
+          side="bottom"
+          align="end"
+        />
 
         <button
           type="button"
