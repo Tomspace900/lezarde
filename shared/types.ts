@@ -1,6 +1,7 @@
 export type StopCategory = 'none' | 'cafe' | 'restaurant' | 'bakery' | 'bar' | 'park';
 export type RouteMode = 'loop' | 'point-to-point';
 export type SkyCondition = 'sunny' | 'partly-cloudy' | 'overcast' | 'rain' | 'night';
+export type WeatherConfidence = 'high' | 'medium' | 'low';
 export type WeatherSlotTier = 'recommended' | 'possible' | 'least-bad' | 'unfavorable';
 export type SunPreference = 'sun' | 'shade' | 'auto';
 export type SunnySide = 'left' | 'right' | 'both' | 'none';
@@ -93,6 +94,27 @@ export interface WeatherHourSlot {
   sunshineFactor: number;
   walkScore: number;
   tier: WeatherSlotTier;
+  /** Cover per cloud layer, in percent. */
+  cloudLow?: number;
+  cloudMid?: number;
+  cloudHigh?: number;
+  /** Agreement between forecast models on whether the sun will be out. */
+  confidence?: WeatherConfidence;
+  /** True when live observations changed this hour's forecast. */
+  nowcastAdjusted?: boolean;
+}
+
+export interface WeatherSource {
+  id: string;
+  label: string;
+  kind: 'model' | 'observation';
+}
+
+export interface WeatherObservation {
+  stationId: string;
+  distanceKm: number;
+  observedAt: string;
+  summary: string;
 }
 
 export interface BestWindow {
@@ -104,6 +126,7 @@ export interface BestWindow {
   weatherLabel: string;
   weatherIcon: string;
   cloudCover: number;
+  skyCondition: SkyCondition;
 }
 
 export interface PossibleWindow {
@@ -141,6 +164,8 @@ export interface WeatherResponse {
   timezoneAbbreviation?: string;
   utcOffsetSeconds?: number;
   days: WeatherDay[];
+  sources?: WeatherSource[];
+  observation?: WeatherObservation;
 }
 
 export interface RouteSpot {

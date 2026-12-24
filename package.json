@@ -7,6 +7,7 @@
     "dev:server": "tsx watch server/index.ts",
     "dev:web": "vite",
     "build": "tsc --noEmit && vite build",
+    "test": "tsx --test tests/*.test.ts",
     "start": "tsx server/index.ts",
     "fetch-data": "node scripts/fetch-bordeaux-data.mjs",
     "enrich:3d": "node scripts/enrich-osm-3d.mjs"

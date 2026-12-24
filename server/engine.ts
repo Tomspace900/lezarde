@@ -29,7 +29,7 @@ import {
   TILE_ZOOM,
 } from './tiles.js';
 import { loadVegetationForZ15Tile } from './vegetationTiles.js';
-import { getLocalWeather, getWeatherAndTimezoneForTime } from './weather.js';
+import { getLocalWeather, getWeatherAndTimezoneForTime } from './weather/index.js';
 
 const VALID_STOPS = new Set<StopCategory>(['none', 'cafe', 'restaurant', 'bakery', 'bar', 'park']);
 
@@ -39,7 +39,7 @@ const FALLBACK_LON = Number(process.env.DEFAULT_START_LON ?? -0.5792);
 const FALLBACK_LABEL = process.env.DEFAULT_START_LABEL ?? 'Bordeaux, France';
 
 const SERVER_ROUTE_CACHE_MAX = 100;
-const SERVER_ROUTE_CACHE_TTL_MS = 15 * 60 * 1000;
+const SERVER_ROUTE_CACHE_TTL_MS = 5 * 60 * 1000; // routes embed the weather, which follows live observations
 
 const BUILDING_WIRE_CACHE_MAX = 96;
 const BUILDING_WIRE_PARTIAL_TTL_MS = 60_000;
@@ -325,8 +325,9 @@ export async function handleWeatherRequest(request: Request): Promise<Response> 
   }
   try {
     const weather = await getLocalWeather(lat, lon);
+    // Short on purpose: the current hour follows live observations
     return jsonResponse(weather, 200, {
-      'Cache-Control': 'public, max-age=300, s-maxage=900, stale-while-revalidate=1800',
+      'Cache-Control': 'public, max-age=120, s-maxage=300, stale-while-revalidate=300',
     });
   } catch (err) {
     console.error('[API /api/weather]', err);
@@ -663,7 +664,7 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
       status: 200,
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'public, max-age=60, s-maxage=300, stale-while-revalidate=600',
+        'Cache-Control': 'public, max-age=60, s-maxage=300, stale-while-revalidate=60',
         'X-Cache': 'HIT',
         'X-Tile-Cache': 'HIT',
       },
@@ -759,7 +760,7 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': result.error
           ? 'no-cache'
-          : 'public, max-age=60, s-maxage=300, stale-while-revalidate=600',
+          : 'public, max-age=60, s-maxage=300, stale-while-revalidate=60',
         'X-Cache': 'MISS',
         'X-Tile-Cache': routerRes.tileCache,
       },
