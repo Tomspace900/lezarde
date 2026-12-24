@@ -228,6 +228,22 @@ function setCachedRoute(
   cache.set(key, value);
 }
 
+const WEATHER_REFRESH_MS = 10 * 60_000;
+
+function hasSkyChanged(prev: WeatherResponse | null, next: WeatherResponse): boolean {
+  const before = new Map(prev?.days.flatMap((d) => d.hours.map((h) => [h.time, h] as const)));
+  return next.days.some((d) =>
+    d.hours.some((h) => {
+      const old = before.get(h.time);
+      return (
+        !old ||
+        old.skyCondition !== h.skyCondition ||
+        Math.abs(old.sunshineFactor - h.sunshineFactor) >= 0.05
+      );
+    })
+  );
+}
+
 function pickDefaultMinutesForDay(day: WeatherDay, timeZone?: string): number {
   if (timeZone) {
     const now = getNowInTimeZone(timeZone);
@@ -321,6 +337,7 @@ export function App() {
   const weatherCenterRef = useRef<LatLon | null>(null);
   /** False while the weather of the last requested city is missing (in flight, aborted or failed) */
   const weatherReadyRef = useRef(false);
+  const weatherLoadedAtRef = useRef(0);
   const lastRouteAreaRef = useRef<LatLon | null>(null);
 
   const [routesData, setRoutesData] = useState<RoutesResponse | null>(null);
@@ -655,6 +672,7 @@ export function App() {
         const isFirstWeather = weatherCenterRef.current === null;
         weatherCenterRef.current = { lat: start.lat, lon: start.lon };
         weatherReadyRef.current = true;
+        weatherLoadedAtRef.current = Date.now();
         setWeather(data);
         const today = data.days[0];
         if (today && (isFirstWeather || isMajorCityJump)) {
@@ -678,6 +696,52 @@ export function App() {
       setWeatherSyncPending(false);
     };
   }, [bootReady, start.lat, start.lon]);
+
+  const selectedDateRef = useRef(selectedDate);
+  selectedDateRef.current = selectedDate;
+  const weatherRef = useRef(weather);
+  weatherRef.current = weather;
+
+  // Observations age within minutes: refresh the weather in place while the app stays open
+  useEffect(() => {
+    let controller: AbortController | null = null;
+    const refresh = () => {
+      const center = weatherCenterRef.current;
+      if (document.hidden || !center || !weatherReadyRef.current) return;
+      if (Date.now() - weatherLoadedAtRef.current < WEATHER_REFRESH_MS) return;
+      weatherLoadedAtRef.current = Date.now();
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
+      fetch(`/api/weather?lat=${center.lat.toFixed(4)}&lon=${center.lon.toFixed(4)}`, { signal })
+        .then(async (r) => (r.ok ? ((await r.json()) as WeatherResponse) : null))
+        .then((data) => {
+          // The start may have moved to another city meanwhile
+          if (signal.aborted || weatherCenterRef.current !== center || !weatherReadyRef.current) return;
+          if (!data || !Array.isArray(data.days) || data.days.length === 0) return;
+          // Routes are scored with the weather: drop them only when the sky really changed
+          if (hasSkyChanged(weatherRef.current, data)) {
+            routeCacheRef.current.clear();
+            setRoutesRetryTick((t) => t + 1);
+          }
+          setWeather(data);
+          // Past midnight the forecast moves on by one day: keep the selection inside it
+          const idx = Math.max(0, data.days.findIndex((d) => d.date === selectedDateRef.current));
+          setSelectedDayIdx(idx);
+          setSelectedDate(data.days[idx].date);
+        })
+        .catch(() => {
+          // Keep the last known forecast
+        });
+    };
+    const timer = window.setInterval(refresh, 60_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+      controller?.abort();
+    };
+  }, []);
 
   // 3. Adaptive 2D/3D/3D+ quality tier + persistent sliding-window z=15 Worker tile streamer
   const [qualityTier, setQualityTier] = useState<MapQualityTier>(() => loadInitialQualityTier());
@@ -1751,13 +1815,12 @@ export function App() {
     if (!activeDay || !activeDay.verdict.canWalkInSun || !activeDay.bestWindow) return null;
     const bw = activeDay.bestWindow;
     const pw = activeDay.possibleWindow;
-    const skyCondition: SkyCondition = bw.cloudCover <= 30 ? 'sunny' : 'partly-cloudy';
     const text = pw
       ? `Meilleur moment : ${bw.startHour}h–${bw.endHour}h · Possible ${pw.startHour}h–${pw.endHour}h`
       : `Meilleur moment : ${bw.startHour}h–${bw.endHour}h · ${Math.round(bw.temp)}°`;
     return {
       text,
-      skyCondition,
+      skyCondition: bw.skyCondition,
       weatherLabel: bw.weatherLabel,
       startMinutes: bw.startHour * 60 + 30,
     };
@@ -2059,6 +2122,7 @@ export function App() {
               minutesOfDay={minutesOfDay}
               sun={sun}
               weatherSlot={currentWeatherSlot}
+              observation={weather?.observation}
               skyCondition={effectiveSkyCondition}
               hasDirectSun={effectiveHasDirectSun}
               effectivePreference={effectivePreference}
@@ -2218,6 +2282,7 @@ export function App() {
                 minutesOfDay={minutesOfDay}
                 sun={sun}
                 weatherSlot={currentWeatherSlot}
+                observation={weather?.observation}
                 skyCondition={effectiveSkyCondition}
                 hasDirectSun={effectiveHasDirectSun}
                 effectivePreference={effectivePreference}
