@@ -1,4 +1,5 @@
 import type { RouteLoop, SunnySide } from '../../shared/types';
+import { formatDuration } from './duration';
 
 function escapeXml(str: string): string {
   return str.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c);
@@ -12,7 +13,7 @@ export async function downloadLoopGpx(loop: RouteLoop): Promise<void> {
     ? `${loop.sunPct}% soleil`
     : (loop.greenPct ?? 0) >= 8
       ? `${loop.greenPct}% parcs`
-      : `${loop.durationMin} min`;
+      : formatDuration(loop.durationMin);
   const gpx = `<?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1" creator="Lézarde" xmlns="http://www.topografix.com/GPX/1/1">
   <trk>

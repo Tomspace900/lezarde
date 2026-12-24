@@ -120,10 +120,9 @@
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  width: 32px;
-  height: 40px;
-  filter: drop-shadow(0 3px 6px rgba(31, 27, 22, 0.34));
-  cursor: grab;
+  width: 22px;
+  height: 28px;
+  filter: drop-shadow(0 2px 3px rgba(31, 27, 22, 0.3));
 }
 
 .bs-start-gps {
@@ -137,17 +136,23 @@
   background: #2563EB;
   border: 3px solid #FFFFFF;
   box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.24), 0 2px 8px rgba(31, 27, 22, 0.24);
-  cursor: grab;
 }
 
 .bs-end-pin {
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  width: 32px;
-  height: 40px;
-  filter: drop-shadow(0 3px 6px rgba(232, 146, 26, 0.42));
+  width: 22px;
+  height: 28px;
+  filter: drop-shadow(0 2px 3px rgba(31, 27, 22, 0.3));
   cursor: pointer;
+}
+
+/* Keeps a comfortable tap target around the small pin */
+.bs-end-pin::after {
+  content: '';
+  position: absolute;
+  inset: -8px -11px;
 }
 
 .bs-end-pin:hover svg {

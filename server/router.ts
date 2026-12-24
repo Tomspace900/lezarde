@@ -9,9 +9,11 @@ import type {
   SunPosition,
   SunPreference,
 } from '../shared/types.js';
+import { DEFAULT_LOOP_DURATION_MIN } from '../shared/loopDuration.js';
 import { evaluateOpeningHours, type OpenStatus } from './openingHours.js';
 import type { RawWood, ShadowEngine } from './shadows.js';
-import { getSunPosition } from './sun.js';
+import { getDateHourInTimeZone, getSunPosition } from './sun.js';
+import { contextualWalkTitles } from './walkTitles.js';
 
 const EVENT_LOOP_SLICE_MS = 8;
 
@@ -91,6 +93,8 @@ export interface NetworkDataset {
 
 interface CoreNode {
   idx: number;
+  /** Connected street network this node belongs to */
+  comp: number;
   osmId: number;
   x: number;
   y: number;
@@ -200,6 +204,16 @@ interface ScoredLoop {
 }
 
 const WALK_SPEED_MPS = 4500 / 3600;
+
+/** Smaller networks, relative to the largest one, are fragments that cannot hold a walk */
+const MIN_COMPONENT_SHARE = 0.1;
+
+/** Accepted loop length, relative to the target */
+const LENGTH_WINDOW = [0.72, 1.32] as const;
+const LOOSE_LENGTH_WINDOW = [0.5, 1.9] as const;
+/** Short walks always accept this much around the target: « ~ 10 min » covers 5 to 15 min */
+const LENGTH_TOLERANCE_MIN = 5;
+
 const NODE_GRID_CELL = 50;
 
 const HIGHWAY_PLEASANTNESS: Record<string, number> = {
@@ -400,9 +414,10 @@ export class WalkRouter {
       }
     }
 
-    // Largest connected component
+    // Connected components. Neighboring tiles built from different sources do not share node ids, so
+    // the area can split into several large networks: keep them all, drop only isolated fragments.
     const visited = new Set<number>();
-    let bestComp: number[] = [];
+    const components: number[][] = [];
     for (const startId of rawAdj.keys()) {
       if (visited.has(startId)) continue;
       const comp: number[] = [];
@@ -420,15 +435,20 @@ export class WalkRouter {
           }
         }
       }
-      if (comp.length > bestComp.length) bestComp = comp;
+      components.push(comp);
     }
-    const compSet = new Set(bestComp);
+    const largest = components.reduce((max, c) => Math.max(max, c.length), 0);
+    const compOf = new Map<number, number>();
+    components.forEach((nids, comp) => {
+      if (nids.length < largest * MIN_COMPONENT_SHARE) return;
+      for (const nid of nids) compOf.set(nid, comp);
+    });
 
     // 2-core pruning (eliminate dead ends)
     const deg = new Map<number, number>();
     const aliveEdge = new Uint8Array(rawEdges.length);
     for (const e of rawEdges) {
-      if (compSet.has(e.u) && compSet.has(e.v) && e.u !== e.v) {
+      if (compOf.has(e.u) && compOf.has(e.v) && e.u !== e.v) {
         aliveEdge[e.id] = 1;
         deg.set(e.u, (deg.get(e.u) ?? 0) + 1);
         deg.set(e.v, (deg.get(e.v) ?? 0) + 1);
@@ -457,12 +477,12 @@ export class WalkRouter {
 
     const coreNodes: CoreNode[] = [];
     const osmToIdx = new Map<number, number>();
-    for (const nid of bestComp) {
+    for (const [nid, comp] of compOf) {
       if (prunedNodes.has(nid) || (deg.get(nid) ?? 0) < 2) continue;
       const idx = coreNodes.length;
       osmToIdx.set(nid, idx);
       const c = rawNodes[nid];
-      coreNodes.push({ idx, osmId: nid, x: c[0], y: c[1], lon: c[2], lat: c[3] });
+      coreNodes.push({ idx, comp, osmId: nid, x: c[0], y: c[1], lon: c[2], lat: c[3] });
     }
 
     const coreEdges: CoreEdge[] = [];
@@ -1136,7 +1156,7 @@ export class WalkRouter {
     const {
       startLon,
       startLat,
-      durationMin = 25,
+      durationMin = DEFAULT_LOOP_DURATION_MIN,
       sun,
       weather,
       sunPriority = 0.65,
@@ -1217,6 +1237,7 @@ export class WalkRouter {
 
     const evaluatedSpots: EvaluatedSpot[] = [];
     for (const sp of this.anchoredSpots) {
+      if (this.nodes[sp.nodeIdx].comp !== startNode.comp) continue;
       const dist = Math.hypot(sp.xy[0] - startNode.x, sp.xy[1] - startNode.y);
       if (dist > searchRadius) continue;
       const spSun = hasDirectSun
@@ -1236,7 +1257,7 @@ export class WalkRouter {
     const rawEvaluatedStops: EvaluatedStop[] = [];
     if (activeStopType) {
       for (const st of this.anchoredStops) {
-        if (st.category !== activeStopType) continue;
+        if (st.category !== activeStopType || this.nodes[st.nodeIdx].comp !== startNode.comp) continue;
         const dist = Math.hypot(st.xy[0] - startNode.x, st.xy[1] - startNode.y);
         if (dist > searchRadius * 0.92) continue;
         const radius = st.category === 'park' ? 32 : 10;
@@ -1375,6 +1396,7 @@ export class WalkRouter {
     const sectors: (CandidateAnchor | null)[] = Array.from({ length: 8 }, () => null);
     for (let i = 0; i < this.nodes.length; i++) {
       const n = this.nodes[i];
+      if (n.comp !== startNode.comp) continue;
       const dist = Math.hypot(n.x - startNode.x, n.y - startNode.y);
       if (dist < targetDist * 0.22 || dist > targetDist * 0.39) continue;
       const adjList = this.adj[i];
@@ -1590,27 +1612,37 @@ export class WalkRouter {
     }
 
     const scoredLoops: ScoredLoop[] = [];
-    for (const cand of rawCandidates) {
-      if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
-        await yieldToEventLoop(signal);
-        lastLoopYield = performance.now();
+    // Large blocks may offer no loop near the asked length: an approximate walk beats an empty list
+    const tolerance = LENGTH_TOLERANCE_MIN / durationMin;
+    const lengthWindows = [
+      [Math.min(LENGTH_WINDOW[0], 1 - tolerance), Math.max(LENGTH_WINDOW[1], 1 + tolerance)],
+      LOOSE_LENGTH_WINDOW,
+    ] as const;
+    for (const lengthWindow of lengthWindows) {
+      for (const cand of rawCandidates) {
+        if (performance.now() - lastLoopYield >= EVENT_LOOP_SLICE_MS) {
+          await yieldToEventLoop(signal);
+          lastLoopYield = performance.now();
+        }
+        const ev = this.evaluateCandidateLoop(
+          cand,
+          startIdx,
+          targetDist,
+          lengthWindow,
+          sunRatio,
+          edgeSampleBits,
+          edgeSampleSides,
+          evaluatedSpots,
+          evaluatedStops,
+          sunPriority,
+          activeStopType,
+          weather,
+          hasDirectSun,
+          effectivePreference
+        );
+        if (ev) scoredLoops.push(ev);
       }
-      const ev = this.evaluateCandidateLoop(
-        cand,
-        startIdx,
-        targetDist,
-        sunRatio,
-        edgeSampleBits,
-        edgeSampleSides,
-        evaluatedSpots,
-        evaluatedStops,
-        sunPriority,
-        activeStopType,
-        weather,
-        hasDirectSun,
-        effectivePreference
-      );
-      if (ev) scoredLoops.push(ev);
+      if (scoredLoops.length > 0) break;
     }
 
     scoredLoops.sort((a, b) => b.totalScore - a.totalScore);
@@ -1732,6 +1764,15 @@ export class WalkRouter {
       isColdWindy,
     });
 
+    const { dateStr, hour } = getDateHourInTimeZone(startDate, timeZone);
+    const fallbackTitles = contextualWalkTitles({
+      dateStr,
+      hour,
+      isDay: sun.isDay,
+      hasDirectSun,
+      skyCondition: weather.skyCondition,
+      preference: effectivePreference,
+    });
     const usedTitles = new Set<string>();
     const formattedLoops = selected.map((l, idx) => {
       const formatted = this.formatLoopForClient(
@@ -1739,6 +1780,7 @@ export class WalkRouter {
         idx,
         startNode,
         usedTitles,
+        fallbackTitles,
         weather,
         hasDirectSun,
         effectivePreference,
@@ -1847,6 +1889,7 @@ export class WalkRouter {
     cand: { edgeSeq: number[]; nodeSeq: number[] },
     startIdx: number,
     targetDist: number,
+    lengthWindow: readonly [number, number],
     sunRatio: Float32Array,
     edgeSampleBits: (Uint8Array | undefined)[],
     edgeSampleSides: (Uint8Array | undefined)[],
@@ -1914,7 +1957,7 @@ export class WalkRouter {
       this.appendEdgeToSegments(segments, edge, forward, edgeSampleBits[eid], edgeSampleSides[eid], hasDirectSun);
     }
 
-    if (totalLen < targetDist * 0.72 || totalLen > targetDist * 1.32) return null;
+    if (totalLen < targetDist * lengthWindow[0] || totalLen > targetDist * lengthWindow[1]) return null;
     const overlapRatio = repeatedLen / totalLen;
     if (overlapRatio > 0.11) return null;
 
@@ -2051,6 +2094,7 @@ export class WalkRouter {
     idx: number,
     startNode: CoreNode,
     usedTitles: Set<string>,
+    fallbackTitles: string[],
     weather: SolarWeatherState,
     hasDirectSun: boolean,
     effectivePreference: 'sun' | 'shade',
@@ -2071,13 +2115,11 @@ export class WalkRouter {
     } else if (loop.highlights.length >= 1) {
       title = `Balade ${shortenSpotName(loop.highlights[0])}`;
     } else {
-      title = hasDirectSun
-        ? effectivePreference === 'shade'
-          ? `Balade fraîcheur #${idx + 1}`
-          : `Balade soleil #${idx + 1}`
-        : `Balade #${idx + 1}`;
+      title = '';
     }
-    if (usedTitles.has(title)) title = `${title} (${idx + 1})`;
+    if (!title || usedTitles.has(title)) {
+      title = fallbackTitles.find((t) => !usedTitles.has(t)) ?? fallbackTitles[0];
+    }
 
     const fullCoords: [number, number][] = [];
     for (const seg of loop.segments) {
@@ -2217,7 +2259,7 @@ export class WalkRouter {
     const startIdx = this.findNearestNode(sx, sy, 320);
     const endIdx = this.findNearestNode(ex, ey, 320);
 
-    if (startIdx === -1 || endIdx === -1) {
+    if (startIdx === -1 || endIdx === -1 || this.nodes[startIdx].comp !== this.nodes[endIdx].comp) {
       return {
         error: 'Aucun chemin piéton connecté trouvé entre ce départ et cette destination.',
         elapsedMs: Math.round(performance.now() - t0),
@@ -2250,6 +2292,7 @@ export class WalkRouter {
 
     const midNode: CoreNode = {
       idx: -1,
+      comp: startNode.comp,
       osmId: -1,
       x: (startNode.x + endNode.x) * 0.5,
       y: (startNode.y + endNode.y) * 0.5,

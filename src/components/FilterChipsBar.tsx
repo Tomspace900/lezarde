@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Popover } from '@base-ui/react/popover';
+import { Slider } from '@base-ui/react/slider';
 import { Tabs } from '@base-ui/react/tabs';
 import { Toggle } from '@base-ui/react/toggle';
 import { ToggleGroup } from '@base-ui/react/toggle-group';
@@ -9,14 +10,33 @@ import {
   CaretDown,
   GpsFix,
   MapPin,
+  MapPinPlus,
   Path,
+  Timer,
   X,
 } from '@phosphor-icons/react';
 import type { GeocodeResult, RouteMode, StartPoint, StopCategory } from '../../shared/types';
+import { LOOP_DURATION_STEPS, type LoopDuration } from '../../shared/loopDuration';
+import { formatDuration } from '../lib/duration';
 import { AddressInput } from './AddressInput';
 import { StopIcon } from './Icons';
 
-const DURATIONS = ['15', '25', '35', '50'] as const;
+const DURATION_HINTS: Record<LoopDuration, string> = {
+  10: 'La bouffée d’air',
+  20: 'La boucle rapide',
+  30: 'La vraie pause',
+  45: 'Le grand tour',
+  60: 'La sortie complète',
+};
+const LAST_STEP = LOOP_DURATION_STEPS.length - 1;
+
+function loopDurationLabel(minutes: number): string {
+  return `~ ${formatDuration(minutes)}`;
+}
+
+function spokenLoopDuration(minutes: number): string {
+  return `environ ${formatDuration(minutes)}`;
+}
 
 const STOP_OPTIONS: {
   id: Exclude<StopCategory, 'none'>;
@@ -84,6 +104,8 @@ export function FilterChipsBar({
   const [internalLocOpen, setInternalLocOpen] = useState(false);
   const [popoverMode, setPopoverMode] = useState<RouteMode>(mode);
   const [durationOpen, setDurationOpen] = useState(false);
+  /** Value under the thumb while dragging: routes are only recomputed on release */
+  const [draftStep, setDraftStep] = useState<number | null>(null);
   const [stopOpen, setStopOpen] = useState(false);
 
   const isLocOpen = locationOpen !== undefined ? locationOpen : internalLocOpen;
@@ -130,6 +152,10 @@ export function FilterChipsBar({
   };
 
   const isEmbedded = variant === 'embedded';
+  const isTouch = window.matchMedia('(pointer: coarse)').matches;
+  const committedIdx = LOOP_DURATION_STEPS.findIndex((step) => step >= durationMin);
+  const shownIdx = draftStep ?? (committedIdx === -1 ? LAST_STEP : committedIdx);
+  const shownStep = LOOP_DURATION_STEPS[shownIdx];
 
   const locationChip = (
     <Popover.Root open={isLocOpen} onOpenChange={handleLocationOpenChange}>
@@ -273,7 +299,7 @@ export function FilterChipsBar({
                     showRoleIconWhenFocused
                     value={destInput}
                     committedLabel={destination?.label ?? ''}
-                    placeholder="Arrivée (adresse ou clic carte)…"
+                    placeholder="Arrivée (adresse ou carte)…"
                     biasLat={start.lat}
                     biasLon={start.lon}
                     autoFocus={!destination}
@@ -288,7 +314,9 @@ export function FilterChipsBar({
               </div>
 
               <p className="text-[11px] text-[#5C544B]">
-                Astuce : tu peux aussi cliquer directement sur la carte pour poser un point.
+                {isTouch
+                  ? 'Astuce : reste appuyé sur la carte pour y placer ton départ.'
+                  : 'Astuce : tu peux aussi cliquer directement sur la carte pour poser un point.'}
               </p>
             </div>
           </Popover.Popup>
@@ -301,9 +329,10 @@ export function FilterChipsBar({
     <Popover.Root open={durationOpen} onOpenChange={setDurationOpen}>
       <Popover.Trigger
         className={`inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-xs font-semibold whitespace-nowrap tabular-nums transition ${baseChipClass}`}
-        aria-label={`Durée de la boucle : ${durationMin} minutes`}
+        aria-label={`Durée de la boucle : ${spokenLoopDuration(durationMin)}`}
       >
-        <span>{durationMin} min</span>
+        <Timer weight="bold" size={15} className="shrink-0" aria-hidden="true" />
+        <span>{loopDurationLabel(durationMin)}</span>
         <CaretDown weight="bold" size={13} className="shrink-0 opacity-60" aria-hidden="true" />
       </Popover.Trigger>
 
@@ -316,30 +345,55 @@ export function FilterChipsBar({
           className="z-40"
         >
           <Popover.Popup className="w-[244px] rounded-2xl border border-[#1F1B16]/12 bg-[#FAF6EE]/98 p-2.5 shadow-2xl backdrop-blur-xl outline-none">
-            <p className="mb-1.5 px-1 text-[11px] font-bold tracking-wider text-[#5C544B] uppercase">
-              Durée de la boucle
+            <p className="flex items-baseline justify-between gap-2 px-1">
+              <span className="text-[11px] font-bold tracking-wider text-[#5C544B] uppercase">Durée</span>
+              <span className="text-sm font-bold tabular-nums text-[#1F1B16]">
+                {loopDurationLabel(shownStep)}
+              </span>
             </p>
-            <ToggleGroup
-              value={[String(durationMin)]}
-              onValueChange={(vals) => {
-                if (vals[0]) {
-                  onDurationChange(Number(vals[0]));
-                  setDurationOpen(false);
-                }
+            <Slider.Root
+              min={0}
+              max={LAST_STEP}
+              step={1}
+              value={shownIdx}
+              onValueChange={(idx) => setDraftStep(idx)}
+              onValueCommitted={(idx) => {
+                setDraftStep(null);
+                onDurationChange(LOOP_DURATION_STEPS[idx]);
               }}
-              aria-label="Durée de la boucle"
-              className="grid grid-cols-2 gap-1.5"
+              className="touch-none px-3 select-none"
             >
-              {DURATIONS.map((d) => (
-                <Toggle
-                  key={d}
-                  value={d}
-                  className="min-h-9 cursor-pointer rounded-xl border border-[#1F1B16]/10 bg-white text-xs font-semibold tabular-nums text-[#5C544B] transition hover:border-[#E8921A]/70 hover:text-[#1F1B16] data-[pressed]:border-[#1F1B16] data-[pressed]:bg-[#1F1B16] data-[pressed]:text-[#FAF6EE]"
-                >
-                  {d} min
-                </Toggle>
-              ))}
-            </ToggleGroup>
+              <Slider.Control className="flex h-11 w-full cursor-pointer items-center">
+                <Slider.Track className="relative h-1.5 w-full rounded-full bg-[#EAE0CF]">
+                  <Slider.Indicator className="rounded-full bg-[#1F1B16]" />
+                  {LOOP_DURATION_STEPS.map((step, idx) => (
+                    <span
+                      key={step}
+                      aria-hidden="true"
+                      style={{ left: `${(idx / LAST_STEP) * 100}%` }}
+                      className={`absolute top-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full ${
+                        idx <= shownIdx ? 'bg-[#FAF6EE]' : 'bg-[#5C544B]/55'
+                      }`}
+                    />
+                  ))}
+                  <Slider.Thumb
+                    aria-label="Durée de la boucle"
+                    getAriaValueText={(_, idx) => spokenLoopDuration(LOOP_DURATION_STEPS[idx])}
+                    className="h-5 w-5 rounded-full border-[3px] border-white bg-[#1F1B16] shadow-md ring-1 ring-[#1F1B16]/15 focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[#E8921A]"
+                  />
+                </Slider.Track>
+              </Slider.Control>
+            </Slider.Root>
+            <div
+              aria-hidden="true"
+              className="flex justify-between px-1 text-[10px] font-medium tabular-nums text-[#5C544B]"
+            >
+              <span>{loopDurationLabel(LOOP_DURATION_STEPS[0])}</span>
+              <span>{loopDurationLabel(LOOP_DURATION_STEPS[LAST_STEP])}</span>
+            </div>
+            <p className="mt-1.5 px-1 text-[11px] leading-snug text-[#5C544B]">
+              {DURATION_HINTS[shownStep]}
+            </p>
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>
@@ -372,7 +426,8 @@ export function FilterChipsBar({
           className={`inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-xs font-semibold whitespace-nowrap transition ${baseChipClass}`}
           aria-label="Ajouter un arrêt sur le chemin"
         >
-          <span>+ Arrêt</span>
+          <MapPinPlus weight="bold" size={15} className="shrink-0" aria-hidden="true" />
+          <span>Arrêt</span>
           {isEmbedded && (
             <CaretDown weight="bold" size={13} className="shrink-0 opacity-60" aria-hidden="true" />
           )}

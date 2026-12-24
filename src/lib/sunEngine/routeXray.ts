@@ -1,14 +1,15 @@
 import type * as maplibregl from 'maplibre-gl';
 import * as THREE from 'three';
 import type { RouteLoop } from '../../../shared/types';
-import { buildSmoothedRoute } from '../routeSmoothing';
+import { buildSmoothedRoute, routeBaseColor } from '../routeSmoothing';
 import { sampleAbsoluteTerrainY, type FloatingOrigin } from './coordinates';
 import type { SunMaterials } from './materials';
 
 /**
  * Always-opaque, terrain-conforming smooth 3D route ribbon:
- *  - Rounded corners via distance-clamped quadratic Bézier fillets (`buildSmoothedRoute`)
- *  - Soft vertex-color transitions across Sun / Park / Shade boundaries
+ *  - Curved corners (`buildSmoothedRoute`) with round joins on their outer edge
+ *  - Two layers: greenery on the wide base, sun / shade on the line above it
+ *  - Soft vertex-color transitions along both layers
  *  - Always rendered 100% opaque (`depthTest: false`) so buildings never break or fade legibility
  */
 export class RouteXrayOverlay {
@@ -57,7 +58,7 @@ export class RouteXrayOverlay {
     terrainEnabled: boolean,
     loop: RouteLoop,
     halfWidthPx: number,
-    includeColors: boolean
+    layer: 'base' | 'line'
   ): THREE.BufferGeometry | null {
     const smoothed = buildSmoothedRoute(loop);
     if (smoothed.points.length < 2) {
@@ -96,7 +97,7 @@ export class RouteXrayOverlay {
     ) => {
       positions.push(x, y, z);
       extrudes.push(nx, widthPx, nz);
-      if (includeColors) colors.push(r, g, b);
+      colors.push(r, g, b);
     };
 
     const pushRoundCap = (
@@ -120,6 +121,7 @@ export class RouteXrayOverlay {
       }
     };
 
+    const color = new THREE.Color();
     const pts: { x: number; y: number; z: number; r: number; g: number; b: number }[] = [];
     for (let i = 0; i < smoothed.points.length; i++) {
       const sp = smoothed.points[i];
@@ -128,7 +130,10 @@ export class RouteXrayOverlay {
       if (prev && Math.hypot(x - prev.x, z - prev.z) < 0.08) continue;
       const y = sampleY(sp.lon, sp.lat, x, z);
       if (y === null) return null;
-      pts.push({ x, y, z, r: sp.r, g: sp.g, b: sp.b });
+      const [r, g, b] = layer === 'base' ? routeBaseColor(sp.green) : [sp.r, sp.g, sp.b];
+      // Vertex colors are linear in Three.js: without this, the line renders paler than its legend
+      color.setRGB(r, g, b, THREE.SRGBColorSpace);
+      pts.push({ x, y, z, r: color.r, g: color.g, b: color.b });
     }
 
     if (pts.length < 2) {
@@ -147,26 +152,26 @@ export class RouteXrayOverlay {
       segNormals.push({ nx: -uz, nz: ux, ux, uz });
     }
 
-    const pushBevelJoin = (
+    /** Fills the wedge that opens between two segments, on the outer edge of the turn. */
+    const pushRoundJoin = (
       p: { x: number; y: number; z: number; r: number; g: number; b: number },
       prevNx: number,
       prevNz: number,
       nx: number,
       nz: number
     ) => {
-      const cross = prevNx * nz - prevNz * nx;
-      if (Math.abs(cross) <= 0.02) return;
-      const sign = cross > 0 ? 1 : -1;
-      const mx = prevNx + nx;
-      const mz = prevNz + nz;
-      const mLen = Math.hypot(mx, mz) || 1;
-      pushVert(p.x, p.y, p.z, 0, 0, 0, p.r, p.g, p.b);
-      pushVert(p.x, p.y, p.z, prevNx * sign, prevNz * sign, halfWidthPx, p.r, p.g, p.b);
-      pushVert(p.x, p.y, p.z, (mx / mLen) * sign, (mz / mLen) * sign, halfWidthPx, p.r, p.g, p.b);
-
-      pushVert(p.x, p.y, p.z, 0, 0, 0, p.r, p.g, p.b);
-      pushVert(p.x, p.y, p.z, (mx / mLen) * sign, (mz / mLen) * sign, halfWidthPx, p.r, p.g, p.b);
-      pushVert(p.x, p.y, p.z, nx * sign, nz * sign, halfWidthPx, p.r, p.g, p.b);
+      const turn = Math.atan2(prevNx * nz - prevNz * nx, prevNx * nx + prevNz * nz);
+      if (Math.abs(turn) < 1e-3) return;
+      const outer = turn > 0 ? -1 : 1;
+      const startAngle = Math.atan2(prevNz * outer, prevNx * outer);
+      const steps = Math.ceil(Math.abs(turn) / 0.3);
+      for (let s = 0; s < steps; s++) {
+        const a0 = startAngle + (turn * s) / steps;
+        const a1 = startAngle + (turn * (s + 1)) / steps;
+        pushVert(p.x, p.y, p.z, 0, 0, 0, p.r, p.g, p.b);
+        pushVert(p.x, p.y, p.z, Math.cos(a0), Math.sin(a0), halfWidthPx, p.r, p.g, p.b);
+        pushVert(p.x, p.y, p.z, Math.cos(a1), Math.sin(a1), halfWidthPx, p.r, p.g, p.b);
+      }
     };
 
     for (let i = 0; i < segNormals.length; i++) {
@@ -176,7 +181,7 @@ export class RouteXrayOverlay {
 
       if (i > 0) {
         const prevN = segNormals[i - 1];
-        pushBevelJoin(a, prevN.nx, prevN.nz, nx, nz);
+        pushRoundJoin(a, prevN.nx, prevN.nz, nx, nz);
       }
 
       pushVert(a.x, a.y, a.z, -nx, -nz, halfWidthPx, a.r, a.g, a.b);
@@ -191,7 +196,7 @@ export class RouteXrayOverlay {
     if (smoothed.isClosed && segNormals.length >= 2) {
       const firstN = segNormals[0];
       const lastN = segNormals[segNormals.length - 1];
-      pushBevelJoin(pts[0], lastN.nx, lastN.nz, firstN.nx, firstN.nz);
+      pushRoundJoin(pts[0], lastN.nx, lastN.nz, firstN.nx, firstN.nz);
     } else if (segNormals.length >= 1) {
       const firstPt = pts[0];
       const firstN = segNormals[0];
@@ -205,9 +210,7 @@ export class RouteXrayOverlay {
     if (positions.length === 0) return geom;
     geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     geom.setAttribute('aExtrude', new THREE.Float32BufferAttribute(extrudes, 3));
-    if (includeColors) {
-      geom.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-    }
+    geom.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
     return geom;
   }
 
@@ -226,9 +229,9 @@ export class RouteXrayOverlay {
       return;
     }
 
-    const casingGeom = this.buildGeometry(map, terrainEnabled, this.activeRoute, 5.4, false);
+    const casingGeom = this.buildGeometry(map, terrainEnabled, this.activeRoute, 6.2, 'base');
     const coreGeom = casingGeom
-      ? this.buildGeometry(map, terrainEnabled, this.activeRoute, 3.1, true)
+      ? this.buildGeometry(map, terrainEnabled, this.activeRoute, 3.1, 'line')
       : null;
     if (!casingGeom || !coreGeom) {
       casingGeom?.dispose();

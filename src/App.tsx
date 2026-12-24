@@ -52,6 +52,8 @@ import { FilterChipsBar } from './components/FilterChipsBar';
 import { RouteDeck } from './components/RouteDeck';
 import { WalkHud } from './components/WalkHud';
 import { MapClickMenu } from './components/MapClickMenu';
+import { formatDuration } from './lib/duration';
+import { DEFAULT_LOOP_DURATION_MIN, LOOP_DURATION_STEPS } from '../shared/loopDuration';
 import { MapAttribution } from './components/MapAttribution';
 import { IosInstallDialog } from './components/IosInstallDialog';
 import { PerfDebugOverlay } from './components/PerfDebugOverlay';
@@ -77,9 +79,14 @@ function detectIosNonStandalone(): boolean {
 const LAST_START_STORAGE_KEY = 'lezarde:lastStart:v1';
 const SESSION_PREFS_STORAGE_KEY = 'lezarde:prefs:v1';
 const SESSION_PREFS_TTL_MS = 6 * 3600 * 1000;
-const VALID_DURATIONS = new Set([15, 25, 35, 50]);
+const VALID_DURATIONS = new Set<number>(LOOP_DURATION_STEPS);
 const VALID_STOPS = new Set<StopCategory>(['none', 'cafe', 'restaurant', 'bakery', 'bar', 'park']);
 const VALID_PREFS = new Set<SunPreference>(['auto', 'sun', 'shade']);
+
+interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
 
 interface SavedSessionPrefs {
   durationMin: number;
@@ -100,7 +107,7 @@ function readSavedSessionPrefs(): SavedSessionPrefs | null {
       durationMin:
         typeof p.durationMin === 'number' && VALID_DURATIONS.has(p.durationMin)
           ? p.durationMin
-          : 25,
+          : DEFAULT_LOOP_DURATION_MIN,
       stopType: p.stopType && VALID_STOPS.has(p.stopType) ? p.stopType : 'none',
       sunPreference:
         p.sunPreference && VALID_PREFS.has(p.sunPreference) ? p.sunPreference : 'auto',
@@ -307,7 +314,7 @@ export function App() {
   const [minutesOfDay, setMinutesOfDay] = useState(780);
   const [mobileDeckCollapsed, setMobileDeckCollapsed] = useState(false);
 
-  const [durationMin, setDurationMin] = useState<number>(() => initialSavedPrefs?.durationMin ?? 25);
+  const [durationMin, setDurationMin] = useState<number>(() => initialSavedPrefs?.durationMin ?? DEFAULT_LOOP_DURATION_MIN);
   const [stopType, setStopType] = useState<StopCategory>(() => initialSavedPrefs?.stopType ?? 'none');
   const [sunPreference, setSunPreference] = useState<SunPreference>(() => initialSavedPrefs?.sunPreference ?? 'auto');
   const mapBearingRef = useRef(0);
@@ -385,7 +392,7 @@ export function App() {
   const [isIosInstallable] = useState(() => detectIosNonStandalone());
   const [iosInstallOpen, setIosInstallOpen] = useState(false);
 
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ msg: string; action?: ToastAction } | null>(null);
   const [benchSunOverride, setBenchSunOverride] = useState<SunPosition | null>(null);
   const [announcement, setAnnouncement] = useState('');
   const toastTimerRef = useRef<number | null>(null);
@@ -396,8 +403,8 @@ export function App() {
     return weather.timezoneAbbreviation || 'heure locale';
   }, [weather?.timezone, weather?.timezoneAbbreviation, browserTimeZone]);
 
-  const showToast = useCallback((msg: string, ms = 3600) => {
-    setToast(msg);
+  const showToast = useCallback((msg: string, ms = 3600, action?: ToastAction) => {
+    setToast({ msg, action });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), ms);
   }, []);
@@ -1146,7 +1153,7 @@ export function App() {
             ? 'parcours par ciel couvert'
             : 'parcours de nuit';
       setAnnouncement(
-        `${nextLoops.length} idées de balades trouvées. ${top.title}, ${top.durationMin} minutes, ${sunDesc}.`
+        `${nextLoops.length} idées de balades trouvées. ${top.title}, ${formatDuration(top.durationMin)}, ${sunDesc}.`
       );
     }
   }, []);
@@ -1506,6 +1513,23 @@ export function App() {
     }
   }, []);
 
+  /** Touch: the held point becomes the start at once. The toast turns it into the destination instead. */
+  const handleMapLongPress = ({ lat, lon }: LatLon) => {
+    const prevStart = start;
+    const wasGps = isStartGps;
+    void reverseAndApplyStart(lat, lon);
+    showToast('Départ placé ici', 6000, {
+      label: 'Plutôt y aller',
+      onClick: () => {
+        reverseStartAbortRef.current?.abort();
+        setIsStartGps(wasGps);
+        setStart(prevStart);
+        setStartInput(wasGps ? '' : prevStart.label);
+        void reverseAndApplyDest(lat, lon);
+      },
+    });
+  };
+
   const handleSwapEndpoints = () => {
     if (!destination) return;
     userChoseStartRef.current = true;
@@ -1675,7 +1699,7 @@ export function App() {
           ? `${Math.max(0, 100 - loop.sunPct)}% à l’ombre`
           : `${loop.sunPct}% au soleil`
         : 'En balade';
-      setWalkMetrics(`${walkPrefix} · ${loop.durationMin} min (${km} km)`);
+      setWalkMetrics(`${walkPrefix} · ${formatDuration(loop.durationMin)} (${km} km)`);
 
       await acquireWakeLock(sessionId);
       if (walkSessionIdRef.current !== sessionId) return;
@@ -1806,8 +1830,16 @@ export function App() {
     setDestInput('');
     setMode('loop');
     setPickedPoint(null);
-    showToast('Arrivée retirée · retour en boucle', 2200);
-  }, [showToast]);
+    showToast('Arrivée retirée', 6000, {
+      label: 'Annuler',
+      onClick: () => {
+        if (!destination) return;
+        setMode('point-to-point');
+        setDestination(destination);
+        setDestInput(destination.label);
+      },
+    });
+  }, [destination, showToast]);
 
   const handleModeChange = useCallback((nextMode: RouteMode) => {
     setMode(nextMode);
@@ -1959,8 +1991,7 @@ export function App() {
           followGps={followGps}
           onSelectLoop={handleUserSelectLoop}
           onPickMapPoint={(pt) => setPickedPoint(pt)}
-          onDragStartPin={(lat, lon) => void reverseAndApplyStart(lat, lon)}
-          onDragEndPin={(lat, lon) => void reverseAndApplyDest(lat, lon)}
+          onLongPress={handleMapLongPress}
           onClickEndPin={handleExitPointToPoint}
           onUserDragMap={() => {
             if (walkingLoop && followGps) setFollowGps(false);
@@ -2041,7 +2072,7 @@ export function App() {
                       <i className="h-2.5 w-2.5 rounded-full bg-[#E8921A]" /> Au soleil
                     </span>
                     <span className="inline-flex items-center gap-1.5">
-                      <i className="h-2.5 w-2.5 rounded-full bg-[#4D7C5F]" /> Parcs &amp; bois
+                      <i className="h-2.5 w-2.5 rounded-full border-2 border-[#6B9A7C] bg-white" /> Parcs &amp; bois
                     </span>
                     <span className="inline-flex items-center gap-1.5">
                       <i className="h-2.5 w-2.5 rounded-full bg-[#4A5D73]" /> À l’ombre
@@ -2050,7 +2081,7 @@ export function App() {
                 ) : (
                   <>
                     <span className="inline-flex items-center gap-1.5">
-                      <i className="h-2.5 w-2.5 rounded-full bg-[#4A5D73]" />
+                      <i className={`h-2.5 w-2.5 rounded-full ${effectiveSkyCondition === 'night' ? 'bg-[#9DB2CC]' : 'bg-[#4A5D73]'}`} />
                       <WeatherIcon
                         skyCondition={effectiveSkyCondition}
                         weatherLabel={currentWeatherSlot?.weatherLabel}
@@ -2063,7 +2094,7 @@ export function App() {
                           : 'Nuit'}
                     </span>
                     <span className="inline-flex items-center gap-1.5">
-                      <i className="h-2.5 w-2.5 rounded-full bg-[#4D7C5F]" /> Parcs &amp; bois
+                      <i className="h-2.5 w-2.5 rounded-full border-2 border-[#6B9A7C] bg-white" /> Parcs &amp; bois
                     </span>
                   </>
                 )}
@@ -2155,9 +2186,21 @@ export function App() {
           <div
             role="status"
             aria-live="polite"
-            className="absolute top-[calc(max(12px,env(safe-area-inset-top))+96px)] left-1/2 z-30 max-w-[min(92dvw,420px)] -translate-x-1/2 rounded-full bg-[#1F1B16]/94 px-4 py-2 text-center text-xs font-medium text-[#FAF6EE] shadow-xl md:top-[calc(max(14px,env(safe-area-inset-top))+56px)]"
+            className="absolute top-[calc(max(12px,env(safe-area-inset-top))+96px)] left-1/2 z-30 w-max max-w-[min(92dvw,420px)] -translate-x-1/2 rounded-full bg-[#1F1B16]/94 px-4 py-2 text-center text-xs font-medium text-[#FAF6EE] shadow-xl md:top-[calc(max(14px,env(safe-area-inset-top))+56px)]"
           >
-            {toast}
+            {toast.msg}
+            {toast.action && (
+              <button
+                type="button"
+                onClick={() => {
+                  toast.action?.onClick();
+                  setToast(null);
+                }}
+                className="-my-2 ml-1 min-h-10 cursor-pointer px-2 font-bold underline underline-offset-2"
+              >
+                {toast.action.label}
+              </button>
+            )}
           </div>
         )}
 
@@ -2245,7 +2288,7 @@ export function App() {
                           <i className="h-2 w-2 rounded-full bg-[#E8921A]" /> Soleil
                         </span>
                         <span className="inline-flex items-center gap-1">
-                          <i className="h-2 w-2 rounded-full bg-[#4D7C5F]" /> Parcs
+                          <i className="h-2 w-2 rounded-full border-2 border-[#6B9A7C] bg-white" /> Parcs
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <i className="h-2 w-2 rounded-full bg-[#4A5D73]" /> Ombre
@@ -2254,10 +2297,10 @@ export function App() {
                     ) : (
                       <>
                         <span className="inline-flex items-center gap-1">
-                          <i className="h-2 w-2 rounded-full bg-[#4A5D73]" /> Trajet
+                          <i className={`h-2 w-2 rounded-full ${effectiveSkyCondition === 'night' ? 'bg-[#9DB2CC]' : 'bg-[#4A5D73]'}`} /> Trajet
                         </span>
                         <span className="inline-flex items-center gap-1">
-                          <i className="h-2 w-2 rounded-full bg-[#4D7C5F]" /> Parcs
+                          <i className="h-2 w-2 rounded-full border-2 border-[#6B9A7C] bg-white" /> Parcs
                         </span>
                       </>
                     )}

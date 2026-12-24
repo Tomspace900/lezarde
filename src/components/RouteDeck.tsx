@@ -3,6 +3,7 @@ import { CaretUp, NavigationArrow } from '@phosphor-icons/react';
 import type { RouteLoop, RouteMode } from '../../shared/types';
 import { SunLoader } from './Icons';
 import { RouteCard } from './RouteCard';
+import { formatDuration } from '../lib/duration';
 
 interface RouteDeckProps {
   layout: 'mobile' | 'desktop';
@@ -194,7 +195,7 @@ export function RouteDeck({
       const isShade = hasDirectSun && activeLoop.effectivePreference === 'shade';
       const pct = isShade ? Math.max(0, 100 - activeLoop.sunPct) : activeLoop.sunPct;
       const greenPct = Math.max(0, Math.min(100, activeLoop.greenPct ?? 0));
-      const parts = [`${activeLoop.durationMin} min`, `${km} km`];
+      const parts = [formatDuration(activeLoop.durationMin), `${km} km`];
       if (hasDirectSun) {
         parts.push(`${pct}% ${isShade ? 'frais' : 'soleil'}`);
       } else if (greenPct >= 8) {

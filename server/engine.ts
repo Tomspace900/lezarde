@@ -9,6 +9,11 @@ import {
   type SunPreference,
 } from '../shared/types.js';
 import {
+  DEFAULT_LOOP_DURATION_MIN,
+  MAX_LOOP_DURATION_MIN,
+  MIN_LOOP_DURATION_MIN,
+} from '../shared/loopDuration.js';
+import {
   BUILDING_TILE_ZOOM,
   loadBuildingsForBbox,
   loadBuildingsForPoint,
@@ -30,6 +35,9 @@ import {
 } from './tiles.js';
 import { loadVegetationForZ15Tile } from './vegetationTiles.js';
 import { getLocalWeather, getWeatherAndTimezoneForTime } from './weather/index.js';
+
+/** Covers the farthest point of the longest loop offered */
+const LOOP_AREA_RADIUS_M = 1350;
 
 const VALID_STOPS = new Set<StopCategory>(['none', 'cafe', 'restaurant', 'bakery', 'bar', 'park']);
 
@@ -610,7 +618,13 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
     max: 180,
     fallback: FALLBACK_LON,
   });
-  const durationMin = clampFiniteParam(url.searchParams, 'duration', 10, 60, 25);
+  const durationMin = clampFiniteParam(
+    url.searchParams,
+    'duration',
+    MIN_LOOP_DURATION_MIN,
+    MAX_LOOP_DURATION_MIN,
+    DEFAULT_LOOP_DURATION_MIN
+  );
   const sunPriority = clampFiniteParam(url.searchParams, 'sunPriority', 0, 1, 0.65);
   if (lat === null || lon === null || durationMin === null || sunPriority === null) {
     return jsonResponse({ error: 'Paramètres d’itinéraire invalides.' }, 400);
@@ -684,9 +698,8 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
       searchBbox = bboxAroundTwoPoints(lat, lon, endLat, endLon, padM);
       maxTiles = straightM > 2200 ? 6 : 4;
     } else {
-      const targetDist = Math.max(700, Math.min(5200, durationMin * 60 * (4500 / 3600)));
-      const loopRadius = Math.min(1350, Math.max(700, targetDist * 0.45));
-      searchBbox = bboxAroundPoint(lat, lon, loopRadius);
+      // Same area for every duration: moving the slider must not wait for new street tiles
+      searchBbox = bboxAroundPoint(lat, lon, LOOP_AREA_RADIUS_M);
       maxTiles = 4;
     }
 

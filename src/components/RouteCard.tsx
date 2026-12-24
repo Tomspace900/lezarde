@@ -12,6 +12,7 @@ import {
 import type { RouteLoop } from '../../shared/types';
 import { downloadLoopGpx } from '../lib/gpx';
 import { GoogleMapsPin, StopIcon, WeatherIcon } from './Icons';
+import { formatDuration } from '../lib/duration';
 
 interface RouteCardProps {
   loop: RouteLoop;
@@ -67,10 +68,13 @@ export function RouteCard({
 
   const greenPct = Math.max(0, Math.min(100, loop.greenPct ?? 0));
   const waterfrontPct = Math.max(0, Math.min(100, loop.waterfrontPct ?? 0));
-  const sunOutGreenPct = hasDirectSun
-    ? Math.max(0, Math.min(100 - greenPct, loop.sunOutsideGreenPct ?? Math.max(0, loop.sunPct - greenPct)))
-    : 0;
-  const shadeOutGreenPct = Math.max(0, 100 - greenPct - sunOutGreenPct);
+  const sunOutGreenPct = Math.min(100 - greenPct, loop.sunOutsideGreenPct ?? Math.max(0, loop.sunPct - greenPct));
+  // Greenery sits across the sun / shade boundary of the bar, so both its sunny and shaded parts show
+  const greenStartPct = !hasDirectSun
+    ? 0
+    : isShadeMode
+      ? Math.max(0, 100 - greenPct - sunOutGreenPct)
+      : sunOutGreenPct;
   const showBottomBar = hasDirectSun || greenPct >= 5;
 
   const badgeToneClass = (() => {
@@ -95,7 +99,7 @@ export function RouteCard({
 
   return (
     <article
-      aria-label={`${loop.title}, ${loop.durationMin} minutes`}
+      aria-label={`${loop.title}, ${formatDuration(loop.durationMin)}`}
       aria-current={isSelected ? 'true' : undefined}
       tabIndex={!showDetails ? 0 : undefined}
       role={!showDetails ? 'button' : undefined}
@@ -139,7 +143,7 @@ export function RouteCard({
               {loop.badge}
             </span>
           )}
-          <h3 className="font-display truncate text-[15px] font-semibold leading-snug tracking-[-0.01em] text-[#1F1B16]">
+          <h3 className="font-display line-clamp-2 text-[15px] font-semibold leading-snug tracking-[-0.01em] text-[#1F1B16]">
             {loop.title}
           </h3>
         </div>
@@ -174,7 +178,7 @@ export function RouteCard({
 
       {/* Single-line Metrics */}
       <p className="flex items-center gap-x-1.5 overflow-hidden whitespace-nowrap text-xs tabular-nums text-[#5C544B]">
-        <span>{loop.durationMin} min</span>
+        <span>{formatDuration(loop.durationMin)}</span>
         <span aria-hidden="true">·</span>
         <span>{km} km</span>
         {loop.elevationGainM !== undefined && loop.elevationGainM >= 15 && (
@@ -258,41 +262,25 @@ export function RouteCard({
         </div>
       )}
 
-      {/* Bottom-Edge 3-Color Composition Bar */}
+      {/* Bottom-Edge Composition Bar: sun / shade split, greenery strip on top of it */}
       {showBottomBar && (
         <div
-          className={`absolute inset-x-0 bottom-0 flex ${isSelected ? 'h-[6px]' : 'h-[4px]'} ${
+          className={`absolute inset-x-0 bottom-0 ${isSelected ? 'h-[6px]' : 'h-[4px]'} ${
             isShadeMode ? 'bg-[#E8921A]/22' : 'bg-[#4A5D73]/22'
           }`}
           aria-hidden="true"
         >
-          {hasDirectSun ? (
-            isShadeMode ? (
-              <>
-                {greenPct > 0 && (
-                  <div className="h-full bg-[#4D7C5F]" style={{ width: `${greenPct}%` }} />
-                )}
-                {shadeOutGreenPct > 0 && (
-                  <div className="h-full bg-[#4A5D73]" style={{ width: `${shadeOutGreenPct}%` }} />
-                )}
-              </>
-            ) : (
-              <>
-                {sunOutGreenPct > 0 && (
-                  <div
-                    className="h-full bg-gradient-to-r from-[#E8921A] to-[#FBBF24]"
-                    style={{ width: `${sunOutGreenPct}%` }}
-                  />
-                )}
-                {greenPct > 0 && (
-                  <div className="h-full bg-[#4D7C5F]" style={{ width: `${greenPct}%` }} />
-                )}
-              </>
-            )
-          ) : (
-            greenPct > 0 && (
-              <div className="h-full bg-[#4D7C5F]" style={{ width: `${greenPct}%` }} />
-            )
+          {hasDirectSun && (
+            <div
+              className={`h-full ${isShadeMode ? 'bg-[#4A5D73]' : 'bg-gradient-to-r from-[#E8921A] to-[#FBBF24]'}`}
+              style={{ width: `${displayPct}%` }}
+            />
+          )}
+          {greenPct > 0 && (
+            <div
+              className="absolute bottom-0 h-1/2 bg-[#4D7C5F]"
+              style={{ left: `${greenStartPct}%`, width: `${greenPct}%` }}
+            />
           )}
         </div>
       )}

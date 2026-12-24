@@ -7,6 +7,8 @@ export interface SmoothedRoutePoint {
   r: number;
   g: number;
   b: number;
+  /** 0 on streets, 1 in parks and woods */
+  green: number;
 }
 
 export interface SmoothedRouteResult {
@@ -16,34 +18,62 @@ export interface SmoothedRouteResult {
 }
 
 const COLOR_SUN: readonly [number, number, number] = [0xe8 / 255, 0x92 / 255, 0x1a / 255]; // #E8921A
-const COLOR_PARK: readonly [number, number, number] = [0x4d / 255, 0x7c / 255, 0x5f / 255]; // #4D7C5F
+const COLOR_GREENERY: readonly [number, number, number] = [0x6b / 255, 0x9a / 255, 0x7c / 255]; // #6B9A7C
+const COLOR_STREET: readonly [number, number, number] = [1, 1, 1];
 const COLOR_SHADE: readonly [number, number, number] = [0x4a / 255, 0x5d / 255, 0x73 / 255]; // #4A5D73
 
-interface RawVertex {
-  lon: number;
-  lat: number;
+interface RouteSample {
   x: number;
   y: number;
   r: number;
   g: number;
   b: number;
+  /** 0 on streets, 1 in parks and woods */
+  green: number;
 }
 
-interface MetricSample {
-  x: number;
-  y: number;
-  lon: number;
-  lat: number;
-  distM: number;
-  r: number;
-  g: number;
-  b: number;
+const SAMPLE_STEP_M = 1.5;
+/** Rounds a right-angle corner by about 2.5 m, and irons out the small jogs of street crossings */
+const CURVE_RADIUS_M = 12;
+const COLOR_BLEND_RADIUS_M = 8;
+const MAX_POINT_GAP_M = 4;
+const MAX_TURN_RAD = 0.05;
+
+/** Weights by distance in samples: 1 at the center, 0 at `radiusM`. */
+function raisedCosineWeights(radiusM: number, stepM: number, sampleCount: number): number[] {
+  const reach = Math.min(Math.floor(radiusM / stepM), Math.floor((sampleCount - 1) / 2));
+  return Array.from({ length: reach + 1 }, (_, k) => 0.5 * (1 + Math.cos((Math.PI * k * stepM) / radiusM)));
 }
 
-function segmentColor(inSun: boolean, inGreenery: boolean): readonly [number, number, number] {
-  if (inGreenery) return COLOR_PARK;
-  if (inSun) return COLOR_SUN;
-  return COLOR_SHADE;
+function weightedMean(
+  samples: RouteSample[],
+  center: number,
+  weights: number[],
+  wrap: boolean,
+  maxReach: number,
+  read: (sample: RouteSample) => number[]
+): number[] {
+  const n = samples.length;
+  const sums = read(samples[center]);
+  let total = 1;
+  const reach = Math.min(weights.length - 1, maxReach);
+  for (let k = -reach; k <= reach; k++) {
+    const j = wrap ? (center + k + n) % n : center + k;
+    if (k === 0 || j < 0 || j >= n) continue;
+    const weight = weights[Math.abs(k)];
+    read(samples[j]).forEach((v, c) => (sums[c] += v * weight));
+    total += weight;
+  }
+  return sums.map((v) => v / total);
+}
+
+/** Base layer under the sun / shade line: white on streets, green in parks and woods. */
+export function routeBaseColor(green: number): [number, number, number] {
+  return [
+    COLOR_STREET[0] + (COLOR_GREENERY[0] - COLOR_STREET[0]) * green,
+    COLOR_STREET[1] + (COLOR_GREENERY[1] - COLOR_STREET[1]) * green,
+    COLOR_STREET[2] + (COLOR_GREENERY[2] - COLOR_STREET[2]) * green,
+  ];
 }
 
 function rgbToHex(r: number, g: number, b: number): string {
@@ -55,9 +85,9 @@ function rgbToHex(r: number, g: number, b: number): string {
 
 /**
  * Turns a segmented walk loop into a single continuous polyline with:
- *  1. Distance-clamped quadratic Bézier corner fillets (keeps straight streets exact, rounds sharp turns).
- *  2. Fine resampling around Sun / Shade / Park color transitions.
- *  3. Smooth arc-length color blending (~14 m transition window) so color changes melt softly.
+ *  1. Resampling at a constant step.
+ *  2. Position smoothing along the path: straight streets stay exact, corners become even curves.
+ *  3. Color blending along the path (~16 m window) so sun / shade and greenery changes melt softly.
  */
 export function buildSmoothedRoute(loop: RouteLoop): SmoothedRouteResult {
   const segs = loop.segments;
@@ -91,11 +121,12 @@ export function buildSmoothedRoute(loop: RouteLoop): SmoothedRouteResult {
   ];
 
   // 1. Flatten segments into an ordered list of local-meter vertices carrying raw segment color
-  const raw: RawVertex[] = [];
+  const raw: RouteSample[] = [];
   for (const seg of segs) {
     const coords = seg.coords;
     if (!coords || coords.length < 2) continue;
-    const [r, g, b] = segmentColor(seg.inSun, Boolean(seg.inGreenery));
+    const [r, g, b] = seg.inSun ? COLOR_SUN : COLOR_SHADE;
+    const green = seg.inGreenery ? 1 : 0;
     for (let i = 0; i < coords.length; i++) {
       const [lon, lat] = coords[i];
       const [x, y] = toXY(lon, lat);
@@ -104,7 +135,7 @@ export function buildSmoothedRoute(loop: RouteLoop): SmoothedRouteResult {
         // Keep the incoming segment's color on the shared vertex if it's the start of a new segment
         continue;
       }
-      raw.push({ lon, lat, x, y, r, g, b });
+      raw.push({ x, y, r, g, b, green });
     }
   }
 
@@ -122,214 +153,102 @@ export function buildSmoothedRoute(loop: RouteLoop): SmoothedRouteResult {
     raw.pop();
   }
 
-  // 2. Round corners with distance-clamped quadratic Bézier fillets (max fillet 6.5 m)
-  const MAX_FILLET_M = 6.5;
-  const FILLET_STEPS = 4;
-  const filleted: RawVertex[] = [];
-  const n = raw.length;
-
-  for (let i = 0; i < n; i++) {
-    const isEndpoint = !isClosed && (i === 0 || i === n - 1);
-    const curr = raw[i];
-    if (isEndpoint) {
-      filleted.push(curr);
-      continue;
+  // 2. Resample at a constant step, so the smoothing below weighs both sides of a corner equally
+  const path = isClosed ? [...raw, raw[0]] : raw;
+  let rawLengthM = 0;
+  for (let i = 1; i < path.length; i++) {
+    rawLengthM += Math.hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y);
+  }
+  if (rawLengthM < 0.5) return { points: [], totalLengthM: 0, isClosed: false };
+  const stepCount = Math.max(2, Math.ceil(rawLengthM / SAMPLE_STEP_M));
+  const step = rawLengthM / stepCount;
+  const samples: RouteSample[] = [];
+  let segEnd = 1;
+  let segStartM = 0;
+  // A closed loop leaves out its last sample, which is the first one again
+  const sampleCount = isClosed ? stepCount : stepCount + 1;
+  for (let i = 0; i < sampleCount; i++) {
+    const distM = i * step;
+    let from = path[segEnd - 1];
+    let to = path[segEnd];
+    let segLen = Math.hypot(to.x - from.x, to.y - from.y);
+    while (segEnd < path.length - 1 && distM > segStartM + segLen) {
+      segStartM += segLen;
+      segEnd++;
+      from = to;
+      to = path[segEnd];
+      segLen = Math.hypot(to.x - from.x, to.y - from.y);
     }
-
-    const prev = raw[(i - 1 + n) % n];
-    const next = raw[(i + 1) % n];
-
-    const vInX = curr.x - prev.x;
-    const vInY = curr.y - prev.y;
-    const lenIn = Math.hypot(vInX, vInY);
-
-    const vOutX = next.x - curr.x;
-    const vOutY = next.y - curr.y;
-    const lenOut = Math.hypot(vOutX, vOutY);
-
-    if (lenIn < 0.8 || lenOut < 0.8) {
-      filleted.push(curr);
-      continue;
-    }
-
-    const uxIn = vInX / lenIn;
-    const uyIn = vInY / lenIn;
-    const uxOut = vOutX / lenOut;
-    const uyOut = vOutY / lenOut;
-    const dot = uxIn * uxOut + uyIn * uyOut;
-
-    // Straight or near-straight continuation (> ~170°): keep original vertex
-    if (dot > 0.985) {
-      filleted.push(curr);
-      continue;
-    }
-
-    // Clamp fillet offset so we never overlap neighboring fillets or cut away tight switchbacks
-    const fillet = Math.min(MAX_FILLET_M, lenIn * 0.36, lenOut * 0.36);
-    if (fillet < 0.6) {
-      filleted.push(curr);
-      continue;
-    }
-
-    const p0x = curr.x - uxIn * fillet;
-    const p0y = curr.y - uyIn * fillet;
-    const p2x = curr.x + uxOut * fillet;
-    const p2y = curr.y + uyOut * fillet;
-
-    for (let s = 0; s <= FILLET_STEPS; s++) {
-      const t = s / FILLET_STEPS;
-      const mt = 1 - t;
-      const bx = mt * mt * p0x + 2 * mt * t * curr.x + t * t * p2x;
-      const by = mt * mt * p0y + 2 * mt * t * curr.y + t * t * p2y;
-      const [lon, lat] = toLonLat(bx, by);
-      const r = prev.r * (1 - t) + next.r * t;
-      const g = prev.g * (1 - t) + next.g * t;
-      const b = prev.b * (1 - t) + next.b * t;
-      const last = filleted[filleted.length - 1];
-      if (!last || Math.hypot(bx - last.x, by - last.y) >= 0.25) {
-        filleted.push({ lon, lat, x: bx, y: by, r, g, b });
-      }
-    }
+    const t = segLen > 0 ? Math.min(1, (distM - segStartM) / segLen) : 1;
+    samples.push({
+      x: from.x + (to.x - from.x) * t,
+      y: from.y + (to.y - from.y) * t,
+      r: to.r,
+      g: to.g,
+      b: to.b,
+      green: to.green,
+    });
   }
 
-  if (isClosed && filleted.length >= 3) {
-    filleted.push({ ...filleted[0] });
-  }
+  // 3. Smooth positions, then colors, along the path
+  const curveWeights = raisedCosineWeights(CURVE_RADIUS_M, step, sampleCount);
+  const colorWeights = raisedCosineWeights(COLOR_BLEND_RADIUS_M, step, sampleCount);
+  const smooth = samples.map((_, i): RouteSample => {
+    // Shrinking the window near the ends of an open route keeps its start and arrival in place
+    const curveReach = isClosed ? Infinity : Math.min(i, sampleCount - 1 - i);
+    const [x, y] = weightedMean(samples, i, curveWeights, isClosed, curveReach, (p) => [p.x, p.y]);
+    const [r, g, b, green] = weightedMean(samples, i, colorWeights, isClosed, Infinity, (p) => [
+      p.r,
+      p.g,
+      p.b,
+      p.green,
+    ]);
+    return { x, y, r, g, b, green };
+  });
+  if (isClosed) smooth.push(smooth[0]);
 
-  // 3. Subdivide segments <= 4 m so color transitions & terrain draping have smooth resolution
-  const MAX_STEP_M = 4.0;
-  const dense: MetricSample[] = [];
-  let cumDist = 0;
-
-  for (let i = 0; i < filleted.length; i++) {
-    const cur = filleted[i];
-    if (i === 0) {
-      dense.push({
-        x: cur.x,
-        y: cur.y,
-        lon: cur.lon,
-        lat: cur.lat,
-        distM: 0,
-        r: cur.r,
-        g: cur.g,
-        b: cur.b,
-      });
-      continue;
+  // 4. Straight, single-color stretches need few points: keep the detail for curves and blends
+  const points: SmoothedRoutePoint[] = [];
+  let totalLengthM = 0;
+  let keptDistM = 0;
+  let keptHeading = 0;
+  for (let i = 0; i < smooth.length; i++) {
+    const p = smooth[i];
+    if (i > 0) totalLengthM += Math.hypot(p.x - smooth[i - 1].x, p.y - smooth[i - 1].y);
+    const next = smooth[i + 1];
+    if (i > 0 && next) {
+      const heading = Math.atan2(next.y - p.y, next.x - p.x);
+      const turn = Math.abs(Math.atan2(Math.sin(heading - keptHeading), Math.cos(heading - keptHeading)));
+      const last = points[points.length - 1];
+      const blending = Math.abs(p.r - last.r) + Math.abs(p.green - last.green) > 0.02;
+      if (turn < MAX_TURN_RAD && !blending && totalLengthM - keptDistM < MAX_POINT_GAP_M) continue;
+      keptHeading = heading;
+    } else if (next) {
+      keptHeading = Math.atan2(next.y - p.y, next.x - p.x);
     }
-    const prev = filleted[i - 1];
-    const segLen = Math.hypot(cur.x - prev.x, cur.y - prev.y);
-    if (segLen < 0.15) continue;
-    const steps = Math.max(1, Math.ceil(segLen / MAX_STEP_M));
-    for (let s = 1; s <= steps; s++) {
-      const t = s / steps;
-      const x = prev.x + (cur.x - prev.x) * t;
-      const y = prev.y + (cur.y - prev.y) * t;
-      const [lon, lat] = s === steps ? [cur.lon, cur.lat] : toLonLat(x, y);
-      cumDist += segLen / steps;
-      dense.push({
-        x,
-        y,
-        lon,
-        lat,
-        distM: cumDist,
-        r: cur.r,
-        g: cur.g,
-        b: cur.b,
-      });
-    }
-  }
-
-  const totalLengthM = cumDist;
-  if (dense.length < 2 || totalLengthM < 0.5) {
-    return { points: [], totalLengthM: 0, isClosed: false };
-  }
-
-  // 4. Smooth color transitions along arc length using a raised-cosine kernel (radius = 8 m -> 16 m soft blend)
-  const BLEND_RADIUS_M = 8.0;
-  const m = dense.length;
-  const points: SmoothedRoutePoint[] = new Array(m);
-
-  for (let i = 0; i < m; i++) {
-    const centerDist = dense[i].distM;
-    let wSum = 0;
-    let rSum = 0;
-    let gSum = 0;
-    let bSum = 0;
-
-    // Scan backward within BLEND_RADIUS_M
-    for (let j = i; j >= 0; j--) {
-      const d = centerDist - dense[j].distM;
-      if (d > BLEND_RADIUS_M) break;
-      const w = 0.5 * (1 + Math.cos((Math.PI * d) / BLEND_RADIUS_M));
-      wSum += w;
-      rSum += dense[j].r * w;
-      gSum += dense[j].g * w;
-      bSum += dense[j].b * w;
-    }
-
-    // Scan forward within BLEND_RADIUS_M
-    for (let j = i + 1; j < m; j++) {
-      const d = dense[j].distM - centerDist;
-      if (d > BLEND_RADIUS_M) break;
-      const w = 0.5 * (1 + Math.cos((Math.PI * d) / BLEND_RADIUS_M));
-      wSum += w;
-      rSum += dense[j].r * w;
-      gSum += dense[j].g * w;
-      bSum += dense[j].b * w;
-    }
-
-    // Wrap around closed loops so start/end join has a seamless color blend too
-    if (isClosed && totalLengthM > BLEND_RADIUS_M * 2) {
-      if (centerDist < BLEND_RADIUS_M) {
-        for (let j = m - 2; j >= 0; j--) {
-          const d = centerDist + (totalLengthM - dense[j].distM);
-          if (d > BLEND_RADIUS_M) break;
-          const w = 0.5 * (1 + Math.cos((Math.PI * d) / BLEND_RADIUS_M));
-          wSum += w;
-          rSum += dense[j].r * w;
-          gSum += dense[j].g * w;
-          bSum += dense[j].b * w;
-        }
-      } else if (totalLengthM - centerDist < BLEND_RADIUS_M) {
-        for (let j = 1; j < m; j++) {
-          const d = totalLengthM - centerDist + dense[j].distM;
-          if (d > BLEND_RADIUS_M) break;
-          const w = 0.5 * (1 + Math.cos((Math.PI * d) / BLEND_RADIUS_M));
-          wSum += w;
-          rSum += dense[j].r * w;
-          gSum += dense[j].g * w;
-          bSum += dense[j].b * w;
-        }
-      }
-    }
-
-    const invW = wSum > 0 ? 1 / wSum : 1;
-    points[i] = {
-      lon: dense[i].lon,
-      lat: dense[i].lat,
-      distM: centerDist,
-      r: rSum * invW,
-      g: gSum * invW,
-      b: bSum * invW,
-    };
+    const [lon, lat] = toLonLat(p.x, p.y);
+    points.push({ lon, lat, distM: totalLengthM, r: p.r, g: p.g, b: p.b, green: p.green });
+    keptDistM = totalLengthM;
   }
 
   return { points, totalLengthM, isClosed };
 }
 
 /**
- * Builds a single smoothed GeoJSON LineString + MapLibre `line-gradient` expression
+ * Builds a single smoothed GeoJSON LineString + MapLibre `line-gradient` expressions (line and base)
  * for crisp 2D / zoomed-out rendering with rounded turns and smooth color transitions.
  */
 export function buildMapLibreSmoothRoute(loop: RouteLoop): {
   featureCollection: GeoJSON.FeatureCollection;
   lineGradient: unknown[] | null;
+  baseGradient: unknown[] | null;
 } {
   const smoothed = buildSmoothedRoute(loop);
   if (smoothed.points.length < 2 || smoothed.totalLengthM <= 0) {
     return {
       featureCollection: { type: 'FeatureCollection', features: [] },
       lineGradient: null,
+      baseGradient: null,
     };
   }
 
@@ -348,41 +267,29 @@ export function buildMapLibreSmoothRoute(loop: RouteLoop): {
     ],
   };
 
-  // Sample strictly ascending progress stops (max ~80 stops to keep MapLibre expression fast & crisp)
-  const MAX_STOPS = 80;
-  const step = Math.max(1, Math.floor((smoothed.points.length - 1) / (MAX_STOPS - 1)));
-  const expr: unknown[] = ['interpolate', ['linear'], ['line-progress']];
-  let lastProgress = -1;
+  return {
+    featureCollection,
+    lineGradient: buildLineGradient(smoothed, (p) => rgbToHex(p.r, p.g, p.b)),
+    baseGradient: buildLineGradient(smoothed, (p) => rgbToHex(...routeBaseColor(p.green))),
+  };
+}
 
-  for (let i = 0; i < smoothed.points.length; i += step) {
-    const p = smoothed.points[i];
-    const progress = Math.max(0, Math.min(1, p.distM / smoothed.totalLengthM));
-    if (progress <= lastProgress + 1e-4) continue;
-    expr.push(Number(progress.toFixed(4)), rgbToHex(p.r, p.g, p.b));
+/** `line-gradient` with a stop only where the color changes, so long routes keep every transition. */
+function buildLineGradient(
+  { points, totalLengthM }: SmoothedRouteResult,
+  colorOf: (p: SmoothedRoutePoint) => string
+): unknown[] {
+  const colors = points.map(colorOf);
+  const last = points.length - 1;
+  const expr: unknown[] = ['interpolate', ['linear'], ['line-progress'], 0, colors[0]];
+  let lastProgress = 0;
+  for (let i = 1; i < last; i++) {
+    if (colors[i] === colors[i - 1] && colors[i] === colors[i + 1]) continue;
+    const progress = Number((points[i].distM / totalLengthM).toFixed(5));
+    if (progress <= lastProgress || progress >= 1) continue;
+    expr.push(progress, colors[i]);
     lastProgress = progress;
   }
-
-  const lastPt = smoothed.points[smoothed.points.length - 1];
-  if (lastProgress < 0.9999) {
-    expr.push(1, rgbToHex(lastPt.r, lastPt.g, lastPt.b));
-  }
-
-  // MapLibre requires at least 2 stops (length >= 7)
-  if (expr.length < 7) {
-    const firstPt = smoothed.points[0];
-    return {
-      featureCollection,
-      lineGradient: [
-        'interpolate',
-        ['linear'],
-        ['line-progress'],
-        0,
-        rgbToHex(firstPt.r, firstPt.g, firstPt.b),
-        1,
-        rgbToHex(lastPt.r, lastPt.g, lastPt.b),
-      ],
-    };
-  }
-
-  return { featureCollection, lineGradient: expr };
+  expr.push(1, colors[last]);
+  return expr;
 }

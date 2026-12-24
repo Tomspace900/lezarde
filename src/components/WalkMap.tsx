@@ -81,8 +81,8 @@ interface WalkMapProps {
   followGps: boolean;
   onSelectLoop: (id: string) => void;
   onPickMapPoint: (pt: MapPickedLocation | null) => void;
-  onDragStartPin: (lat: number, lon: number) => void;
-  onDragEndPin: (lat: number, lon: number) => void;
+  /** Touch only: the map was held still for a moment, away from any marker button */
+  onLongPress: (point: LatLon) => void;
   onClickEndPin?: () => void;
   onUserDragMap: () => void;
   onBearingChange?: (bearingDeg: number) => void;
@@ -239,6 +239,63 @@ function computeWaterPalette(
 
 type StartMarkerVariant = 'gps' | 'pin';
 
+const LONG_PRESS_MS = 500;
+const LONG_PRESS_SLOP_PX = 10;
+/** Browsers fire a synthetic click shortly after a tap */
+const TOUCH_CLICK_WINDOW_MS = 800;
+
+function attachLongPress(
+  map: maplibregl.Map,
+  onLongPress: (point: LatLon) => void
+): { isRecent: () => boolean } {
+  const el = map.getCanvasContainer();
+  let timer: number | null = null;
+  let originX = 0;
+  let originY = 0;
+  let lastTouchAt = -Infinity;
+
+  const cancel = () => {
+    if (timer !== null) window.clearTimeout(timer);
+    timer = null;
+  };
+  const onTouchEnd = () => {
+    lastTouchAt = performance.now();
+    cancel();
+  };
+
+  el.addEventListener(
+    'touchstart',
+    (e) => {
+      cancel();
+      lastTouchAt = performance.now();
+      if (e.touches.length !== 1 || (e.target as Element).closest('[role="button"]')) return;
+      originX = e.touches[0].clientX;
+      originY = e.touches[0].clientY;
+      timer = window.setTimeout(() => {
+        timer = null;
+        const rect = el.getBoundingClientRect();
+        const { lat, lng } = map.unproject([originX - rect.left, originY - rect.top]);
+        navigator.vibrate?.(15);
+        onLongPress({ lat, lon: lng });
+      }, LONG_PRESS_MS);
+    },
+    { passive: true }
+  );
+  el.addEventListener(
+    'touchmove',
+    (e) => {
+      const t = e.touches[0];
+      if (Math.hypot(t.clientX - originX, t.clientY - originY) > LONG_PRESS_SLOP_PX) cancel();
+    },
+    { passive: true }
+  );
+  el.addEventListener('touchend', onTouchEnd, { passive: true });
+  el.addEventListener('touchcancel', onTouchEnd, { passive: true });
+  map.on('remove', cancel);
+
+  return { isRecent: () => performance.now() - lastTouchAt < TOUCH_CLICK_WINDOW_MS };
+}
+
 export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
   {
     initialCamera = null,
@@ -263,8 +320,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     followGps,
     onSelectLoop,
     onPickMapPoint,
-    onDragStartPin,
-    onDragEndPin,
+    onLongPress,
     onClickEndPin,
     onUserDragMap,
     onBearingChange,
@@ -280,8 +336,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
   const startMarkerRef = useRef<maplibregl.Marker | null>(null);
   const startMarkerVariantRef = useRef<StartMarkerVariant | null>(null);
   const endMarkerRef = useRef<maplibregl.Marker | null>(null);
-  const isDraggingEndRef = useRef(false);
-  const endDragTimerRef = useRef<number | null>(null);
   const viewportSettleTimerRef = useRef<number | null>(null);
   const activeRadiusRef = useRef<number>(2800);
   const isCoarseRef = useRef<boolean>(
@@ -328,8 +382,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
   const cbRef = useRef({
     onSelectLoop,
     onPickMapPoint,
-    onDragStartPin,
-    onDragEndPin,
+    onLongPress,
     onClickEndPin,
     onUserDragMap,
     onBearingChange,
@@ -342,8 +395,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
   cbRef.current = {
     onSelectLoop,
     onPickMapPoint,
-    onDragStartPin,
-    onDragEndPin,
+    onLongPress,
     onClickEndPin,
     onUserDragMap,
     onBearingChange,
@@ -819,7 +871,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
           layout: { 'line-join': 'round', 'line-cap': 'round' },
           paint: {
             'line-color': '#FFFFFF',
-            'line-width': ['interpolate', ['exponential', 1.35], ['zoom'], 13, 7.5, 15.6, 10.8, 18, 16],
+            'line-width': ['interpolate', ['exponential', 1.35], ['zoom'], 13, 8, 15.6, 12, 18, 18],
             'line-opacity': initPresetLoad.enable3D
               ? ['interpolate', ['linear'], ['zoom'], ZOOM_3D_MIN, 0.96, ZOOM_3D_MIN + 0.25, 0]
               : 0.96,
@@ -859,6 +911,10 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         map.getCanvas().style.cursor = '';
       });
 
+      const touch = attachLongPress(map, (point) => {
+        if (!cbRef.current.walkingLoop) cbRef.current.onLongPress(point);
+      });
+
       map.on('click', (e) => {
         if (cbRef.current.walkingLoop) return;
         // If the map popup is already open, clicking elsewhere simply dismisses it without spawning a new one
@@ -868,6 +924,8 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         }
         const hitAlt = map.queryRenderedFeatures(e.point, { layers: ['alt-routes-line'] });
         if (hitAlt.length > 0) return;
+        // A stray tap while moving the map must do nothing: touch places the start with a long press
+        if (touch.isRecent()) return;
         cbRef.current.onPickMapPoint({
           lat: e.lngLat.lat,
           lon: e.lngLat.lng,
@@ -927,10 +985,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         window.clearTimeout(styleRetryTimer);
         styleRetryTimer = null;
       }
-      if (endDragTimerRef.current) {
-        window.clearTimeout(endDragTimerRef.current);
-        endDragTimerRef.current = null;
-      }
       if (terrainRefreshTimerRef.current) {
         window.clearTimeout(terrainRefreshTimerRef.current);
         terrainRefreshTimerRef.current = null;
@@ -944,7 +998,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         window.clearTimeout(viewportSettleTimerRef.current);
         viewportSettleTimerRef.current = null;
       }
-      isDraggingEndRef.current = false;
       startMarkerRef.current = null;
       startMarkerVariantRef.current = null;
       endMarkerRef.current = null;
@@ -977,28 +1030,22 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
 
       if (desiredVariant === 'gps') {
         el.className = 'bs-start-gps';
-        el.title = 'Ma position (glisser pour déplacer)';
+        el.title = 'Ma position';
         anchor = 'center';
       } else {
         el.className = 'bs-start-pin';
         el.appendChild(createStaticSvgFragment(START_PIN_SVG));
-        el.title = 'Point de départ (glisser pour déplacer)';
+        el.title = 'Point de départ';
         anchor = 'bottom';
       }
 
-      const marker = new maplibregl.Marker({
+      startMarkerRef.current = new maplibregl.Marker({
         element: el,
-        draggable: true,
         anchor,
         opacityWhenCovered: '1',
       })
         .setLngLat([start.lon, start.lat])
         .addTo(map);
-      marker.on('dragend', () => {
-        const ll = marker.getLngLat();
-        cbRef.current.onDragStartPin(ll.lat, ll.lng);
-      });
-      startMarkerRef.current = marker;
       startMarkerVariantRef.current = desiredVariant;
     } else {
       startMarkerRef.current.setLngLat([start.lon, start.lat]);
@@ -1015,11 +1062,11 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         el.className = 'bs-end-pin';
         el.setAttribute('role', 'button');
         el.setAttribute('aria-label', 'Retirer l’arrivée et revenir en boucle');
-        el.title = 'Cliquer pour retirer l’arrivée (ou glisser pour déplacer)';
+        el.title = 'Retirer l’arrivée';
         el.appendChild(createStaticSvgFragment(DEST_FLAG_SVG));
         el.addEventListener('click', (e) => {
           e.stopPropagation();
-          if (isDraggingEndRef.current || cbRef.current.walkingLoop) return;
+          if (cbRef.current.walkingLoop) return;
           cbRef.current.onClickEndPin?.();
         });
         el.addEventListener('keydown', (e) => {
@@ -1031,7 +1078,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         });
         endMarkerRef.current = new maplibregl.Marker({
           element: el,
-          draggable: true,
           anchor: 'bottom',
           opacityWhenCovered: '1',
         })
@@ -1039,29 +1085,12 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
           .addTo(map);
         // Set after addTo(map) so MapLibre does not overwrite aria-label with "Map marker"
         el.setAttribute('aria-label', 'Retirer l’arrivée et revenir en boucle');
-        endMarkerRef.current.on('dragstart', () => {
-          isDraggingEndRef.current = true;
-        });
-        endMarkerRef.current.on('dragend', () => {
-          const ll = endMarkerRef.current?.getLngLat();
-          if (ll) cbRef.current.onDragEndPin(ll.lat, ll.lng);
-          if (endDragTimerRef.current) window.clearTimeout(endDragTimerRef.current);
-          endDragTimerRef.current = window.setTimeout(() => {
-            isDraggingEndRef.current = false;
-            endDragTimerRef.current = null;
-          }, 80);
-        });
       } else {
         endMarkerRef.current.setLngLat([destination.lon, destination.lat]);
       }
     } else if (endMarkerRef.current) {
       endMarkerRef.current.remove();
       endMarkerRef.current = null;
-      isDraggingEndRef.current = false;
-      if (endDragTimerRef.current) {
-        window.clearTimeout(endDragTimerRef.current);
-        endDragTimerRef.current = null;
-      }
     }
   }, [mapReady, mode, destination]);
 
@@ -1343,6 +1372,13 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         (smoothActive?.lineGradient as maplibregl.ExpressionSpecification | undefined) ?? undefined
       );
     }
+    if (map.getLayer('active-route-casing')) {
+      map.setPaintProperty(
+        'active-route-casing',
+        'line-gradient',
+        (smoothActive?.baseGradient as maplibregl.ExpressionSpecification | undefined) ?? undefined
+      );
+    }
     latestActiveLoopRef.current = activeLoop ?? null;
     sunLayerRef.current?.setActiveRoute(activeLoop ?? null);
 
@@ -1398,20 +1434,24 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       if (isShadeMode) {
         const nameSpan = document.createElement('span');
         nameSpan.textContent = sp.name;
-        const pctSpan = document.createElement('span');
-        pctSpan.className = 'bs-spot-pct bs-spot-pct--shade';
-        pctSpan.textContent = `${Math.max(0, 100 - sp.sunPct)}% ombre`;
         el.appendChild(nameSpan);
-        el.appendChild(pctSpan);
+        if (sp.sunPct < 100) {
+          const pctSpan = document.createElement('span');
+          pctSpan.className = 'bs-spot-pct bs-spot-pct--shade';
+          pctSpan.textContent = `${100 - sp.sunPct}% ombre`;
+          el.appendChild(pctSpan);
+        }
       } else if (showSun) {
         const nameSpan = document.createElement('span');
         nameSpan.textContent = sp.name;
-        const pctSpan = document.createElement('span');
-        pctSpan.className = 'bs-spot-pct';
-        pctSpan.appendChild(document.createTextNode(`${sp.sunPct}% `));
-        pctSpan.appendChild(createStaticSvgFragment(SUN_MARKER_SVG));
         el.appendChild(nameSpan);
-        el.appendChild(pctSpan);
+        if (sp.sunPct > 0) {
+          const pctSpan = document.createElement('span');
+          pctSpan.className = 'bs-spot-pct';
+          pctSpan.appendChild(document.createTextNode(`${sp.sunPct}% `));
+          pctSpan.appendChild(createStaticSvgFragment(SUN_MARKER_SVG));
+          el.appendChild(pctSpan);
+        }
       } else {
         el.textContent = sp.name;
       }

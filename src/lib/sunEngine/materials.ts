@@ -292,13 +292,16 @@ if (bFade > 0.001) {
   return mat;
 }
 
+const ROUTE_BASE_NIGHT_COLOR = new THREE.Color(0x1b2940);
+const ROUTE_LINE_NIGHT_COLOR = new THREE.Color(0x9db2cc);
+
 function createRouteXrayMaterial(
   sharedUniforms: SharedSunUniforms,
   isCasing: boolean
 ): THREE.MeshBasicMaterial {
   const mat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
-    vertexColors: !isCasing,
+    vertexColors: true,
     transparent: true,
     opacity: isCasing ? 0.96 : 1.0,
     depthTest: false,
@@ -309,6 +312,8 @@ function createRouteXrayMaterial(
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uRouteMetersPerPx = sharedUniforms.uRouteMetersPerPx;
     shader.uniforms.uZoomFade = sharedUniforms.uZoomFade;
+    shader.uniforms.uNightMix = sharedUniforms.uNightMix;
+    shader.uniforms.uNightColor = { value: isCasing ? ROUTE_BASE_NIGHT_COLOR : ROUTE_LINE_NIGHT_COLOR };
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -322,9 +327,29 @@ uniform float uRouteMetersPerPx;`
 transformed.xz += aExtrude.xz * (aExtrude.y * uRouteMetersPerPx);`
       );
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform float uZoomFade;')
-      .replace('#include <fog_fragment>', 'gl_FragColor.a *= uZoomFade;\n#include <fog_fragment>');
+      .replace(
+        '#include <common>',
+        '#include <common>\nuniform float uZoomFade;\nuniform float uNightMix;\nuniform vec3 uNightColor;'
+      )
+      // After dark a white base glares: dim it, keep greenery readable, and let the line carry the route
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+${
+  isCasing
+    ? `float greenery = clamp((1.0 - vColor.r) / 0.85, 0.0, 1.0);
+diffuseColor.rgb = mix(diffuseColor.rgb, mix(uNightColor, vColor.rgb * 0.6, greenery), uNightMix);`
+    : 'diffuseColor.rgb = mix(diffuseColor.rgb, uNightColor, uNightMix);'
+}`
+      )
+      // Opaque well before the buildings: the native 2D route line is already gone at that zoom
+      .replace(
+        '#include <fog_fragment>',
+        'gl_FragColor.a *= smoothstep(0.0, 0.1, uZoomFade);\n#include <fog_fragment>'
+      );
   };
+  // Both layers share this callback's source: without distinct keys Three.js would reuse one program
+  mat.customProgramCacheKey = () => (isCasing ? 'route-base' : 'route-line');
   return mat;
 }
 

@@ -44,18 +44,18 @@ Never let secondary controls visually compete with primary engagement actions:
 2. **Tier 2 — Soft Semantic Tint (`bg-<accent>/12..15` + `border-<accent>/35..45` + dark ink/accent text)**
    - Active or recommended secondary states: `Best Window` shortcut (`14h–17h`), `✓ Meilleur` pill matching the active mode (Soft Sun `#FEF3C7`/`#9A5508` in Soleil mode; Soft Park `#4D7C5F/12` in Frais mode), route score pills (`%` sun / `%` shade, or `%` park when `>= 8%` on overcast/rainy days), wind pill when breezy (`>= 20 km/h`), `Accalmie` slate tint.
 3. **Tier 3 — Neutral Surface + Colored Icon (`bg-[#FAF6EE]/94` floating or `bg-white/95` embedded, `border-[#1F1B16]/12`, `text-[#1F1B16]`)**
-   - Unified resting state for **all** resting filter chips (Location, Duration, `+ Arrêt`), `Maintenant`, `Maps` / `Plans`, `GPX`, collapsed Mobile route summary bar (with Tier 1 Expresso `Partir` action on the right), `CompassButton`, and `TopHud` buttons. The header `[Soleil | Frais]` segmented tabs sit inside a `#EAE0CF/85` rail with crisp `bg-white` active tab (`#1F1B16` ink + semantic Sun/Park icon).
+   - Unified resting state for **all** resting filter chips (Location, Duration, `Arrêt`), each led by its own icon, `Maintenant`, `Maps` / `Plans`, `GPX`, collapsed Mobile route summary bar (with Tier 1 Expresso `Partir` action on the right), `CompassButton`, and `TopHud` buttons. The header `[Soleil | Frais]` segmented tabs sit inside a `#EAE0CF/85` rail with crisp `bg-white` active tab (`#1F1B16` ink + semantic Sun/Park icon).
 
 ---
 
 ## 4. Map & Route Color Encoding
 
-Active routes render in **3 semantic colors**:
-- **Sun (`#E8921A`)**: street segments exposed to direct sunlight.
-- **Greenery (`#4D7C5F`)**: segments passing through parks, gardens, forest tracks, or under tree canopy.
-- **Shade (`#4A5D73`)**: streets in building/terrain shadow, or overcast/rain/night segments.
+Active routes render in **two stacked layers**, so greenery can be sunny or shaded:
+- **Line (top)**: Sun (`#E8921A`) where the walker gets direct sunlight; Shade (`#4A5D73`) in building, tree or terrain shadow, and on overcast/rain/night walks.
+- **Base (wider, underneath)**: Greenery (`#6B9A7C`) through parks, gardens, forest tracks or under tree canopy; white on streets. The legend shows it as a green ring.
+- **Night**: in 3D the white base turns to dark navy (`#1B2940`) and the line to moonlit slate (`#9DB2CC`), so the route stays readable without glowing.
 
-Desktop keeps a top-right corner stack `[Installer] [Legend] [(i)]` (with `(i)` tucked in the corner, opening downward only on tap/click). Mobile places the discreet visible `[Legend] [(i)]` stack (`Soleil · Parcs · Ombre`, or `Trajet · Parcs` when overcast) at **bottom-left directly above `SunDock`** (opposite `[Recentrer]`, with `(i)` opening upward cleanly), keeping `SunDock` clear and leaving the top under filters free of legend clutter. `RouteCard` mirrors the route split via a bottom-edge composition bar (`4px` unselected / `6px` selected: sun amber `#E8921A`, parks/forests green `#4D7C5F`, shade slate `#4A5D73`) alongside concise 1-line metrics (`duration · km · D+ · % vert · % eau`) while spots stay directly on the 3D map. In **Frais / Fraîcheur** mode (`effectivePreference === 'shade'`), active `RouteCard` borders shift from `#E8921A` to `#4D7C5F`.
+Desktop keeps a top-right corner stack `[Installer] [Legend] [(i)]` (with `(i)` tucked in the corner, opening downward only on tap/click). Mobile places the discreet visible `[Legend] [(i)]` stack (`Soleil · Parcs · Ombre`, or `Trajet · Parcs` when overcast) at **bottom-left directly above `SunDock`** (opposite `[Recentrer]`, with `(i)` opening upward cleanly), keeping `SunDock` clear and leaving the top under filters free of legend clutter. `RouteCard` mirrors the route split via a bottom-edge composition bar (`4px` unselected / `6px` selected: sun amber `#E8921A` / shade slate `#4A5D73`, with a half-height parks/forests strip `#4D7C5F` across their boundary) alongside concise 1-line metrics (`duration · km · D+ · % vert · % eau`) while spots stay directly on the 3D map. In **Frais / Fraîcheur** mode (`effectivePreference === 'shade'`), active `RouteCard` borders shift from `#E8921A` to `#4D7C5F`.
 
 ---
 
@@ -65,8 +65,8 @@ Desktop keeps a top-right corner stack `[Installer] [Legend] [(i)]` (with `(i)` 
 - **Touch Targets**: `h-9` (exact 36px across all chips and split pill triggers) for `FilterChipsBar` chips, `h-8`–`h-9` (32–36px) for `SunDock` header buttons & ticks, `min-h-10`/`min-h-11` (40–44px) for `RouteCard` CTAs.
 - **`FilterChipsBar`, Header & Mobile Controls**:
   - **App Mode Switch (`[☀ Soleil | 🌳 Frais]`)**: sits directly inside the header Brand Pill (`Lézarde`) on Mobile and inside the Sidebar Header on Desktop, always interactive regardless of weather.
-  - **Desktop (`embedded`, 382px sidebar)**: 2 intentional rows — Row 1 `[Full-width Location / A→B]`; Row 2 `[Duration] · [+ Arrêt]`. (Clicking the Location field offers `Ma position` directly via `AddressInput`.)
-  - **Mobile (`floating`)**: Header Row 1 keeps the `Lézarde · [Soleil | Frais]` pill (plus icon-only `Installer` if installable); Row 2 fits cleanly on one line with 3 chips: `[Location (flex-1 min-w-[116px])] · [Duration] · [+ Arrêt]`.
+  - **Desktop (`embedded`, 382px sidebar)**: 2 intentional rows — Row 1 `[Full-width Location / A→B]`; Row 2 `[Duration] · [Arrêt]`. (Clicking the Location field offers `Ma position` directly via `AddressInput`.)
+  - **Mobile (`floating`)**: Header Row 1 keeps the `Lézarde · [Soleil | Frais]` pill (plus icon-only `Installer` if installable); Row 2 fits cleanly on one line with 3 chips: `[Location (flex-1 min-w-[116px])] · [Duration] · [Arrêt]`.
   - **Google Maps-style Compass (`CompassButton`)**: hidden when aligned North (`|bearing| <= 1.5°`), appearing automatically in neutral Tier 3 styling (`border-[#1F1B16]/12 bg-[#FAF6EE]/92`) in the top-right map corner (below `[Legend] [(i)]` on Desktop, directly under filters on Mobile) when rotated.
   - **Controls directly above `SunDock`**:
     - **Mobile**: left-aligned `[Legend] [(i)]` (`side="top"`) opposite right-aligned `[Recentrer]`.
@@ -74,6 +74,8 @@ Desktop keeps a top-right corner stack `[Installer] [Legend] [(i)]` (with `(i)` 
   - **Native Mobile Drawer (`RouteDeck`)**: no pagination dots and no drag handle pill on `RouteCard`; dragging the map triggers a smooth `250ms` transition into a 2-zone collapsed bar (tap/swipe up left side to expand `activeLoop.title` + concise metrics; 1-tap Expresso `Partir` CTA on the right). Reopening within 6h preserves filter preferences, snaps to live GPS when already granted, defaults to `Maintenant` when currently sunny/daytime, and starts live navigation in 1 tap on `Partir`.
   - Opening the Location popover in `loop` mode clears the start input and focuses it for instant typing (restoring the committed label if closed without selection). Switching to `Point A → B` stays local inside the popover until a destination is actually chosen — never render an empty destination-less A→B screen.
   - On rainy/overcast days (`!canWalkInSun`), routes remain immediately visible with no blocking or stacked weather banner; `SunDock` highlights the sunny alternate day with an amber indicator dot inside `Auj. | Dem.` (plus a Desktop `Dem. Xh–Yh` CTA), and `RouteCard` displays `%` park (`>= 8%`) or no score badge when below 8%.
+- **Loop duration**: a notched `Slider` (10, 20, 30, 45 min and 1 h, `shared/loopDuration.ts`) that recomputes routes on release only. Always word it as a trend (`~ 45 min`), never as a limit, with one short hint per notch.
+- **Placing points on the map**: pins are never draggable. Mouse: a click opens `MapClickMenu`. Touch: a tap does nothing, a long press (500 ms) moves the start at once, and its toast offers `Plutôt y aller` to make the point the destination instead.
 - **`SunDock`**:
   - Flank the slider track with `SunHorizon` icons and their numeric sunrise/sunset times (`8h32`, `17h18`).
   - Top micro-row includes weather icon, clock + green `Maintenant` dot (or icon-only/pill button when scrubbed away), temperature/sky pill with **full** sun compass direction (`Sud-Est`, `Sud-Ouest`, etc.) on both Mobile (`min-[340px]:inline`) and Desktop, `Best Window` shortcut, and the segmented **`[Auj. | Dem.]`** day switcher (no timelapse `Play` button).
