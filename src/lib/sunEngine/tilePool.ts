@@ -429,7 +429,6 @@ export interface TilePoolContext {
   getActiveCircleRadius: () => number;
   rebaseOriginTo: (center: LatLon) => void;
   onTileCommitted: (hasVisual: boolean, hasTerrain: boolean) => void;
-  onHideLegacyMesh: () => void;
 }
 
 /**
@@ -442,7 +441,6 @@ export class GpuTilePool {
   readonly inFlightTileKeys = new Set<string>();
 
   regionHasRelief = false;
-  viewportHasSignificantRelief = false;
   animatingReveal = false;
   baseTilePoolSize = 84;
   maxTilePoolSize = 84;
@@ -495,45 +493,6 @@ export class GpuTilePool {
     }
     this.tilePool.clear();
     this.regionHasRelief = false;
-    this.viewportHasSignificantRelief = false;
-  }
-
-  /**
-   * Computes whether the local area around `(focusX, focusZ)` has real hilly/valley relief
-   * using P95 - P05 percentiles (robust against isolated bridges, river embankments, or
-   * distant cliffs that tripped raw min/max in flat riverfront cities).
-   */
-  updateViewportSignificantRelief(focusX: number, focusZ: number): boolean {
-    const ENGAGE_P95_P05_M = 30;
-    const DISENGAGE_P95_P05_M = 18;
-    const CHECK_RADIUS_M = 1050;
-
-    const samples: number[] = [];
-    for (const entry of this.tilePool.values()) {
-      const grid = entry.elevation;
-      if (!grid || grid.elevM.length === 0) continue;
-      const d = Math.hypot(entry.centerX - focusX, entry.centerZ - focusZ);
-      if (d > CHECK_RADIUS_M) continue;
-      // Subsample every 4th grid point (~270 samples/tile -> ~1,500 samples total, <0.1ms sort)
-      const arr = grid.elevM;
-      for (let i = 0; i < arr.length; i += 4) {
-        samples.push(arr[i]);
-      }
-    }
-
-    if (samples.length < 24) return this.viewportHasSignificantRelief;
-
-    samples.sort((a, b) => a - b);
-    const p05 = samples[Math.floor((samples.length - 1) * 0.05)];
-    const p95 = samples[Math.floor((samples.length - 1) * 0.95)];
-    const robustReliefM = p95 - p05;
-
-    if (!this.viewportHasSignificantRelief && robustReliefM >= ENGAGE_P95_P05_M) {
-      this.viewportHasSignificantRelief = true;
-    } else if (this.viewportHasSignificantRelief && robustReliefM < DISENGAGE_P95_P05_M) {
-      this.viewportHasSignificantRelief = false;
-    }
-    return this.viewportHasSignificantRelief;
   }
 
   /**
@@ -653,9 +612,6 @@ export class GpuTilePool {
         this.disposeTileEntry(entry);
         this.tilePool.delete(k);
       }
-    }
-    if (farKeys.length > 0 && this.tilePool.size === 0) {
-      this.viewportHasSignificantRelief = false;
     }
     if (farKeys.length > 0) {
       this.recomputeRegionReliefFlag();
@@ -1234,8 +1190,6 @@ export class GpuTilePool {
 
     if (!this.ensureOriginCoversTile(pack.origin)) return;
 
-    this.ctx.onHideLegacyMesh();
-
     const myEpoch = this.workerEpoch;
     this.inFlightTileKeys.add(pack.tileKey);
 
@@ -1298,7 +1252,6 @@ export class GpuTilePool {
       if (!fetched || signal?.aborted || myEpoch !== this.workerEpoch || !this.ctx.getMap()) {
         return false;
       }
-      this.ctx.onHideLegacyMesh();
       return this.commitBuiltTile(fetched.tileKey, fetched.origin, fetched.elevation, fetched.built);
     } catch {
       return false;

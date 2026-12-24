@@ -20,7 +20,7 @@ export interface QualityPreset {
   treeReceiveShadow: boolean;
   lowPolyTrees: boolean;
   maxPixelRatio: number;
-  maxPixelRatioTerrainMobile: number;
+  maxPixelRatioMobile: number;
   shadowMapSizeDesktop: number;
   shadowMapSizeMobile: number;
   shadowCacheDesktop: number;
@@ -50,7 +50,7 @@ export const QUALITY_PRESETS: Record<MapQualityTier, QualityPreset> = {
     treeReceiveShadow: false,
     lowPolyTrees: true,
     maxPixelRatio: 2.0,
-    maxPixelRatioTerrainMobile: 1.5,
+    maxPixelRatioMobile: 2.0,
     shadowMapSizeDesktop: 1024,
     shadowMapSizeMobile: 1024,
     shadowCacheDesktop: 2,
@@ -76,7 +76,7 @@ export const QUALITY_PRESETS: Record<MapQualityTier, QualityPreset> = {
     treeReceiveShadow: false,
     lowPolyTrees: true,
     maxPixelRatio: 1.5,
-    maxPixelRatioTerrainMobile: 1.5,
+    maxPixelRatioMobile: 1.5,
     shadowMapSizeDesktop: 2048,
     shadowMapSizeMobile: 1024,
     shadowCacheDesktop: 2,
@@ -102,7 +102,7 @@ export const QUALITY_PRESETS: Record<MapQualityTier, QualityPreset> = {
     treeReceiveShadow: true,
     lowPolyTrees: false,
     maxPixelRatio: 2.0,
-    maxPixelRatioTerrainMobile: 1.5,
+    maxPixelRatioMobile: 1.5,
     shadowMapSizeDesktop: 2048,
     shadowMapSizeMobile: 2048,
     shadowCacheDesktop: 3,

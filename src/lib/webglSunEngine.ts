@@ -1,7 +1,6 @@
 import * as maplibregl from 'maplibre-gl';
 import * as THREE from 'three';
 import type {
-  BuildingsPack,
   BuildingsTilePack,
   LatLon,
   RouteLoop,
@@ -17,7 +16,6 @@ import {
   type PerfDebugOverrides,
   type ShadowFilterMode,
 } from './perfDebug';
-import { buildPackedTileGeometry } from './tileGeometryBuilder';
 import { ZOOM_3D_FULL, ZOOM_3D_MIN } from './tileMath';
 import {
   extractProjectionMatrix,
@@ -35,7 +33,7 @@ import {
 } from './sunEngine/materials';
 import { RouteXrayOverlay } from './sunEngine/routeXray';
 import { SHADOW_MAP_SIZE_DESKTOP, SolarShadowRig } from './sunEngine/shadowMapCache';
-import { createPackedBufferGeometry, GpuTilePool } from './sunEngine/tilePool';
+import { GpuTilePool } from './sunEngine/tilePool';
 import { createTreeArchetypeGeometries } from './sunEngine/treeArchetypes';
 
 export type { SunEnvironmentParams } from './sunEngine/materials';
@@ -44,7 +42,6 @@ export interface WebGLSunLayer extends maplibregl.CustomLayerInterface {
   id: 'lezarde-webgl-sun';
   type: 'custom';
   renderingMode: '3d';
-  setBuildings: (pack: BuildingsPack | null) => void;
   setFocusArea: (center: LatLon, radiusMeters: number) => void;
   setCameraFocus: (center: LatLon, radiusMeters: number, zoom: number, settled?: boolean) => void;
   setQualityTier: (tier: MapQualityTier) => void;
@@ -56,7 +53,6 @@ export interface WebGLSunLayer extends maplibregl.CustomLayerInterface {
   setEnvironment: (params: SunEnvironmentParams) => void;
   /** `onlyIfTilesMoved`: skip the route / shadow / visibility refresh when no tile was re-aligned */
   refreshTerrainAlignment: (onlyIfTilesMoved?: boolean) => void;
-  setOnSignificantReliefChange: (cb: ((hasRelief: boolean) => void) | null) => void;
 }
 
 export function createWebGLSunLayer(): WebGLSunLayer {
@@ -116,22 +112,6 @@ export function createWebGLSunLayer(): WebGLSunLayer {
   shadowPlane.frustumCulled = false;
   scene.add(shadowPlane);
 
-  // Legacy monolithic mesh (kept for setBuildings fallback compatibility)
-  const buildingsMesh = new THREE.Mesh(new THREE.BufferGeometry(), materials.buildingsMaterialFade);
-  buildingsMesh.customDepthMaterial = materials.buildingDepthMaterial;
-  buildingsMesh.castShadow = true;
-  buildingsMesh.receiveShadow = true;
-  buildingsMesh.visible = false;
-  buildingsMesh.renderOrder = 2;
-  buildingsMesh.frustumCulled = false;
-  scene.add(buildingsMesh);
-
-  const edgesMesh = new THREE.LineSegments(new THREE.BufferGeometry(), materials.edgesMaterial);
-  edgesMesh.visible = false;
-  edgesMesh.renderOrder = 3;
-  edgesMesh.frustumCulled = false;
-  scene.add(edgesMesh);
-
   // Orchestrator state
   let mapRef: maplibregl.Map | null = null;
   let renderer: THREE.WebGLRenderer | null = null;
@@ -142,7 +122,6 @@ export function createWebGLSunLayer(): WebGLSunLayer {
   let qualityTier: MapQualityTier = '3d-plus';
   let qualityPreset: QualityPreset = QUALITY_PRESETS['3d-plus'];
   let perfOverrides: PerfDebugOverrides = { ...DEFAULT_PERF_DEBUG_OVERRIDES };
-  let currentBuildingsPack: BuildingsPack | null = null;
   let currentEnv: SunEnvironmentParams | null = null;
   let hasBuildings = false;
   let focusX = 0;
@@ -155,8 +134,6 @@ export function createWebGLSunLayer(): WebGLSunLayer {
 
   let activeGl: WebGLRenderingContext | null = null;
   let activePrevDepthRange: Float32Array | null = null;
-  let onSignificantReliefChange: ((hasRelief: boolean) => void) | null = null;
-  let lastReportedSignificantRelief = false;
   let mainPassStartTs = 0;
   /** Terrain state the cached shadow maps were rendered with */
   let shadowTerrainEnabled = false;
@@ -279,7 +256,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
     rebaseOriginTo: (center) => {
       origin.updateFromOrigin(center.lat, center.lon);
       tilePool.rebaseInPlace(isTerrainEnabled());
-      hasBuildings = buildingsMesh.visible || tilePool.tilePool.size > 0;
+      hasBuildings = tilePool.tilePool.size > 0;
       const [cx, cz] = origin.geoToSceneXZ(center.lat, center.lon);
       focusX = cx;
       focusZ = cz;
@@ -289,12 +266,6 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       shadowRig.shadowCenterZ = focusZ;
       shadowRig.invalidateKeepTargets();
       shadowRig.updateSunRigPosition();
-    },
-    onHideLegacyMesh: () => {
-      if (buildingsMesh.visible) {
-        buildingsMesh.visible = false;
-        edgesMesh.visible = false;
-      }
     },
     onTileCommitted: (hasVisual, hasTerrain) => {
       if (routeXray.needsTerrainRefresh) {
@@ -334,12 +305,6 @@ export function createWebGLSunLayer(): WebGLSunLayer {
   function syncTileVisibilityAndGround(): void {
     lastSyncFocusX = focusX;
     lastSyncFocusZ = focusZ;
-
-    const sigRelief = tilePool.updateViewportSignificantRelief(focusX, focusZ);
-    if (sigRelief !== lastReportedSignificantRelief) {
-      lastReportedSignificantRelief = sigRelief;
-      onSignificantReliefChange?.(sigRelief);
-    }
 
     const terrainEnabled = isTerrainEnabled();
     sharedUniforms.uTerrainMix.value = terrainEnabled ? 1.0 : 0.0;
@@ -415,10 +380,6 @@ export function createWebGLSunLayer(): WebGLSunLayer {
     const tEnabled = isTerrainEnabled();
     sharedUniforms.uTerrainMix.value = tEnabled ? 1.0 : 0.0;
 
-    buildingsMesh.receiveShadow =
-      perfOverrides.bldgReceiveShadow === 'auto'
-        ? qualityPreset.bldgReceiveShadow
-        : perfOverrides.bldgReceiveShadow;
     tilePool.applyQualityTier(prevPreset, qualityPreset, tEnabled);
 
     shadowRig.shadowCenterY = tEnabled ? (tilePool.sampleElevation(focusX, focusZ) ?? 0) : 0;
@@ -490,11 +451,6 @@ export function createWebGLSunLayer(): WebGLSunLayer {
     sharedUniforms.uTerrainMix.value = tEnabled ? 1.0 : 0.0;
     shadowRig.shadowCenterY = tEnabled ? (tilePool.sampleElevation(focusX, focusZ) ?? 0) : 0;
 
-    buildingsMesh.receiveShadow =
-      next.bldgReceiveShadow === 'auto'
-        ? qualityPreset.bldgReceiveShadow
-        : next.bldgReceiveShadow;
-
     applyPoolBudget();
     tilePool.applyDebugOverrides(next, qualityPreset, tEnabled);
     tilePool.evictFarthestIfNeeded(focusX, focusZ);
@@ -546,7 +502,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
     } else if (origin.distanceFromAnchorMeters(center.lat, center.lon) > 4_500) {
       origin.updateFromOrigin(center.lat, center.lon);
       tilePool.rebaseInPlace(isTerrainEnabled());
-      hasBuildings = buildingsMesh.visible || tilePool.tilePool.size > 0;
+      hasBuildings = tilePool.tilePool.size > 0;
       routeXray.rebuild(mapRef, isTerrainEnabled(), isRoute3DActive());
       shadowRig.invalidateKeepTargets();
       rebased = true;
@@ -624,75 +580,6 @@ export function createWebGLSunLayer(): WebGLSunLayer {
     syncTileVisibilityAndGround();
     shadowRig.updateSunRigPosition();
     shadowRig.requestShadowForSun(params.sun, hasBuildings, triggerRepaint);
-  }
-
-  function applyBuildings(pack: BuildingsPack | null): void {
-    if (pack === currentBuildingsPack) return;
-    currentBuildingsPack = pack;
-    shadowRig.dispose();
-
-    const prevGeom = buildingsMesh.geometry;
-    const prevEdges = edgesMesh.geometry;
-
-    if (!pack || pack.buildings.length === 0) {
-      buildingsMesh.geometry = new THREE.BufferGeometry();
-      edgesMesh.geometry = new THREE.BufferGeometry();
-      prevGeom.dispose();
-      prevEdges.dispose();
-      hasBuildings = false;
-      buildingsMesh.visible = false;
-      edgesMesh.visible = false;
-      shadowPlane.visible = false;
-      triggerRepaint();
-      return;
-    }
-
-    const built = buildPackedTileGeometry({
-      schemaVersion: pack.schemaVersion,
-      buildings: pack.buildings,
-    });
-    if (built.bldgPositions.length === 0) {
-      buildingsMesh.geometry = new THREE.BufferGeometry();
-      edgesMesh.geometry = new THREE.BufferGeometry();
-      prevGeom.dispose();
-      prevEdges.dispose();
-      hasBuildings = false;
-      buildingsMesh.visible = false;
-      edgesMesh.visible = false;
-      shadowPlane.visible = false;
-      triggerRepaint();
-      return;
-    }
-
-    buildingsMesh.geometry = createPackedBufferGeometry(
-      built.bldgPositions,
-      built.bldgNormals,
-      built.bldgColors,
-      built.bldgTerrainY
-    );
-    const eGeom = new THREE.BufferGeometry();
-    if (built.edgePositions.length > 0) {
-      eGeom.setAttribute('position', new THREE.BufferAttribute(built.edgePositions, 3, false));
-      eGeom.setAttribute('aTerrainY', new THREE.BufferAttribute(built.edgeTerrainY, 1, false));
-    }
-    edgesMesh.geometry = eGeom;
-    prevGeom.dispose();
-    prevEdges.dispose();
-    hasBuildings = true;
-    buildingsMesh.visible = true;
-    buildingsMesh.receiveShadow = qualityPreset.bldgReceiveShadow;
-    edgesMesh.visible = true;
-
-    if (pack.origin) {
-      origin.updateFromOrigin(pack.origin.lat, pack.origin.lon);
-      const { bounds } = pack;
-      const circleR = pack.radius ?? Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY) * 0.5;
-      setCameraFocus({ lat: pack.origin.lat, lon: pack.origin.lon }, circleR, mapRef?.getZoom() ?? 15.6, true);
-    }
-    shadowRig.resetLastRenderTime();
-
-    if (currentEnv) applyEnvironment(currentEnv);
-    else triggerRepaint();
   }
 
   return {
@@ -1018,8 +905,6 @@ export function createWebGLSunLayer(): WebGLSunLayer {
 
       try {
         tilePool.disposeAllTiles();
-        buildingsMesh.geometry.dispose();
-        edgesMesh.geometry.dispose();
         mainPassDepthSentinel.geometry.dispose();
         (mainPassDepthSentinel.material as THREE.Material).dispose();
         routeXray.dispose();
@@ -1033,11 +918,6 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       }
       renderer = null;
       mapRef = null;
-      currentBuildingsPack = null;
-    },
-
-    setBuildings(pack) {
-      applyBuildings(pack);
     },
 
     setFocusArea(center, radiusMeters) {
@@ -1100,13 +980,6 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       syncTileVisibilityAndGround();
       shadowRig.updateSunRigPosition();
       triggerRepaint();
-    },
-
-    setOnSignificantReliefChange(cb) {
-      onSignificantReliefChange = cb;
-      if (cb) {
-        cb(lastReportedSignificantRelief);
-      }
     },
   };
 }

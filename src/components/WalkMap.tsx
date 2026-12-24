@@ -4,7 +4,6 @@ import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
 import type {
-  BuildingsPack,
   BuildingsTilePack,
   LatLon,
   RouteLoop,
@@ -68,7 +67,6 @@ interface WalkMapProps {
   isStartGps?: boolean;
   destination: StartPoint | null;
   pickedPoint: MapPickedLocation | null;
-  buildingsPack?: BuildingsPack | null;
   sun: SunPosition;
   hasDirectSun?: boolean;
   skyCondition?: SkyCondition;
@@ -251,7 +249,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     isStartGps = false,
     destination,
     pickedPoint,
-    buildingsPack,
     sun,
     hasDirectSun = true,
     skyCondition,
@@ -279,7 +276,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const [mapReady, setMapReady] = useState(false);
-  const [autoReliefActive, setAutoReliefActive] = useState(false);
 
   const startMarkerRef = useRef<maplibregl.Marker | null>(null);
   const startMarkerVariantRef = useRef<StartMarkerVariant | null>(null);
@@ -305,7 +301,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
   const lastFittedTriggerRef = useRef<number>(initialCamera ? fitTrigger : -1);
   /** While following: end of the opening window during which zoom & pitch are still framed */
   const followFramingUntilRef = useRef<number | null>(null);
-  const latestBuildingsRef = useRef<BuildingsPack | null>(buildingsPack ?? null);
   const latestActiveLoopRef = useRef<RouteLoop | null>(null);
   const terrainRefreshTimerRef = useRef<number | null>(null);
   const hillshadeDebounceRef = useRef<number | null>(null);
@@ -324,7 +319,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     skyCondition: resolvedSkyCondition,
     sunshineFactor: resolvedSunshineFactor,
   });
-  latestBuildingsRef.current = buildingsPack ?? null;
   latestEnvRef.current = {
     sun,
     skyCondition: resolvedSkyCondition,
@@ -517,8 +511,10 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     const initPreset = QUALITY_PRESETS[qualityTierRef.current];
     const initDbg = perfDebugRef.current;
     const nativeDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    const initMaxDpr =
-      initDbg.maxPixelRatio === 'auto' ? initPreset.maxPixelRatio : initDbg.maxPixelRatio;
+    const initAutoDpr = isCoarseRef.current
+      ? initPreset.maxPixelRatioMobile
+      : initPreset.maxPixelRatio;
+    const initMaxDpr = initDbg.maxPixelRatio === 'auto' ? initAutoDpr : initDbg.maxPixelRatio;
     const initAntialias = initDbg.antialias === 'auto' ? true : initDbg.antialias;
     const map = new maplibregl.Map({
       container: containerRef.current,
@@ -598,11 +594,10 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         });
       }
       const loadDbg = perfDebugRef.current;
-      // In Auto mode, start flat until nearby tile elevation confirms significant relief (>26m),
-      // avoiding MapLibre's costly RenderToTexture terrain drape on flat cities like Bordeaux!
+      const loadPreset = QUALITY_PRESETS[qualityTierRef.current];
       const loadTerrain =
         loadDbg.enableTerrain3D === 'auto'
-          ? false
+          ? loadPreset.enableTerrain3D
           : loadDbg.enableTerrain3D;
       const loadHillshade =
         loadDbg.enableHillshade === 'auto'
@@ -1111,7 +1106,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
 
     layer.setQualityTier(qualityTierRef.current);
     layer.setPerfDebugOverrides(perfDebugRef.current);
-    layer.setOnSignificantReliefChange(setAutoReliefActive);
     layer.setEnvironment(latestEnvRef.current);
     const liveVp = computeViewportLookAhead(map);
     const initRadius = Math.max(liveVp.radiusMeters, pendingFocusRef.current?.radius ?? 0);
@@ -1128,8 +1122,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         layer.upsertTile(pack);
       }
       pendingTilesRef.current.clear();
-    } else if (latestBuildingsRef.current) {
-      layer.setBuildings(latestBuildingsRef.current);
     }
   }, [mapReady]);
 
@@ -1143,61 +1135,34 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     const preset = QUALITY_PRESETS[qualityTier];
     const dbg = perfDebugOverrides;
     const nativeDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    const isCoarse =
-      typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
 
     const effectiveTerrain =
-      dbg.enableTerrain3D === 'auto'
-        ? preset.enableTerrain3D && autoReliefActive
-        : dbg.enableTerrain3D;
+      dbg.enableTerrain3D === 'auto' ? preset.enableTerrain3D : dbg.enableTerrain3D;
 
-    const autoMaxDpr =
-      isCoarse && effectiveTerrain ? preset.maxPixelRatioTerrainMobile : preset.maxPixelRatio;
+    const autoMaxDpr = isCoarseRef.current
+      ? preset.maxPixelRatioMobile
+      : preset.maxPixelRatio;
     const effectiveMaxDpr =
       dbg.maxPixelRatio === 'auto' ? autoMaxDpr : dbg.maxPixelRatio;
     const targetDpr = Math.min(nativeDpr, effectiveMaxDpr);
 
-    // IMPORTANT: Apply setPixelRatio BEFORE setTerrain (and ONLY when changed!) so MapLibre
-    // never resizes/wipes the WebGL buffer right after constructing Terrain FBOs, which caused
-    // blank cream maps on reload when Auto-Terrain engaged on hilly areas like Montjuïc.
-    // Also defer automatic relief toggles while the user is actively panning/zooming so touch
-    // gestures are never interrupted mid-drag.
-    const applyTerrainAndDpr = () => {
-      try {
-        if (Math.abs(map.getPixelRatio() - targetDpr) > 0.02) {
-          map.setPixelRatio(targetDpr);
-        }
-      } catch {
-        // Ignore if setPixelRatio is unsupported
+    // Apply setPixelRatio BEFORE setTerrain (and only when changed) so MapLibre never
+    // reallocates the drawing buffer right after constructing terrain FBOs.
+    try {
+      if (Math.abs(map.getPixelRatio() - targetDpr) > 0.02) {
+        map.setPixelRatio(targetDpr);
       }
+    } catch {
+      // Ignore if setPixelRatio is unsupported
+    }
 
-      let terrainJustEnabled = false;
-      if (effectiveTerrain && map.getSource('lezarde-terrain-dem')) {
-        if (!map.getTerrain()) {
-          map.setTerrain({ source: 'lezarde-terrain-dem', exaggeration: 1 });
-          terrainJustEnabled = true;
-        }
-      } else if (map.getTerrain()) {
-        map.setTerrain(null);
-      }
-
-      if (terrainJustEnabled) {
-        map.jumpTo({ center: map.getCenter() });
+    if (effectiveTerrain && map.getSource('lezarde-terrain-dem')) {
+      if (!map.getTerrain()) {
+        map.setTerrain({ source: 'lezarde-terrain-dem', exaggeration: 1 });
         map.triggerRepaint();
       }
-      sunLayerRef.current?.refreshTerrainAlignment();
-    };
-
-    const isAutoReliefOnlyChange = prev === qualityTier && dbg.enableTerrain3D === 'auto';
-    let deferredMoveEndHandler: (() => void) | null = null;
-    if (isAutoReliefOnlyChange && map.isMoving()) {
-      deferredMoveEndHandler = () => {
-        deferredMoveEndHandler = null;
-        applyTerrainAndDpr();
-      };
-      map.once('moveend', deferredMoveEndHandler);
-    } else {
-      applyTerrainAndDpr();
+    } else if (map.getTerrain()) {
+      map.setTerrain(null);
     }
 
     map.setMaxPitch(preset.maxPitch);
@@ -1268,20 +1233,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     sunLayerRef.current?.setQualityTier(qualityTier);
     sunLayerRef.current?.setPerfDebugOverrides(dbg);
     sunLayerRef.current?.refreshTerrainAlignment();
-
-    return () => {
-      if (deferredMoveEndHandler) {
-        map.off('moveend', deferredMoveEndHandler);
-      }
-    };
-  }, [mapReady, qualityTier, perfDebugOverrides, autoReliefActive]);
-
-  // 4c. Sync legacy monolithic 3D buildings pack (if provided)
-  useEffect(() => {
-    if (buildingsPack) {
-      sunLayerRef.current?.setBuildings(buildingsPack);
-    }
-  }, [buildingsPack]);
+  }, [mapReady, qualityTier, perfDebugOverrides]);
 
   // 5. Sync physical sun, sky condition, weather shadows, night veil, hillshade & atmospheric sky
   useEffect(() => {
