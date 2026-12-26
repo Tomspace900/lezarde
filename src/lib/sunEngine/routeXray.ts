@@ -14,9 +14,13 @@ import type { SunMaterials } from './materials';
  */
 export class RouteXrayOverlay {
   readonly casingMesh: THREE.Mesh;
+  readonly casingShadowMesh: THREE.Mesh;
   readonly coreMesh: THREE.Mesh;
+  readonly coreShadowMesh: THREE.Mesh;
 
   private activeRoute: RouteLoop | null = null;
+  private previewShadowsActive = false;
+  private hasData = false;
   needsTerrainRefresh = false;
 
   private readonly origin: FloatingOrigin;
@@ -31,17 +35,43 @@ export class RouteXrayOverlay {
     this.origin = origin;
     this.samplePoolElev = samplePoolElev;
 
-    this.casingMesh = new THREE.Mesh(new THREE.BufferGeometry(), materials.routeXrayCasingMat);
+    const initialCasingGeom = new THREE.BufferGeometry();
+    const initialCoreGeom = new THREE.BufferGeometry();
+
+    this.casingMesh = new THREE.Mesh(initialCasingGeom, materials.routeXrayCasingMat);
     this.casingMesh.visible = false;
     this.casingMesh.renderOrder = 10;
     this.casingMesh.frustumCulled = false;
     scene.add(this.casingMesh);
 
-    this.coreMesh = new THREE.Mesh(new THREE.BufferGeometry(), materials.routeXrayCoreMat);
+    this.casingShadowMesh = new THREE.Mesh(initialCasingGeom, materials.routeCasingShadowMat);
+    this.casingShadowMesh.visible = false;
+    this.casingShadowMesh.receiveShadow = true;
+    this.casingShadowMesh.castShadow = false;
+    this.casingShadowMesh.renderOrder = 11;
+    this.casingShadowMesh.frustumCulled = false;
+    scene.add(this.casingShadowMesh);
+
+    this.coreMesh = new THREE.Mesh(initialCoreGeom, materials.routeXrayCoreMat);
     this.coreMesh.visible = false;
-    this.coreMesh.renderOrder = 11;
+    this.coreMesh.renderOrder = 12;
     this.coreMesh.frustumCulled = false;
     scene.add(this.coreMesh);
+
+    this.coreShadowMesh = new THREE.Mesh(initialCoreGeom, materials.routeCoreShadowMat);
+    this.coreShadowMesh.visible = false;
+    this.coreShadowMesh.receiveShadow = true;
+    this.coreShadowMesh.castShadow = false;
+    this.coreShadowMesh.renderOrder = 13;
+    this.coreShadowMesh.frustumCulled = false;
+    scene.add(this.coreShadowMesh);
+  }
+
+  setPreviewShadowActive(active: boolean): void {
+    this.previewShadowsActive = active;
+    const show = this.hasData && this.casingMesh.visible && active;
+    this.casingShadowMesh.visible = show;
+    this.coreShadowMesh.visible = show;
   }
 
   setActiveRoute(loop: RouteLoop | null): void {
@@ -50,7 +80,9 @@ export class RouteXrayOverlay {
 
   hide(): void {
     this.casingMesh.visible = false;
+    this.casingShadowMesh.visible = false;
     this.coreMesh.visible = false;
+    this.coreShadowMesh.visible = false;
   }
 
   private buildGeometry(
@@ -66,6 +98,7 @@ export class RouteXrayOverlay {
     }
 
     const positions: number[] = [];
+    const normals: number[] = [];
     const extrudes: number[] = [];
     const colors: number[] = [];
     const elevLift = 0.25;
@@ -96,6 +129,7 @@ export class RouteXrayOverlay {
       b: number
     ) => {
       positions.push(x, y, z);
+      normals.push(0, 1, 0);
       extrudes.push(nx, widthPx, nz);
       colors.push(r, g, b);
     };
@@ -209,6 +243,7 @@ export class RouteXrayOverlay {
     const geom = new THREE.BufferGeometry();
     if (positions.length === 0) return geom;
     geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
     geom.setAttribute('aExtrude', new THREE.Float32BufferAttribute(extrudes, 3));
     geom.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
     return geom;
@@ -220,10 +255,14 @@ export class RouteXrayOverlay {
 
     if (!this.activeRoute || !this.origin.hasOrigin || !enable3D) {
       this.needsTerrainRefresh = false;
-      this.casingMesh.geometry = new THREE.BufferGeometry();
-      this.coreMesh.geometry = new THREE.BufferGeometry();
-      this.casingMesh.visible = false;
-      this.coreMesh.visible = false;
+      this.hasData = false;
+      const emptyCasing = new THREE.BufferGeometry();
+      const emptyCore = new THREE.BufferGeometry();
+      this.casingMesh.geometry = emptyCasing;
+      this.casingShadowMesh.geometry = emptyCasing;
+      this.coreMesh.geometry = emptyCore;
+      this.coreShadowMesh.geometry = emptyCore;
+      this.hide();
       prevCasing.dispose();
       prevCore.dispose();
       return;
@@ -237,10 +276,14 @@ export class RouteXrayOverlay {
       casingGeom?.dispose();
       coreGeom?.dispose();
       this.needsTerrainRefresh = true;
-      this.casingMesh.geometry = new THREE.BufferGeometry();
-      this.coreMesh.geometry = new THREE.BufferGeometry();
-      this.casingMesh.visible = false;
-      this.coreMesh.visible = false;
+      this.hasData = false;
+      const emptyCasing = new THREE.BufferGeometry();
+      const emptyCore = new THREE.BufferGeometry();
+      this.casingMesh.geometry = emptyCasing;
+      this.casingShadowMesh.geometry = emptyCasing;
+      this.coreMesh.geometry = emptyCore;
+      this.coreShadowMesh.geometry = emptyCore;
+      this.hide();
       prevCasing.dispose();
       prevCore.dispose();
       return;
@@ -248,10 +291,15 @@ export class RouteXrayOverlay {
 
     this.needsTerrainRefresh = false;
     const hasData = coreGeom.hasAttribute('position');
+    this.hasData = hasData;
     this.casingMesh.geometry = casingGeom;
+    this.casingShadowMesh.geometry = casingGeom;
     this.coreMesh.geometry = coreGeom;
+    this.coreShadowMesh.geometry = coreGeom;
     this.casingMesh.visible = hasData;
     this.coreMesh.visible = hasData;
+    this.casingShadowMesh.visible = hasData && this.previewShadowsActive;
+    this.coreShadowMesh.visible = hasData && this.previewShadowsActive;
     prevCasing.dispose();
     prevCore.dispose();
   }

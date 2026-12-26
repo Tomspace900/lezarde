@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Tabs } from '@base-ui/react/tabs';
-import { Crosshair, DownloadSimple, Sun, Tree } from '@phosphor-icons/react';
+import { Crosshair, DownloadSimple, Star, Stop, Sun, Tree } from '@phosphor-icons/react';
+import {
+  pickBestWindowStartMinutes,
+  pickDefaultMinutesForDay,
+  pickLeastBadStartMinutes,
+} from './lib/bestTime';
+import { formatMinutes } from './lib/sun';
 import type {
   ConfigResponse,
   LatLon,
@@ -12,7 +18,6 @@ import type {
   StopCategory,
   SunPosition,
   SunPreference,
-  WeatherDay,
   WeatherResponse,
 } from '../shared/types';
 import {
@@ -251,42 +256,6 @@ function hasSkyChanged(prev: WeatherResponse | null, next: WeatherResponse): boo
   );
 }
 
-function pickDefaultMinutesForDay(day: WeatherDay, timeZone?: string): number {
-  if (timeZone) {
-    const now = getNowInTimeZone(timeZone);
-    if (day.date === now.dateStr) {
-      const nowHour = Math.floor(now.minutes / 60);
-      const nowSlot = day.hours.find((h) => h.hour === nowHour);
-      if (
-        nowSlot &&
-        nowSlot.isDay &&
-        (nowSlot.skyCondition === 'sunny' || nowSlot.skyCondition === 'partly-cloudy')
-      ) {
-        return Math.min(23 * 60 + 45, Math.round(now.minutes / 5) * 5);
-      }
-    }
-  }
-  if (day.bestWindow) {
-    return day.bestWindow.startHour * 60 + 30;
-  }
-  if (day.leastBadSlot) {
-    return day.leastBadSlot.hour * 60 + 15;
-  }
-  if (day.hours.length > 0) {
-    const daytime = day.hours.filter((h) => h.isDay);
-    const pool = daytime.length > 0 ? daytime : day.hours;
-    const leastRainy = [...pool].sort(
-      (a, b) =>
-        a.rainMm - b.rainMm ||
-        a.rainProb - b.rainProb ||
-        a.cloudCover - b.cloudCover ||
-        Math.abs(a.hour - 13) - Math.abs(b.hour - 13)
-    )[0];
-    if (leastRainy) return leastRainy.hour * 60 + 15;
-  }
-  return 13 * 60;
-}
-
 export function App() {
   const mapRef = useRef<WalkMapHandle | null>(null);
   const browserTimeZone = useMemo(() => getBrowserTimeZone(), []);
@@ -370,6 +339,10 @@ export function App() {
 
   // Live Walk Mode & GPS
   const [walkingLoop, setWalkingLoop] = useState<RouteLoop | null>(null);
+  const [previewingLoopId, setPreviewingLoopId] = useState<string | null>(null);
+  const [previewMinutes, setPreviewMinutes] = useState<number | null>(null);
+  const [previewSpeed, setPreviewSpeed] = useState<1 | 2 | 3>(1);
+  const prevQualityBeforePreviewRef = useRef<MapQualityTier | null>(null);
   const [userGpsPos, setUserGpsPos] = useState<LatLon | null>(null);
   const [userHeadingDeg, setUserHeadingDeg] = useState<number | null>(null);
   const [followGps, setFollowGps] = useState(true);
@@ -495,14 +468,18 @@ export function App() {
 
   const selectDay = useCallback(
     (idx: number) => {
+      setPreviewingLoopId(null);
+      setPreviewMinutes(null);
       setSelectedDayIdx(idx);
       const day = weather?.days?.[idx];
       if (day) {
         setSelectedDate(day.date);
-        setMinutesOfDay(pickDefaultMinutesForDay(day, idx === 0 ? activeTimeZone : undefined));
+        setMinutesOfDay(
+          pickDefaultMinutesForDay(day, durationMin, idx === 0 ? activeTimeZone : undefined)
+        );
       }
     },
-    [weather, activeTimeZone]
+    [weather, activeTimeZone, durationMin]
   );
 
   useEffect(() => {
@@ -685,7 +662,9 @@ export function App() {
         if (today && (isFirstWeather || isMajorCityJump)) {
           setSelectedDayIdx(0);
           setSelectedDate(today.date);
-          setMinutesOfDay(pickDefaultMinutesForDay(today, data.timezone || browserTimeZone));
+          setMinutesOfDay(
+            pickDefaultMinutesForDay(today, durationMin, data.timezone || browserTimeZone)
+          );
         }
       })
       .catch(() => {
@@ -778,6 +757,7 @@ export function App() {
 
   const handleQualityChange = useCallback(
     (next: MapQualityTier) => {
+      prevQualityBeforePreviewRef.current = null;
       setQualityTier(next);
       saveQualityTier(next);
       const p = QUALITY_PRESETS[next];
@@ -1344,16 +1324,18 @@ export function App() {
 
     const curMin = minutesOfDayRef.current;
     const curHour = Math.floor(curMin / 60);
-    const preferredHours = new Set<number>();
-    if (activeDay?.bestWindow) {
-      preferredHours.add(activeDay.bestWindow.startHour);
+    const preferredMinutes = new Set<number>();
+    if (activeDay) {
+      const smartBest = pickBestWindowStartMinutes(activeDay, durationMin);
+      const smartLeastBad = pickLeastBadStartMinutes(activeDay, durationMin);
+      if (smartBest !== null) preferredMinutes.add(smartBest);
+      else if (smartLeastBad !== null) preferredMinutes.add(smartLeastBad);
     }
     for (const h of hoursList) {
-      if (Math.abs(h - curHour) === 1) preferredHours.add(h);
+      if (Math.abs(h - curHour) === 1) preferredMinutes.add(h * 60);
     }
-    const candidateMinutes = Array.from(preferredHours)
-      .filter((h) => hoursList.includes(h))
-      .map((h) => h * 60)
+    const candidateMinutes = Array.from(preferredMinutes)
+      .filter((m) => hoursList.includes(Math.floor(m / 60)))
       .sort((a, b) => Math.abs(a - curMin) - Math.abs(b - curMin))
       .slice(0, 3);
 
@@ -1673,6 +1655,8 @@ export function App() {
       if (distToStart === null || distToStart > WALK_START_MAX_DIST_METERS) return;
       const sessionId = ++walkSessionIdRef.current;
       walkProgressIdxRef.current = 0;
+      setPreviewingLoopId(null);
+      setPreviewMinutes(null);
       setPickedPoint(null);
       setMobileLocationOpen(false);
       setDesktopLocationOpen(false);
@@ -1801,20 +1785,66 @@ export function App() {
 
   const loops = routesData?.loops ?? [];
   const isDay = routesData?.sun?.isDay ?? sun.isDay;
+  const previewLoop = useMemo(
+    () => (previewingLoopId ? loops.find((l) => l.id === previewingLoopId) ?? null : null),
+    [loops, previewingLoopId]
+  );
 
-  const handleSelectMinutes = useCallback((mins: number, immediate?: boolean) => {
-    routeDelayRef.current = immediate ? 40 : 180;
-    setMinutesOfDay(mins);
+  const stopPreview = useCallback(() => {
+    setPreviewingLoopId(null);
+    setPreviewMinutes(null);
+    const prevTier = prevQualityBeforePreviewRef.current;
+    if (prevTier) {
+      prevQualityBeforePreviewRef.current = null;
+      setQualityTier(prevTier);
+    }
   }, []);
 
+  useEffect(() => {
+    if (previewingLoopId && !previewLoop) {
+      stopPreview();
+    }
+  }, [previewingLoopId, previewLoop, stopPreview]);
+
+  const handleTogglePreview = useCallback(
+    (loop: RouteLoop) => {
+      if (previewingLoopId === loop.id) {
+        stopPreview();
+        return;
+      }
+      setPickedPoint(null);
+      setSelectedLoopId(loop.id);
+      setPreviewMinutes(minutesOfDay);
+      setPreviewingLoopId(loop.id);
+      if (qualityTier === '2d') {
+        prevQualityBeforePreviewRef.current = '2d';
+        setQualityTier('3d');
+      }
+      if (window.matchMedia('(max-width: 767px)').matches) {
+        setMobileDeckCollapsed(true);
+      }
+    },
+    [previewingLoopId, stopPreview, minutesOfDay, qualityTier]
+  );
+
+  const handleSelectMinutes = useCallback(
+    (mins: number, immediate?: boolean) => {
+      stopPreview();
+      routeDelayRef.current = immediate ? 40 : 180;
+      setMinutesOfDay(mins);
+    },
+    [stopPreview]
+  );
+
   const handleJumpNow = useCallback(() => {
+    stopPreview();
     const now = getNowInTimeZone(activeTimeZone);
     setSelectedDayIdx(0);
     setSelectedDate(now.dateStr);
     const snapped = Math.round(now.minutes / 5) * 5;
     routeDelayRef.current = 40;
     setMinutesOfDay(snapped);
-  }, [activeTimeZone]);
+  }, [activeTimeZone, stopPreview]);
 
   const handleResetNorth = useCallback(() => {
     mapRef.current?.resetNorth();
@@ -1841,36 +1871,58 @@ export function App() {
     });
   }, [destination, showToast]);
 
-  const handleModeChange = useCallback((nextMode: RouteMode) => {
-    setMode(nextMode);
-    setPickedPoint(null);
-    if (nextMode === 'loop') {
-      reverseDestAbortRef.current?.abort();
-      setDestination(null);
-      setDestInput('');
-    }
-  }, []);
+  const handleModeChange = useCallback(
+    (nextMode: RouteMode) => {
+      stopPreview();
+      setMode(nextMode);
+      setPickedPoint(null);
+      if (nextMode === 'loop') {
+        reverseDestAbortRef.current?.abort();
+        setDestination(null);
+        setDestInput('');
+      }
+    },
+    [stopPreview]
+  );
 
-  const handleUserSelectLoop = useCallback((id: string) => {
-    setSelectedLoopId(id);
-    setMobileDeckCollapsed(false);
-    setFitTrigger((v) => v + 1);
-  }, []);
+  const handleUserSelectLoop = useCallback(
+    (id: string) => {
+      if (previewingLoopId && previewingLoopId !== id) {
+        stopPreview();
+      }
+      setSelectedLoopId(id);
+      setMobileDeckCollapsed(false);
+      setFitTrigger((v) => v + 1);
+    },
+    [previewingLoopId, stopPreview]
+  );
 
   const desktopSunnySummary = useMemo(() => {
-    if (!activeDay || !activeDay.verdict.canWalkInSun || !activeDay.bestWindow) return null;
-    const bw = activeDay.bestWindow;
-    const pw = activeDay.possibleWindow;
-    const text = pw
-      ? `Meilleur moment : ${bw.startHour}h–${bw.endHour}h · Possible ${pw.startHour}h–${pw.endHour}h`
-      : `Meilleur moment : ${bw.startHour}h–${bw.endHour}h · ${Math.round(bw.temp)}°`;
-    return {
-      text,
-      skyCondition: bw.skyCondition,
-      weatherLabel: bw.weatherLabel,
-      startMinutes: bw.startHour * 60 + 30,
-    };
-  }, [activeDay]);
+    if (!activeDay) return null;
+    if (activeDay.verdict.canWalkInSun && activeDay.bestWindow) {
+      const bw = activeDay.bestWindow;
+      const pw = activeDay.possibleWindow;
+      return {
+        tone: 'sun' as const,
+        text: `Meilleur créneau · ${bw.startHour}h–${bw.endHour}h · ${Math.round(bw.temp)}°`,
+        title: pw
+          ? `Balade au soleil possible de ${pw.startHour}h à ${pw.endHour}h`
+          : bw.weatherLabel,
+        startMinutes: pickBestWindowStartMinutes(activeDay, durationMin) ?? bw.startHour * 60,
+      };
+    }
+    if (activeDay.leastBadSlot) {
+      const lb = activeDay.leastBadSlot;
+      const label = (lb.shortLabel ?? 'Moins pire').toLowerCase();
+      return {
+        tone: 'muted' as const,
+        text: `Pas de soleil · ${label} à ${lb.hour}h`,
+        title: lb.reason,
+        startMinutes: pickLeastBadStartMinutes(activeDay, durationMin) ?? lb.hour * 60,
+      };
+    }
+    return null;
+  }, [activeDay, durationMin]);
 
   const modeTabs = (
     <Tabs.Root
@@ -1948,11 +2000,13 @@ export function App() {
     canStartWalk,
     needsGps: userGpsPos === null,
     walkDisabledReason,
+    previewingLoopId,
     loading: routesLoading,
     coldLoading: isColdTileRouteLoad,
     error: routesError ?? routesData?.error,
     onSelectLoop: handleUserSelectLoop,
     onStartWalk: (loop: RouteLoop) => void startWalkMode(loop),
+    onTogglePreview: handleTogglePreview,
     onRequestGps: (loop?: RouteLoop) => handleUseCurrentLocation(loop),
     onWalkBlocked: (reason: string) => showToast(reason, 3200),
     onRetry: () => {
@@ -1986,6 +2040,12 @@ export function App() {
           fitTrigger={fitTrigger}
           mobileDeckCollapsed={mobileDeckCollapsed}
           walkingLoop={walkingLoop}
+          previewLoop={previewLoop}
+          previewStartDate={selectedDate}
+          previewStartMinutes={minutesOfDay}
+          previewTimeZone={activeTimeZone}
+          previewWeatherDay={activeDay}
+          previewSpeed={previewSpeed}
           userGpsPos={userGpsPos}
           userHeadingDeg={userHeadingDeg}
           followGps={followGps}
@@ -1999,6 +2059,8 @@ export function App() {
           }}
           onBearingChange={handleBearingChange}
           onViewportSettled={handleViewportSettled}
+          onPreviewMinuteChange={setPreviewMinutes}
+          onPreviewEnd={stopPreview}
           onGlRestore={(camera) => {
             restoredCameraRef.current = camera;
             setGlRestoreTick((v) => v + 1);
@@ -2122,8 +2184,40 @@ export function App() {
           </div>
         )}
 
+        {/* Floating Walk Flythrough Status Pill */}
+        {previewLoop && !walkingLoop && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-auto absolute top-[calc(max(12px,env(safe-area-inset-top))+98px)] left-1/2 z-20 inline-flex max-w-[min(88dvw,400px)] -translate-x-1/2 items-center gap-2 rounded-full border border-[#E8921A]/50 bg-[#1F1B16]/92 py-1 pr-1.5 pl-3 text-[11.5px] font-semibold text-[#FAF6EE] shadow-xl backdrop-blur-md md:top-[calc(max(14px,env(safe-area-inset-top))+38px)] md:left-[calc(50%+190px)]"
+          >
+            <span className="max-w-[200px] truncate sm:max-w-[260px]">{previewLoop.title}</span>
+            <span aria-hidden="true" className="opacity-50">·</span>
+            <span className="shrink-0 tabular-nums">
+              {formatMinutes(previewMinutes ?? minutesOfDay)}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPreviewSpeed((s) => (s === 1 ? 2 : s === 2 ? 3 : 1))}
+              aria-label={`Changer la vitesse de lecture (actuellement ×${previewSpeed})`}
+              title="Vitesse de lecture"
+              className="inline-flex h-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white/15 px-2 text-[11px] font-bold tabular-nums text-[#FAF6EE] transition hover:bg-white/25"
+            >
+              ×{previewSpeed}
+            </button>
+            <button
+              type="button"
+              onClick={stopPreview}
+              aria-label="Arrêter le survol de la balade"
+              className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#FAF6EE] text-[#1F1B16] transition hover:bg-[#FEF3C7]"
+            >
+              <Stop weight="fill" size={12} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {/* Non-blocking Cold-Tile 3D Loading Pill (appears only when fetching an uncached tile > 350ms) */}
-        {showTileLoadingPill && !walkingLoop && (
+        {showTileLoadingPill && !walkingLoop && !previewLoop && (
           <div
             role="status"
             aria-live="polite"
@@ -2164,7 +2258,7 @@ export function App() {
               selectedDayIdx={selectedDayIdx}
               onSelectDay={selectDay}
               sunFallback={sunFallback}
-              minutesOfDay={minutesOfDay}
+              minutesOfDay={previewMinutes ?? minutesOfDay}
               sun={sun}
               weatherSlot={currentWeatherSlot}
               observation={weather?.observation}
@@ -2172,8 +2266,9 @@ export function App() {
               skyCondition={effectiveSkyCondition}
               hasDirectSun={effectiveHasDirectSun}
               effectivePreference={effectivePreference}
+              durationMin={durationMin}
               timezoneLabel={timezoneLabel}
-              isNowActive={isNowActive}
+              isNowActive={isNowActive && previewMinutes === null}
               onSelectMinutes={handleSelectMinutes}
               onJumpNow={handleJumpNow}
               className="pointer-events-auto w-full max-w-[620px]"
@@ -2337,7 +2432,7 @@ export function App() {
                 selectedDayIdx={selectedDayIdx}
                 onSelectDay={selectDay}
                 sunFallback={sunFallback}
-                minutesOfDay={minutesOfDay}
+                minutesOfDay={previewMinutes ?? minutesOfDay}
                 sun={sun}
                 weatherSlot={currentWeatherSlot}
                 observation={weather?.observation}
@@ -2345,8 +2440,9 @@ export function App() {
                 skyCondition={effectiveSkyCondition}
                 hasDirectSun={effectiveHasDirectSun}
                 effectivePreference={effectivePreference}
+                durationMin={durationMin}
                 timezoneLabel={timezoneLabel}
-                isNowActive={isNowActive}
+                isNowActive={isNowActive && previewMinutes === null}
                 onSelectMinutes={handleSelectMinutes}
                 onJumpNow={handleJumpNow}
               />
@@ -2391,13 +2487,21 @@ export function App() {
             {desktopSunnySummary && (
               <button
                 type="button"
+                title={desktopSunnySummary.title}
                 onClick={() => handleSelectMinutes(desktopSunnySummary.startMinutes, true)}
-                className="flex w-full cursor-pointer items-center gap-1.5 rounded-xl border border-[#FBBF24]/50 bg-[#FEF3C7]/75 px-2.5 py-1.5 text-left text-[11.5px] font-semibold text-[#7C4207] transition hover:bg-[#FEF3C7]"
+                className={`flex w-full cursor-pointer items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-left text-[11.5px] font-semibold transition ${
+                  desktopSunnySummary.tone === 'sun'
+                    ? 'border-[#FBBF24]/50 bg-[#FEF3C7]/75 text-[#7C4207] hover:bg-[#FEF3C7]'
+                    : 'border-[#4A5D73]/25 bg-[#94A8BD]/18 text-[#1E293B] hover:bg-[#94A8BD]/28'
+                }`}
               >
-                <WeatherIcon
-                  skyCondition={desktopSunnySummary.skyCondition}
-                  weatherLabel={desktopSunnySummary.weatherLabel}
-                  size={15}
+                <Star
+                  weight="fill"
+                  size={14}
+                  aria-hidden="true"
+                  className={`shrink-0 ${
+                    desktopSunnySummary.tone === 'sun' ? 'text-[#E8921A]' : 'text-[#4A5D73]'
+                  }`}
                 />
                 <span className="truncate">{desktopSunnySummary.text}</span>
               </button>

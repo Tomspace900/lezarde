@@ -4,6 +4,8 @@ import {
   Compass,
   DownloadSimple,
   NavigationArrow,
+  Play,
+  Stop,
   Sun,
   Tree,
   Waves,
@@ -21,9 +23,11 @@ interface RouteCardProps {
   canStartWalk: boolean;
   needsGps?: boolean;
   walkDisabledReason?: string;
+  isPreviewing?: boolean;
   variant?: 'stack' | 'carousel';
   onSelect: () => void;
   onStartWalk: () => void;
+  onTogglePreview?: () => void;
   onRequestGps?: () => void;
   onWalkBlocked?: (reason: string) => void;
 }
@@ -43,9 +47,11 @@ export function RouteCard({
   canStartWalk,
   needsGps = false,
   walkDisabledReason,
+  isPreviewing = false,
   variant = 'stack',
   onSelect,
   onStartWalk,
+  onTogglePreview,
   onRequestGps,
   onWalkBlocked,
 }: RouteCardProps) {
@@ -68,34 +74,38 @@ export function RouteCard({
 
   const greenPct = Math.max(0, Math.min(100, loop.greenPct ?? 0));
   const waterfrontPct = Math.max(0, Math.min(100, loop.waterfrontPct ?? 0));
-  const sunOutGreenPct = Math.min(100 - greenPct, loop.sunOutsideGreenPct ?? Math.max(0, loop.sunPct - greenPct));
-  // Greenery sits across the sun / shade boundary of the bar, so both its sunny and shaded parts show
-  const greenStartPct = !hasDirectSun
-    ? 0
-    : isShadeMode
-      ? Math.max(0, 100 - greenPct - sunOutGreenPct)
-      : sunOutGreenPct;
-  const showBottomBar = hasDirectSun || greenPct >= 5;
+  const showBottomBar = hasDirectSun || greenPct >= 8;
 
   const badgeToneClass = (() => {
     const b = (loop.badge ?? '').toLowerCase();
     if (!b) return 'text-[#4A5D73]';
-    if (b.includes('parc') || b.includes('nature') || b.includes('ombre') || b.includes('fraîcheur')) {
+    if (
+      b.includes('parc') ||
+      b.includes('bois') ||
+      b.includes('nature') ||
+      b.includes('ombre') ||
+      b.includes('fraîcheur') ||
+      b.includes('plein air') ||
+      (b.includes('avec arrêt') && (isShadeMode || loop.stop?.category === 'park'))
+    ) {
       return 'text-[#4D7C5F]';
     }
     if (
-      b.includes('eau') ||
-      b.includes('vent') ||
-      b.includes('direct') ||
-      b.includes('variante') ||
-      !hasDirectSun
+      hasDirectSun &&
+      (b.includes('soleil') ||
+        b.includes('éclaircies') ||
+        (b.includes('avec arrêt') && !isShadeMode && loop.stop?.category !== 'park'))
     ) {
-      return 'text-[#4A5D73]';
+      return 'text-[#B8680A]';
     }
-    return 'text-[#B8680A]';
+    return 'text-[#4A5D73]';
   })();
 
-  const showWindChip = showDetails && Boolean(loop.shelteredFromWind) && loop.badge !== 'Abrité du vent';
+  const showWindChip =
+    showDetails &&
+    Boolean(loop.shelteredFromWind) &&
+    loop.badge !== 'Abrité du vent' &&
+    loop.badge !== 'Abrité';
 
   return (
     <article
@@ -149,7 +159,15 @@ export function RouteCard({
         </div>
         {statusBadgeText ? (
           <span
-            title={isShadeMode ? 'Part estimée du trajet à l’ombre / au frais' : 'Part estimée du trajet au soleil'}
+            title={
+              sky === 'partly-cloudy'
+                ? isShadeMode
+                  ? `${displayPct} % du parcours à l’ombre · éclaircies partielles`
+                  : `${displayPct} % du parcours exposé au soleil · éclaircies partielles`
+                : isShadeMode
+                  ? 'Part estimée du trajet à l’ombre / au frais'
+                  : 'Part estimée du trajet au soleil'
+            }
             className={`inline-flex shrink-0 items-center gap-1 rounded-full font-bold tabular-nums ${
               showDetails ? 'px-2.5 py-0.5 text-[14px]' : 'px-2.5 py-0.5 text-[13px]'
             } ${
@@ -262,26 +280,28 @@ export function RouteCard({
         </div>
       )}
 
-      {/* Bottom-Edge Composition Bar: sun / shade split, greenery strip on top of it */}
+      {/* Bottom-Edge Single-Height Progress Bar (Sun vs Shade, or Park Green without direct sun) */}
       {showBottomBar && (
         <div
-          className={`absolute inset-x-0 bottom-0 ${isSelected ? 'h-[6px]' : 'h-[4px]'} ${
-            isShadeMode ? 'bg-[#E8921A]/22' : 'bg-[#4A5D73]/22'
+          className={`absolute inset-x-0 bottom-0 ${isSelected ? 'h-[7px]' : 'h-[5px]'} ${
+            hasDirectSun
+              ? isShadeMode
+                ? 'bg-[#E8921A]/22'
+                : 'bg-[#4A5D73]/22'
+              : 'bg-[#4A5D73]/18'
           }`}
           aria-hidden="true"
         >
-          {hasDirectSun && (
-            <div
-              className={`h-full ${isShadeMode ? 'bg-[#4A5D73]' : 'bg-gradient-to-r from-[#E8921A] to-[#FBBF24]'}`}
-              style={{ width: `${displayPct}%` }}
-            />
-          )}
-          {greenPct > 0 && (
-            <div
-              className="absolute bottom-0 h-1/2 bg-[#4D7C5F]"
-              style={{ left: `${greenStartPct}%`, width: `${greenPct}%` }}
-            />
-          )}
+          <div
+            className={`h-full ${
+              hasDirectSun
+                ? isShadeMode
+                  ? 'bg-[#4A5D73]'
+                  : 'bg-gradient-to-r from-[#E8921A] to-[#FBBF24]'
+                : 'bg-[#4D7C5F]'
+            }`}
+            style={{ width: `${hasDirectSun ? displayPct : greenPct}%` }}
+          />
         </div>
       )}
 
@@ -319,25 +339,60 @@ export function RouteCard({
             {isShadeMode ? 'Partir au frais' : hasDirectSun ? 'Partir lézarder' : 'Partir marcher'}
           </button>
 
-          {isIos && loop.appleMapsUrl ? (
-            <Popover.Root>
-              <Popover.Trigger
-                onClick={(e) => e.stopPropagation()}
-                aria-label={`Ouvrir ${loop.title} dans Plans ou Google Maps`}
-                className={`inline-flex shrink-0 cursor-pointer items-center justify-center gap-1 rounded-xl border border-[#DCD0BC] bg-white px-2.5 text-xs font-semibold text-[#1F1B16] transition hover:bg-[#F3ECE0] ${
-                  isCarousel ? 'min-h-10' : 'min-h-11'
-                }`}
-              >
-                <Compass weight="duotone" size={16} className="shrink-0 text-[#1F1B16]" aria-hidden="true" />
-                <span>Plans</span>
-                <CaretDown weight="bold" size={11} className="shrink-0 opacity-60" aria-hidden="true" />
-              </Popover.Trigger>
-              <Popover.Portal>
-                <Popover.Positioner side="top" align="end" sideOffset={6} className="z-50">
-                  <Popover.Popup
-                    onClick={(e) => e.stopPropagation()}
-                    className="flex min-w-[168px] flex-col gap-1 rounded-xl border border-[#1F1B16]/12 bg-[#FAF6EE]/98 p-1.5 shadow-xl backdrop-blur-xl outline-none"
-                  >
+          {onTogglePreview && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onTogglePreview();
+              }}
+              aria-label={isPreviewing ? 'Arrêter la lecture' : `Voir la balade : ${loop.title}`}
+              aria-pressed={isPreviewing}
+              title={isPreviewing ? 'Arrêter' : 'Voir la balade'}
+              className={`inline-flex shrink-0 cursor-pointer items-center justify-center rounded-xl border transition ${
+                isCarousel ? 'h-10 w-10' : 'h-11 w-11'
+              } ${
+                isPreviewing
+                  ? 'border-[#E8921A] bg-[#FEF3C7] text-[#9A5508] hover:bg-[#FDE68A]'
+                  : 'border-[#DCD0BC] bg-white text-[#1F1B16] hover:bg-[#F3ECE0]'
+              }`}
+            >
+              {isPreviewing ? (
+                <Stop weight="fill" size={16} aria-hidden="true" />
+              ) : (
+                <Play weight="fill" size={16} aria-hidden="true" />
+              )}
+            </button>
+          )}
+
+          <Popover.Root>
+            <Popover.Trigger
+              onClick={(e) => e.stopPropagation()}
+              aria-label={`Ouvrir ou exporter ${loop.title}`}
+              className={`inline-flex shrink-0 cursor-pointer items-center justify-center gap-1 rounded-xl border border-[#DCD0BC] bg-white px-2.5 text-xs font-semibold text-[#1F1B16] transition hover:bg-[#F3ECE0] ${
+                isCarousel ? 'min-h-10' : 'min-h-11'
+              }`}
+            >
+              {isIos && loop.appleMapsUrl ? (
+                <>
+                  <Compass weight="duotone" size={16} className="shrink-0 text-[#1F1B16]" aria-hidden="true" />
+                  <span>Plans</span>
+                </>
+              ) : (
+                <>
+                  <GoogleMapsPin className="h-4 w-auto shrink-0" />
+                  <span>Maps</span>
+                </>
+              )}
+              <CaretDown weight="bold" size={11} className="shrink-0 opacity-60" aria-hidden="true" />
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Positioner side="top" align="end" sideOffset={6} className="z-50">
+                <Popover.Popup
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex min-w-[178px] flex-col gap-1 rounded-xl border border-[#1F1B16]/12 bg-[#FAF6EE]/98 p-1.5 shadow-xl backdrop-blur-xl outline-none"
+                >
+                  {isIos && loop.appleMapsUrl && (
                     <a
                       href={loop.appleMapsUrl}
                       target="_blank"
@@ -347,48 +402,31 @@ export function RouteCard({
                       <Compass weight="duotone" size={15} className="shrink-0 text-[#2563EB]" aria-hidden="true" />
                       Apple Plans
                     </a>
-                    <a
-                      href={loop.gmapsUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex min-h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold text-[#1F1B16] transition hover:bg-[#EAE0CF]/70"
-                    >
-                      <GoogleMapsPin className="h-4 w-auto shrink-0" />
-                      Google Maps
-                    </a>
-                  </Popover.Popup>
-                </Popover.Positioner>
-              </Popover.Portal>
-            </Popover.Root>
-          ) : (
-            <a
-              href={loop.gmapsUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[#DCD0BC] bg-white px-2.5 text-xs font-semibold text-[#1F1B16] transition hover:bg-[#F3ECE0] ${
-                isCarousel ? 'min-h-10' : 'min-h-11'
-              }`}
-            >
-              <GoogleMapsPin className="h-4 w-auto shrink-0" />
-              Maps
-            </a>
-          )}
-
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              void downloadLoopGpx(loop);
-            }}
-            aria-label={`Télécharger le tracé GPX de ${loop.title}`}
-            title="Télécharger le tracé GPX"
-            className={`inline-flex shrink-0 cursor-pointer items-center justify-center rounded-xl border border-[#DCD0BC] bg-white text-[#1F1B16] transition hover:bg-[#F3ECE0] ${
-              isCarousel ? 'h-10 w-10' : 'h-11 w-11'
-            }`}
-          >
-            <DownloadSimple weight="bold" size={16} aria-hidden="true" />
-          </button>
+                  )}
+                  <a
+                    href={loop.gmapsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold text-[#1F1B16] transition hover:bg-[#EAE0CF]/70"
+                  >
+                    <GoogleMapsPin className="h-4 w-auto shrink-0" />
+                    Google Maps
+                  </a>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void downloadLoopGpx(loop);
+                    }}
+                    className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-left text-xs font-semibold text-[#1F1B16] transition hover:bg-[#EAE0CF]/70"
+                  >
+                    <DownloadSimple weight="bold" size={15} className="shrink-0 text-[#5C544B]" aria-hidden="true" />
+                    Télécharger GPX
+                  </button>
+                </Popover.Popup>
+              </Popover.Positioner>
+            </Popover.Portal>
+          </Popover.Root>
         </div>
       )}
     </article>

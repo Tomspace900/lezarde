@@ -293,3 +293,132 @@ function buildLineGradient(
   expr.push(1, colors[last]);
   return expr;
 }
+
+export interface RouteSamplePose {
+  lon: number;
+  lat: number;
+  bearingDeg: number;
+  green: number;
+}
+
+export interface DirectionChevronSample extends RouteSamplePose {
+  isMidpoint: boolean;
+}
+
+function approxRouteDistM(a: { lon: number; lat: number }, b: { lon: number; lat: number }): number {
+  const meanLatRad = (((a.lat + b.lat) * 0.5) * Math.PI) / 180;
+  const dy = (b.lat - a.lat) * 111_320;
+  const dx = (b.lon - a.lon) * 111_320 * Math.cos(meanLatRad);
+  return Math.hypot(dx, dy);
+}
+
+function interpolateSmoothedPoint(
+  { points, totalLengthM, isClosed }: SmoothedRouteResult,
+  rawDistM: number
+): { lon: number; lat: number; green: number } {
+  const d = isClosed
+    ? ((rawDistM % totalLengthM) + totalLengthM) % totalLengthM
+    : Math.max(0, Math.min(totalLengthM, rawDistM));
+
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].distM <= d) lo = mid;
+    else hi = mid;
+  }
+  const a = points[lo];
+  const b = points[hi];
+  const span = b.distM - a.distM;
+  const t = span > 1e-6 ? Math.max(0, Math.min(1, (d - a.distM) / span)) : 0;
+  return {
+    lon: a.lon + (b.lon - a.lon) * t,
+    lat: a.lat + (b.lat - a.lat) * t,
+    green: a.green + (b.green - a.green) * t,
+  };
+}
+
+/**
+ * Samples a position, forward compass bearing (0 = North, clockwise), and greenery blend
+ * (`0` street .. `1` park/wood) at `distM` along a smoothed route.
+ */
+export function sampleSmoothedRouteAt(
+  smoothed: SmoothedRouteResult,
+  distM: number,
+  lookAheadM = 14
+): RouteSamplePose | null {
+  if (smoothed.points.length < 2 || smoothed.totalLengthM <= 0) return null;
+
+  const p0 = interpolateSmoothedPoint(smoothed, distM);
+  const clampedLook = Math.max(2, lookAheadM);
+  const p1 = smoothed.isClosed
+    ? interpolateSmoothedPoint(smoothed, distM + clampedLook)
+    : distM + clampedLook <= smoothed.totalLengthM
+      ? interpolateSmoothedPoint(smoothed, distM + clampedLook)
+      : interpolateSmoothedPoint(smoothed, Math.max(0, distM - clampedLook));
+
+  const usingBackward = !smoothed.isClosed && distM + clampedLook > smoothed.totalLengthM;
+  const meanLatRad = (((p0.lat + p1.lat) * 0.5) * Math.PI) / 180;
+  const dEast = (usingBackward ? p0.lon - p1.lon : p1.lon - p0.lon) * 111_320 * Math.cos(meanLatRad);
+  const dNorth = (usingBackward ? p0.lat - p1.lat : p1.lat - p0.lat) * 111_320;
+  const bearingDeg = ((Math.atan2(dEast, dNorth) * 180) / Math.PI + 360) % 360;
+
+  return { lon: p0.lon, lat: p0.lat, bearingDeg, green: p0.green };
+}
+
+/**
+ * Computes subtle route direction chevrons: 1 departure chevron placed past any shared start stem,
+ * plus 1 smaller midpoint chevron on longer routes (>= 1.5 km).
+ */
+export function computeDirectionChevronSamples(
+  smoothed: SmoothedRouteResult
+): DirectionChevronSample[] {
+  const { totalLengthM, isClosed, points } = smoothed;
+  if (points.length < 2 || totalLengthM < 80) return [];
+
+  const startPt = points[0];
+  const endPt = points[points.length - 1];
+  const scanStart = Math.min(45, totalLengthM * 0.12);
+  const scanEnd = Math.min(180, totalLengthM * 0.35);
+
+  let depDist = Math.min(45, totalLengthM * 0.15);
+  let foundClear = false;
+  for (let d = scanStart; d <= scanEnd; d += 15) {
+    const candidate = sampleSmoothedRouteAt(smoothed, d, 14);
+    if (!candidate) continue;
+    if (!isClosed) {
+      depDist = d;
+      foundClear = true;
+      break;
+    }
+    const opposite = sampleSmoothedRouteAt(smoothed, totalLengthM - d, 14);
+    if (opposite && approxRouteDistM(candidate, opposite) > 22) {
+      depDist = d;
+      foundClear = true;
+      break;
+    }
+  }
+  if (!foundClear) {
+    depDist = Math.min(45, totalLengthM * 0.15);
+  }
+
+  const samples: DirectionChevronSample[] = [];
+  const dep = sampleSmoothedRouteAt(smoothed, depDist, 14);
+  if (dep) {
+    samples.push({ ...dep, isMidpoint: false });
+  }
+
+  if (totalLengthM >= 1500) {
+    const mid = sampleSmoothedRouteAt(smoothed, totalLengthM * 0.5, 14);
+    if (
+      mid &&
+      approxRouteDistM(mid, startPt) >= 30 &&
+      approxRouteDistM(mid, endPt) >= 30 &&
+      (!dep || approxRouteDistM(mid, dep) >= 30)
+    ) {
+      samples.push({ ...mid, isMidpoint: true });
+    }
+  }
+
+  return samples;
+}

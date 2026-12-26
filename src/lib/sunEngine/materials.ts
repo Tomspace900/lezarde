@@ -79,6 +79,7 @@ export interface SharedSunUniforms {
   uCameraWorldPos: { value: THREE.Vector3 };
   uTerrainMix: { value: number };
   uMicroCraft: { value: number };
+  uPreviewLiveSun: { value: number };
 }
 
 export function createSharedSunUniforms(): SharedSunUniforms {
@@ -104,6 +105,7 @@ export function createSharedSunUniforms(): SharedSunUniforms {
     uCameraWorldPos: { value: new THREE.Vector3(0, 350, 350) },
     uTerrainMix: { value: 1.0 },
     uMicroCraft: { value: 1.0 },
+    uPreviewLiveSun: { value: 0.0 },
   };
 }
 
@@ -118,6 +120,8 @@ export interface SunMaterials {
   edgesMaterial: THREE.LineBasicMaterial;
   routeXrayCasingMat: THREE.MeshBasicMaterial;
   routeXrayCoreMat: THREE.MeshBasicMaterial;
+  routeCasingShadowMat: THREE.ShadowMaterial;
+  routeCoreShadowMat: THREE.ShadowMaterial;
   dispose: () => void;
 }
 
@@ -294,6 +298,45 @@ if (bFade > 0.001) {
 
 const ROUTE_BASE_NIGHT_COLOR = new THREE.Color(0x1b2940);
 const ROUTE_LINE_NIGHT_COLOR = new THREE.Color(0x9db2cc);
+const ROUTE_LINE_SUN_LINEAR = new THREE.Vector3(0.807, 0.2874, 0.0103); // sRGB #E8921A
+
+function createRouteShadowMaterial(
+  sharedUniforms: SharedSunUniforms,
+  isCasing: boolean
+): THREE.ShadowMaterial {
+  const mat = new THREE.ShadowMaterial({
+    color: isCasing ? 0x1a2842 : 0x4a5d73,
+    opacity: isCasing ? 0.3 : 0.94,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uRouteMetersPerPx = sharedUniforms.uRouteMetersPerPx;
+    shader.uniforms.uZoomFade = sharedUniforms.uZoomFade;
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+attribute vec3 aExtrude;
+uniform float uRouteMetersPerPx;`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+transformed.xz += aExtrude.xz * (aExtrude.y * uRouteMetersPerPx);`
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nuniform float uZoomFade;')
+      .replace(
+        '#include <fog_fragment>',
+        'gl_FragColor.a *= smoothstep(0.0, 0.1, uZoomFade);\n#include <fog_fragment>'
+      );
+  };
+  mat.customProgramCacheKey = () => (isCasing ? 'route-casing-shadow' : 'route-core-shadow');
+  return mat;
+}
 
 function createRouteXrayMaterial(
   sharedUniforms: SharedSunUniforms,
@@ -314,6 +357,10 @@ function createRouteXrayMaterial(
     shader.uniforms.uZoomFade = sharedUniforms.uZoomFade;
     shader.uniforms.uNightMix = sharedUniforms.uNightMix;
     shader.uniforms.uNightColor = { value: isCasing ? ROUTE_BASE_NIGHT_COLOR : ROUTE_LINE_NIGHT_COLOR };
+    if (!isCasing) {
+      shader.uniforms.uPreviewLiveSun = sharedUniforms.uPreviewLiveSun;
+      shader.uniforms.uSunColor = { value: ROUTE_LINE_SUN_LINEAR };
+    }
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -329,9 +376,12 @@ transformed.xz += aExtrude.xz * (aExtrude.y * uRouteMetersPerPx);`
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
-        '#include <common>\nuniform float uZoomFade;\nuniform float uNightMix;\nuniform vec3 uNightColor;'
+        isCasing
+          ? '#include <common>\nuniform float uZoomFade;\nuniform float uNightMix;\nuniform vec3 uNightColor;'
+          : '#include <common>\nuniform float uZoomFade;\nuniform float uNightMix;\nuniform vec3 uNightColor;\nuniform float uPreviewLiveSun;\nuniform vec3 uSunColor;'
       )
-      // After dark a white base glares: dim it, keep greenery readable, and let the line carry the route
+      // After dark a white base glares: dim it, keep greenery readable, and let the line carry the route.
+      // During live 3D Play preview with active sun shadows, show sunlit orange base so live GPU shadows paint shade.
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
@@ -339,7 +389,8 @@ ${
   isCasing
     ? `float greenery = clamp((1.0 - vColor.r) / 0.85, 0.0, 1.0);
 diffuseColor.rgb = mix(diffuseColor.rgb, mix(uNightColor, vColor.rgb * 0.6, greenery), uNightMix);`
-    : 'diffuseColor.rgb = mix(diffuseColor.rgb, uNightColor, uNightMix);'
+    : `diffuseColor.rgb = mix(diffuseColor.rgb, uSunColor, uPreviewLiveSun);
+diffuseColor.rgb = mix(diffuseColor.rgb, uNightColor, uNightMix);`
 }`
       )
       // Opaque well before the buildings: the native 2D route line is already gone at that zoom
@@ -663,6 +714,8 @@ gl_Position = projectionMatrix * mvPosition;`
 
   const routeXrayCasingMat = createRouteXrayMaterial(sharedUniforms, true);
   const routeXrayCoreMat = createRouteXrayMaterial(sharedUniforms, false);
+  const routeCasingShadowMat = createRouteShadowMaterial(sharedUniforms, true);
+  const routeCoreShadowMat = createRouteShadowMaterial(sharedUniforms, false);
 
   return {
     veilMaterial,
@@ -675,6 +728,8 @@ gl_Position = projectionMatrix * mvPosition;`
     edgesMaterial,
     routeXrayCasingMat,
     routeXrayCoreMat,
+    routeCasingShadowMat,
+    routeCoreShadowMat,
     dispose() {
       buildingsMaterialSolid.dispose();
       buildingsMaterialFade.dispose();
@@ -684,6 +739,8 @@ gl_Position = projectionMatrix * mvPosition;`
       edgesMaterial.dispose();
       routeXrayCasingMat.dispose();
       routeXrayCoreMat.dispose();
+      routeCasingShadowMat.dispose();
+      routeCoreShadowMat.dispose();
       shadowPlaneMaterial.dispose();
       veilMaterial.dispose();
     },
@@ -829,6 +886,8 @@ export function applyAtmosphereEnvironment(
     .copy(MIDDAY_SHADOW_COLOR)
     .lerp(GOLDEN_SHADOW_COLOR, goldenMix);
   materials.shadowPlaneMaterial.opacity = shadowOpacity;
+  materials.routeCasingShadowMat.opacity = 0.3 * Math.min(1, shadowOpacity / 0.42);
+  materials.routeCoreShadowMat.opacity = 0.94 * Math.min(1, shadowOpacity / 0.24);
   materials.veilMaterial.color.copy(tmpVeilColor);
   materials.veilMaterial.opacity = veilOpacity * sharedUniforms.uZoomFade.value;
 

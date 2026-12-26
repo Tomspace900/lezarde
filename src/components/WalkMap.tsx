@@ -11,6 +11,7 @@ import type {
   SkyCondition,
   StartPoint,
   SunPosition,
+  WeatherDay,
 } from '../../shared/types';
 import { createWebGLSunLayer, type SunEnvironmentParams, type WebGLSunLayer } from '../lib/webglSunEngine';
 import { QUALITY_PRESETS, type MapQualityTier } from '../lib/mapQuality';
@@ -19,9 +20,21 @@ import {
   isPerfDebugEnabled,
   type PerfDebugOverrides,
 } from '../lib/perfDebug';
-import { buildMapLibreSmoothRoute } from '../lib/routeSmoothing';
+import {
+  buildMapLibreSmoothRoute,
+  buildSmoothedRoute,
+  computeDirectionChevronSamples,
+  sampleSmoothedRouteAt,
+} from '../lib/routeSmoothing';
+import { getInstantInTimeZone, getSunPositionClient } from '../lib/sun';
 import { ZOOM_3D_FULL, ZOOM_3D_MIN } from '../lib/tileMath';
-import { DEST_FLAG_SVG, START_PIN_SVG, STOP_MARKER_SVGS, SUN_MARKER_SVG } from './Icons';
+import {
+  DEST_FLAG_SVG,
+  ROUTE_CHEVRON_SVG,
+  START_PIN_SVG,
+  STOP_MARKER_SVGS,
+  SUN_MARKER_SVG,
+} from './Icons';
 
 const MAP_STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
 
@@ -76,6 +89,12 @@ interface WalkMapProps {
   fitTrigger?: number;
   mobileDeckCollapsed?: boolean;
   walkingLoop: RouteLoop | null;
+  previewLoop?: RouteLoop | null;
+  previewStartDate?: string;
+  previewStartMinutes?: number;
+  previewTimeZone?: string;
+  previewWeatherDay?: WeatherDay;
+  previewSpeed?: number;
   userGpsPos: LatLon | null;
   userHeadingDeg?: number | null;
   followGps: boolean;
@@ -88,6 +107,8 @@ interface WalkMapProps {
   onBearingChange?: (bearingDeg: number) => void;
   onViewportSettled?: (vp: MapViewportState) => void;
   onGlRestore?: (camera: MapCameraState) => void;
+  onPreviewMinuteChange?: (minute: number) => void;
+  onPreviewEnd?: () => void;
 }
 
 function emptyFC(): GeoJSON.FeatureCollection {
@@ -315,6 +336,12 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     fitTrigger = 0,
     mobileDeckCollapsed = false,
     walkingLoop,
+    previewLoop = null,
+    previewStartDate,
+    previewStartMinutes,
+    previewTimeZone,
+    previewWeatherDay,
+    previewSpeed = 1,
     userGpsPos,
     userHeadingDeg = null,
     followGps,
@@ -326,6 +353,8 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     onBearingChange,
     onViewportSettled,
     onGlRestore,
+    onPreviewMinuteChange,
+    onPreviewEnd,
   },
   ref
 ) {
@@ -349,6 +378,9 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
   const gpsMarkerRef = useRef<maplibregl.Marker | null>(null);
   const gpsConeRef = useRef<HTMLDivElement | null>(null);
   const poiMarkersRef = useRef<maplibregl.Marker[]>([]);
+  const directionMarkersRef = useRef<maplibregl.Marker[]>([]);
+  const previewSpeedRef = useRef(previewSpeed);
+  previewSpeedRef.current = previewSpeed;
 
   const sunLayerRef = useRef<WebGLSunLayer | null>(null);
   // A resumed camera must not be overridden by re-fitting the already displayed route
@@ -388,7 +420,11 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     onBearingChange,
     onViewportSettled,
     onGlRestore,
+    onPreviewMinuteChange,
+    onPreviewEnd,
     walkingLoop,
+    previewLoop,
+    previewWeatherDay,
     mobileDeckCollapsed,
     pickedPoint,
   });
@@ -401,7 +437,11 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     onBearingChange,
     onViewportSettled,
     onGlRestore,
+    onPreviewMinuteChange,
+    onPreviewEnd,
     walkingLoop,
+    previewLoop,
+    previewWeatherDay,
     mobileDeckCollapsed,
     pickedPoint,
   };
@@ -1005,6 +1045,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       gpsMarkerRef.current = null;
       gpsConeRef.current = null;
       poiMarkersRef.current = [];
+      directionMarkersRef.current = [];
       lastFittedTriggerRef.current = initialCamera ? fitTrigger : -1;
       sunLayerRef.current = null;
       if (isPerfDebugEnabled()) {
@@ -1266,6 +1307,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
 
   // 5. Sync physical sun, sky condition, weather shadows, night veil, hillshade & atmospheric sky
   useEffect(() => {
+    if (cbRef.current.previewLoop) return;
     sunLayerRef.current?.setEnvironment({
       sun,
       skyCondition: resolvedSkyCondition,
@@ -1346,6 +1388,8 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
 
     for (const m of poiMarkersRef.current) m.remove();
     poiMarkersRef.current = [];
+    for (const m of directionMarkersRef.current) m.remove();
+    directionMarkersRef.current = [];
 
     const activeLoop = loops.find((l) => l.id === selectedLoopId) ?? loops[0];
 
@@ -1361,6 +1405,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       features: altFeatures,
     });
 
+    const smoothedActive = activeLoop ? buildSmoothedRoute(activeLoop) : null;
     const smoothActive = activeLoop ? buildMapLibreSmoothRoute(activeLoop) : null;
     (map.getSource('active-route') as maplibregl.GeoJSONSource | undefined)?.setData(
       smoothActive ? smoothActive.featureCollection : emptyFC()
@@ -1383,6 +1428,25 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     sunLayerRef.current?.setActiveRoute(activeLoop ?? null);
 
     if (!activeLoop) return;
+
+    if (smoothedActive) {
+      for (const sample of computeDirectionChevronSamples(smoothedActive)) {
+        const el = document.createElement('div');
+        el.className = sample.isMidpoint ? 'bs-dir-chevron bs-dir-chevron--mid' : 'bs-dir-chevron';
+        el.appendChild(createStaticSvgFragment(ROUTE_CHEVRON_SVG));
+        const chevron = new maplibregl.Marker({
+          element: el,
+          anchor: 'center',
+          rotationAlignment: 'map',
+          pitchAlignment: 'map',
+          opacityWhenCovered: '1',
+        })
+          .setLngLat([sample.lon, sample.lat])
+          .setRotation(sample.bearingDeg)
+          .addTo(map);
+        directionMarkersRef.current.push(chevron);
+      }
+    }
 
     const placedPts: LatLon[] = [{ lat: start.lat, lon: start.lon }];
     if (destination && mode === 'point-to-point') {
@@ -1538,10 +1602,247 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     map.easeTo({ center: [userGpsPos.lon, userGpsPos.lat], ...framing, duration: 600 });
   }, [mapReady, userGpsPos, walkingLoop, followGps]);
 
+  // 8. Accelerated 3D route preview with NavigationArrow cursor, advancing sun/shadows & soft camera follow
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || !previewLoop || walkingLoop) return;
+
+    const smoothed = buildSmoothedRoute(previewLoop);
+    const p0 = sampleSmoothedRouteAt(smoothed, 0, 14);
+    if (smoothed.points.length < 2 || smoothed.totalLengthM <= 0 || !p0) {
+      cbRef.current.onPreviewEnd?.();
+      return;
+    }
+
+    const startDate = previewStartDate ?? new Date().toISOString().slice(0, 10);
+    const startMins = previewStartMinutes ?? 12 * 60;
+    const tz = previewTimeZone ?? 'UTC';
+    const startEpochMs = getInstantInTimeZone(startDate, startMins, tz).getTime();
+    const walkDurationMin = Math.max(5, previewLoop.durationMin);
+    const playbackDurationMs = Math.max(18_000, Math.min(36_000, walkDurationMin * 650));
+
+    sunLayerRef.current?.setPreviewMode(true);
+    sunLayerRef.current?.setPreviewCursor({
+      lat: p0.lat,
+      lon: p0.lon,
+      bearingDeg: p0.bearingDeg,
+      green: p0.green,
+    });
+
+    const INTRO_MS = 550;
+    const getPreviewPadding = () => {
+      const mobile = window.matchMedia('(max-width: 767px)').matches;
+      if (mobile) return { top: 96, bottom: 165, left: 16, right: 16 };
+      return { top: 56, bottom: 140, left: 400, right: 32 };
+    };
+    const leadPoint = (
+      lat: number,
+      lon: number,
+      bearingDeg: number,
+      meters = 35
+    ): [number, number] => {
+      const rad = (bearingDeg * Math.PI) / 180;
+      const mPerLon = 111319.49 * Math.max(0.05, Math.cos((lat * Math.PI) / 180));
+      return [
+        lon + (Math.sin(rad) * meters) / mPerLon,
+        lat + (Math.cos(rad) * meters) / 111132.92,
+      ];
+    };
+
+    let cameraFollowActive = true;
+    const releaseFollow = (e: { originalEvent?: unknown }) => {
+      // Only real user interactions release chase follow; ignore programmatic easeTo/jumpTo events.
+      if (e && e.originalEvent) {
+        cameraFollowActive = false;
+      }
+    };
+    map.on('dragstart', releaseFollow);
+    map.on('rotatestart', releaseFollow);
+    map.on('pitchstart', releaseFollow);
+    map.on('wheel', releaseFollow);
+
+    const HORIZON_OFFSETS = [25, 60, 100, 145];
+    const HORIZON_WEIGHTS = [0.35, 0.3, 0.22, 0.13];
+    const computeHorizonBearing = (distM: number): number => {
+      let sx = 0;
+      let sy = 0;
+      for (let i = 0; i < HORIZON_OFFSETS.length; i++) {
+        const s = sampleSmoothedRouteAt(smoothed, distM + HORIZON_OFFSETS[i], 45);
+        if (!s) continue;
+        const rad = (s.bearingDeg * Math.PI) / 180;
+        sx += Math.sin(rad) * HORIZON_WEIGHTS[i];
+        sy += Math.cos(rad) * HORIZON_WEIGHTS[i];
+      }
+      if (sx === 0 && sy === 0) return p0.bearingDeg;
+      return ((Math.atan2(sx, sy) * 180) / Math.PI + 360) % 360;
+    };
+
+    const maxPitch = map.getMaxPitch() || 56;
+    const targetPitch = Math.max(55, Math.min(58, maxPitch));
+    const targetZoom = Math.max(16.6, Math.min(17.0, map.getZoom()));
+    const initCamBearing = computeHorizonBearing(0);
+    const [initLeadLon, initLeadLat] = leadPoint(p0.lat, p0.lon, initCamBearing, 28);
+    map.easeTo({
+      center: [initLeadLon, initLeadLat],
+      zoom: targetZoom,
+      pitch: targetPitch,
+      bearing: initCamBearing,
+      padding: getPreviewPadding(),
+      duration: INTRO_MS,
+    });
+
+    let rafId: number | null = null;
+    let endTimer: number | null = null;
+    let startTs = 0;
+    let prevTs = 0;
+    let lastSkyAt = 0;
+    let lastReportedMinute = -1;
+    let progress = 0;
+    let smoothedBearing = p0.bearingDeg;
+    let camBearing = initCamBearing;
+    let camBearingVel = 0;
+    let camLon = initLeadLon;
+    let camLat = initLeadLat;
+    let cancelled = false;
+
+    const shortestAngleDelta = (from: number, to: number) =>
+      ((((to - from) % 360) + 540) % 360) - 180;
+
+    const tick = (ts: number) => {
+      if (cancelled) return;
+      if (!startTs) {
+        startTs = ts;
+        prevTs = ts;
+      }
+      const elapsedMs = ts - startTs;
+      const dtSec = Math.max(0.001, Math.min(0.1, (ts - prevTs) / 1000));
+      prevTs = ts;
+
+      if (elapsedMs >= INTRO_MS) {
+        progress = Math.min(1, progress + (dtSec * 1000 * previewSpeedRef.current) / playbackDurationMs);
+      }
+      const t = progress;
+      const curDist = t * smoothed.totalLengthM;
+      const pos = sampleSmoothedRouteAt(smoothed, curDist, 14) ?? p0;
+
+      const rotBlend = 1 - Math.exp(-dtSec * 8);
+      smoothedBearing = (smoothedBearing + shortestAngleDelta(smoothedBearing, pos.bearingDeg) * rotBlend + 360) % 360;
+
+      const simMinutes = startMins + t * walkDurationMin;
+      const simDate = new Date(startEpochMs + t * walkDurationMin * 60_000);
+      const simSun = getSunPositionClient(simDate, pos.lat, pos.lon);
+
+      const simHour = Math.floor(simMinutes / 60) % 24;
+      const daySlot = cbRef.current.previewWeatherDay?.hours.find((h) => h.hour === simHour);
+      const baseEnv = latestEnvRef.current;
+      const simSky: SkyCondition = !simSun.isDay
+        ? 'night'
+        : daySlot
+          ? daySlot.skyCondition
+          : baseEnv.skyCondition;
+      const simSF = !simSun.isDay
+        ? 0
+        : daySlot
+          ? daySlot.sunshineFactor
+          : baseEnv.sunshineFactor;
+
+      sunLayerRef.current?.setEnvironment({
+        sun: simSun,
+        skyCondition: simSky,
+        sunshineFactor: simSF,
+      });
+      sunLayerRef.current?.setPreviewCursor({
+        lat: pos.lat,
+        lon: pos.lon,
+        bearingDeg: smoothedBearing,
+        green: pos.green,
+      });
+
+      if (ts - lastSkyAt >= 120) {
+        lastSkyAt = ts;
+        const effectiveSky = perfDebugRef.current.enableSky === 'auto' ? true : perfDebugRef.current.enableSky;
+        if (effectiveSky) {
+          try {
+            map.setSky(computeMapSkySpec(simSun, simSky, simSF));
+          } catch {
+            // Ignore transient sky updates
+          }
+        }
+      }
+
+      const intMin = Math.floor(simMinutes);
+      if (intMin !== lastReportedMinute) {
+        lastReportedMinute = intMin;
+        cbRef.current.onPreviewMinuteChange?.(intMin);
+      }
+
+      if (cameraFollowActive && elapsedMs >= INTRO_MS) {
+        const targetCamBearing = computeHorizonBearing(curDist);
+        const omega = 1.65;
+        const err = shortestAngleDelta(camBearing, targetCamBearing);
+        const accel = err * (omega * omega) - camBearingVel * (2 * omega);
+        camBearingVel = Math.max(-42, Math.min(42, camBearingVel + accel * dtSec));
+        camBearing = (camBearing + camBearingVel * dtSec + 360) % 360;
+        const [leadLon, leadLat] = leadPoint(pos.lat, pos.lon, camBearing, 28);
+        const followBlend = 1 - Math.exp(-dtSec * 4.2);
+        camLon += (leadLon - camLon) * followBlend;
+        camLat += (leadLat - camLat) * followBlend;
+        map.jumpTo({
+          center: [camLon, camLat],
+          bearing: camBearing,
+          padding: getPreviewPadding(),
+        });
+      } else if (!cameraFollowActive) {
+        const c = map.getCenter();
+        camLon = c.lng;
+        camLat = c.lat;
+        camBearing = map.getBearing();
+        camBearingVel = 0;
+      }
+
+      if (t < 1) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        endTimer = window.setTimeout(() => {
+          endTimer = null;
+          if (!cancelled) cbRef.current.onPreviewEnd?.();
+        }, 600);
+      }
+    };
+
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      cancelled = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (endTimer !== null) window.clearTimeout(endTimer);
+      map.off('dragstart', releaseFollow);
+      map.off('rotatestart', releaseFollow);
+      map.off('pitchstart', releaseFollow);
+      map.off('wheel', releaseFollow);
+      sunLayerRef.current?.setPreviewCursor(null);
+      sunLayerRef.current?.setPreviewMode(false);
+      sunLayerRef.current?.setEnvironment(latestEnvRef.current);
+      const effectiveSky = perfDebugRef.current.enableSky === 'auto' ? true : perfDebugRef.current.enableSky;
+      if (effectiveSky) {
+        try {
+          const env = latestEnvRef.current;
+          map.setSky(computeMapSkySpec(env.sun, env.skyCondition, env.sunshineFactor));
+        } catch {
+          // Ignore if map was already disposed
+        }
+      }
+      if (cameraFollowActive && mapRef.current === map) {
+        fitLoopBounds(previewLoop);
+      }
+    };
+  }, [mapReady, previewLoop, previewStartDate, previewStartMinutes, previewTimeZone, walkingLoop]);
+
   return (
     <div
       ref={containerRef}
       data-walking={walkingLoop ? 'true' : 'false'}
+      data-preview-active={previewLoop ? 'true' : 'false'}
       className="h-full w-full"
     />
   );

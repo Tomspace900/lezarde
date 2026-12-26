@@ -31,6 +31,7 @@ import {
   DAY_SKY_COLOR,
   type SunEnvironmentParams,
 } from './sunEngine/materials';
+import { PreviewCursor3D, type PreviewCursorState } from './sunEngine/previewCursor';
 import { RouteXrayOverlay } from './sunEngine/routeXray';
 import { SHADOW_MAP_SIZE_DESKTOP, SolarShadowRig } from './sunEngine/shadowMapCache';
 import { GpuTilePool } from './sunEngine/tilePool';
@@ -47,6 +48,8 @@ export interface WebGLSunLayer extends maplibregl.CustomLayerInterface {
   setQualityTier: (tier: MapQualityTier) => void;
   setPerfDebugOverrides: (overrides: PerfDebugOverrides) => void;
   setActiveRoute: (loop: RouteLoop | null) => void;
+  setPreviewMode: (active: boolean) => void;
+  setPreviewCursor: (cursor: PreviewCursorState | null) => void;
   upsertTile: (pack: BuildingsTilePack) => void;
   fetchAndUpsertTile: (tileKey: string, url: string, signal?: AbortSignal) => Promise<boolean>;
   hasTile: (tileKey: string) => boolean;
@@ -123,6 +126,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
   let qualityPreset: QualityPreset = QUALITY_PRESETS['3d-plus'];
   let perfOverrides: PerfDebugOverrides = { ...DEFAULT_PERF_DEBUG_OVERRIDES };
   let currentEnv: SunEnvironmentParams | null = null;
+  let previewModeActive = false;
   let hasBuildings = false;
   let focusX = 0;
   let focusZ = 0;
@@ -262,6 +266,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       focusZ = cz;
       sharedUniforms.uFadeCenter.value.set(focusX, focusZ);
       routeXray.rebuild(mapRef, isTerrainEnabled(), isRoute3DActive());
+      refreshPreviewVisuals();
       shadowRig.shadowCenterX = focusX;
       shadowRig.shadowCenterZ = focusZ;
       shadowRig.invalidateKeepTargets();
@@ -286,6 +291,30 @@ export function createWebGLSunLayer(): WebGLSunLayer {
   const routeXray = new RouteXrayOverlay(scene, materials, origin, (x, z) =>
     tilePool.sampleElevation(x, z)
   );
+  const previewCursor = new PreviewCursor3D(scene, sharedUniforms, origin, (x, z) =>
+    tilePool.sampleElevation(x, z)
+  );
+
+  function refreshPreviewVisuals(): void {
+    const liveShadowsOn =
+      previewModeActive &&
+      shadowRig.shadowsWanted &&
+      hasBuildings &&
+      perfOverrides.enableShadows &&
+      qualityPreset.enable3D;
+    sharedUniforms.uPreviewLiveSun.value = liveShadowsOn ? 1.0 : 0.0;
+    routeXray.setPreviewShadowActive(liveShadowsOn);
+    const shadowScale = Math.min(1, materials.shadowPlaneMaterial.opacity / 0.42);
+    const sunActive = sharedUniforms.uSunActive.value > 0.05;
+    previewCursor.update(
+      mapRef,
+      isTerrainEnabled(),
+      previewCursor.getState(),
+      liveShadowsOn,
+      sunActive,
+      shadowScale
+    );
+  }
 
   const handleResize = (): void => {
     if (mapRef) cachedCanvasHeight = mapRef.getCanvas().clientHeight || 800;
@@ -578,6 +607,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
     veilMesh.visible = materials.veilMaterial.opacity > 0.005;
 
     syncTileVisibilityAndGround();
+    refreshPreviewVisuals();
     shadowRig.updateSunRigPosition();
     shadowRig.requestShadowForSun(params.sun, hasBuildings, triggerRepaint);
   }
@@ -908,6 +938,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
         mainPassDepthSentinel.geometry.dispose();
         (mainPassDepthSentinel.material as THREE.Material).dispose();
         routeXray.dispose();
+        previewCursor.dispose();
         treeGeoms.dispose();
         materials.dispose();
         shadowPlaneGeometry.dispose();
@@ -939,6 +970,33 @@ export function createWebGLSunLayer(): WebGLSunLayer {
     setActiveRoute(loop) {
       routeXray.setActiveRoute(loop);
       routeXray.rebuild(mapRef, isTerrainEnabled(), isRoute3DActive());
+      refreshPreviewVisuals();
+      triggerRepaint();
+    },
+
+    setPreviewMode(active) {
+      previewModeActive = active;
+      refreshPreviewVisuals();
+      triggerRepaint();
+    },
+
+    setPreviewCursor(cursor) {
+      const liveShadowsOn =
+        previewModeActive &&
+        shadowRig.shadowsWanted &&
+        hasBuildings &&
+        perfOverrides.enableShadows &&
+        qualityPreset.enable3D;
+      const shadowScale = Math.min(1, materials.shadowPlaneMaterial.opacity / 0.42);
+      const sunActive = sharedUniforms.uSunActive.value > 0.05;
+      previewCursor.update(
+        mapRef,
+        isTerrainEnabled(),
+        cursor,
+        liveShadowsOn,
+        sunActive,
+        shadowScale
+      );
       triggerRepaint();
     },
 
@@ -977,6 +1035,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       } else {
         routeXray.hide();
       }
+      refreshPreviewVisuals();
       syncTileVisibilityAndGround();
       shadowRig.updateSunRigPosition();
       triggerRepaint();

@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { RouteLoop } from '../shared/types.js';
-import { buildSmoothedRoute, type SmoothedRoutePoint } from '../src/lib/routeSmoothing.js';
+import {
+  buildSmoothedRoute,
+  computeDirectionChevronSamples,
+  sampleSmoothedRouteAt,
+  type SmoothedRoutePoint,
+} from '../src/lib/routeSmoothing.js';
 
 const M_PER_DEG = 111_320;
 
@@ -38,4 +43,47 @@ test('closed loops are smooth through their start', () => {
   assert.equal(isClosed, true);
   assert.deepEqual([points[0].lon, points[0].lat], [points[points.length - 1].lon, points[points.length - 1].lat]);
   assert.ok(sharpestTurnDeg(points, true) < 15);
+});
+
+test('sampleSmoothedRouteAt returns cardinal compass bearings', () => {
+  const north = buildSmoothedRoute(routeFrom([[0, 0], [0, 200]]));
+  const east = buildSmoothedRoute(routeFrom([[0, 0], [200, 0]]));
+  const nPose = sampleSmoothedRouteAt(north, 50, 14);
+  const ePose = sampleSmoothedRouteAt(east, 50, 14);
+  assert.ok(nPose && (nPose.bearingDeg < 2 || nPose.bearingDeg > 358));
+  assert.ok(ePose && Math.abs(ePose.bearingDeg - 90) < 2);
+
+  // Interpolates greenery blend smoothly along the route
+  const mixed = {
+    segments: [
+      { coords: [[0, 0], [100 / M_PER_DEG, 0]], inSun: true, inGreenery: false },
+      { coords: [[100 / M_PER_DEG, 0], [200 / M_PER_DEG, 0]], inSun: true, inGreenery: true },
+    ],
+  } as unknown as RouteLoop;
+  const sm = buildSmoothedRoute(mixed);
+  const pStreet = sampleSmoothedRouteAt(sm, 20, 14);
+  const pPark = sampleSmoothedRouteAt(sm, 180, 14);
+  assert.ok(pStreet && pStreet.green < 0.1);
+  assert.ok(pPark && pPark.green > 0.9);
+});
+
+test('computeDirectionChevronSamples adds departure chevron, optional midpoint, and skips shared stem', () => {
+  const shortLoop = buildSmoothedRoute(routeFrom([[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]]));
+  const shortChevrons = computeDirectionChevronSamples(shortLoop);
+  assert.equal(shortChevrons.length, 1);
+  assert.equal(shortChevrons[0].isMidpoint, false);
+
+  const longLoop = buildSmoothedRoute(routeFrom([[0, 0], [500, 0], [500, 500], [0, 500], [0, 0]]));
+  const longChevrons = computeDirectionChevronSamples(longLoop);
+  assert.equal(longChevrons.length, 2);
+  assert.equal(longChevrons[0].isMidpoint, false);
+  assert.equal(longChevrons[1].isMidpoint, true);
+
+  // Shared 90 m stem before opening into a loop: departure chevron must skip past the stem
+  const stemLoop = buildSmoothedRoute(
+    routeFrom([[0, 0], [90, 0], [260, 0], [260, 140], [90, 140], [90, 0], [0, 0]])
+  );
+  const stemChevrons = computeDirectionChevronSamples(stemLoop);
+  assert.equal(stemChevrons.length, 1);
+  assert.ok(stemChevrons[0].lon * M_PER_DEG >= 90);
 });

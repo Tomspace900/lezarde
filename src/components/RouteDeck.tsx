@@ -1,5 +1,5 @@
 import { useEffect, useRef, type TouchEvent } from 'react';
-import { CaretUp, NavigationArrow } from '@phosphor-icons/react';
+import { CaretUp, NavigationArrow, Play, Stop } from '@phosphor-icons/react';
 import type { RouteLoop, RouteMode } from '../../shared/types';
 import { SunLoader } from './Icons';
 import { RouteCard } from './RouteCard';
@@ -16,6 +16,7 @@ interface RouteDeckProps {
   canStartWalk: boolean;
   needsGps?: boolean;
   walkDisabledReason?: string;
+  previewingLoopId?: string | null;
   loading: boolean;
   coldLoading?: boolean;
   error?: string;
@@ -23,6 +24,7 @@ interface RouteDeckProps {
   onToggleCollapsed?: () => void;
   onSelectLoop: (id: string) => void;
   onStartWalk: (loop: RouteLoop) => void;
+  onTogglePreview?: (loop: RouteLoop) => void;
   onRequestGps?: (loop?: RouteLoop) => void;
   onWalkBlocked?: (reason: string) => void;
   onRetry?: () => void;
@@ -39,6 +41,7 @@ export function RouteDeck({
   canStartWalk,
   needsGps = false,
   walkDisabledReason,
+  previewingLoopId = null,
   loading,
   coldLoading = false,
   error,
@@ -46,6 +49,7 @@ export function RouteDeck({
   onToggleCollapsed,
   onSelectLoop,
   onStartWalk,
+  onTogglePreview,
   onRequestGps,
   onWalkBlocked,
   onRetry,
@@ -239,6 +243,31 @@ export function RouteDeck({
                   </div>
                 </button>
 
+                {onTogglePreview && (
+                  <button
+                    type="button"
+                    onClick={() => onTogglePreview(activeLoop)}
+                    aria-label={
+                      previewingLoopId === activeLoop.id
+                        ? 'Arrêter la lecture'
+                        : `Voir la balade : ${activeLoop.title}`
+                    }
+                    aria-pressed={previewingLoopId === activeLoop.id}
+                    title={previewingLoopId === activeLoop.id ? 'Arrêter' : 'Voir la balade'}
+                    className={`inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-xl border transition ${
+                      previewingLoopId === activeLoop.id
+                        ? 'border-[#E8921A] bg-[#FEF3C7] text-[#9A5508] hover:bg-[#FDE68A]'
+                        : 'border-[#DCD0BC] bg-white text-[#1F1B16] hover:bg-[#F3ECE0]'
+                    }`}
+                  >
+                    {previewingLoopId === activeLoop.id ? (
+                      <Stop weight="fill" size={15} aria-hidden="true" />
+                    ) : (
+                      <Play weight="fill" size={15} aria-hidden="true" />
+                    )}
+                  </button>
+                )}
+
                 {showCollapsedStartCta && (
                   <button
                     type="button"
@@ -298,9 +327,11 @@ export function RouteDeck({
                     canStartWalk={canStartWalk}
                     needsGps={needsGps}
                     walkDisabledReason={walkDisabledReason}
+                    isPreviewing={previewingLoopId === loop.id}
                     variant="carousel"
                     onSelect={() => onSelectLoop(loop.id)}
                     onStartWalk={() => onStartWalk(loop)}
+                    onTogglePreview={onTogglePreview ? () => onTogglePreview(loop) : undefined}
                     onRequestGps={onRequestGps ? () => onRequestGps(loop) : undefined}
                     onWalkBlocked={onWalkBlocked}
                   />
@@ -353,9 +384,11 @@ export function RouteDeck({
             canStartWalk={canStartWalk}
             needsGps={needsGps}
             walkDisabledReason={walkDisabledReason}
+            isPreviewing={previewingLoopId === loop.id}
             variant="stack"
             onSelect={() => onSelectLoop(loop.id)}
             onStartWalk={() => onStartWalk(loop)}
+            onTogglePreview={onTogglePreview ? () => onTogglePreview(loop) : undefined}
             onRequestGps={onRequestGps ? () => onRequestGps(loop) : undefined}
             onWalkBlocked={onWalkBlocked}
           />
