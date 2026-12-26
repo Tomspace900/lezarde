@@ -120,6 +120,7 @@ export interface WeatherObservation {
 export interface BestWindow {
   startHour: number;
   endHour: number;
+  peakHour?: number;
   time: string;
   score: number;
   temp: number;
@@ -143,6 +144,7 @@ export interface LeastBadSlot {
   rainProb: number;
   weatherLabel: string;
   weatherIcon: string;
+  shortLabel?: string;
   reason: string;
 }
 

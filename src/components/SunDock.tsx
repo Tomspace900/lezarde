@@ -1,6 +1,6 @@
 import { Slider } from '@base-ui/react/slider';
 import { Tabs } from '@base-ui/react/tabs';
-import { Check, Clock, Star, Sun, SunHorizon, Wind } from '@phosphor-icons/react';
+import { Clock, Star, SunHorizon, Wind } from '@phosphor-icons/react';
 import type {
   SkyCondition,
   SunPosition,
@@ -15,6 +15,7 @@ import {
   getSunPositionClient,
   parseTimeToMinutes,
 } from '../lib/sun';
+import { pickBestWindowStartMinutes, pickLeastBadStartMinutes } from '../lib/bestTime';
 import { WeatherIcon } from './Icons';
 import { WeatherBadge } from './WeatherBadge';
 
@@ -39,6 +40,7 @@ interface SunDockProps {
   skyCondition: SkyCondition;
   hasDirectSun: boolean;
   effectivePreference?: 'sun' | 'shade';
+  durationMin?: number;
   timezoneLabel?: string;
   isNowActive?: boolean;
   onSelectMinutes: (mins: number, immediate?: boolean) => void;
@@ -100,18 +102,18 @@ function formatSunEdgeTime(mins: number): string {
 }
 
 function segmentColorClass(slot: WeatherHourSlot | undefined, geoIsDay = false): string {
-  if (!slot) return geoIsDay ? 'bg-[#FBBF24]/75' : 'bg-[#1E293B]/42';
-  if (slot.skyCondition === 'night') return 'bg-[#1E293B]/42';
+  if (!slot) return geoIsDay ? 'bg-[#FBBF24]/75' : 'bg-[#1E293B]/52';
+  if (slot.skyCondition === 'night') return 'bg-[#1E293B]/52';
   switch (slot.tier) {
     case 'recommended':
       return 'bg-[#E8921A]';
     case 'possible':
       return 'bg-[#FBBF24]';
     case 'least-bad':
-      return 'bg-[#4A5D73]/55';
+      return 'bg-[#94A8BD]';
     case 'unfavorable':
     default:
-      return 'bg-[#4A5D73]/20';
+      return 'bg-[#4A5D73]/48';
   }
 }
 
@@ -129,6 +131,7 @@ export function SunDock({
   skyCondition,
   hasDirectSun,
   effectivePreference = 'sun',
+  durationMin = 30,
   timezoneLabel,
   isNowActive = false,
   onSelectMinutes,
@@ -181,12 +184,15 @@ export function SunDock({
     : false;
 
   const leastBad = day?.leastBadSlot ?? null;
+  const leastBadLabel = leastBad?.shortLabel ?? 'Moins pire';
   const onLeastBad = leastBad ? selectedHour === leastBad.hour : false;
   const mobileScaleHours = Array.from(
     new Set([0, 0.25, 0.5, 0.75, 1].map((frac) => Math.round(startHour + hourSpan * frac)))
   );
   const otherDayBest = otherDay?.bestWindow ?? null;
-  const otherDayShortLabel = otherDay?.label === "Aujourd'hui" ? 'Auj.' : 'Dem.';
+  const otherDayTabTitle = otherDayBest
+    ? `Soleil ${otherDay?.label.toLowerCase() ?? ''} : ${otherDayBest.startHour}h–${otherDayBest.endHour}h`
+    : undefined;
 
   const effectiveSky: SkyCondition = !sun.isDay ? 'night' : skyCondition;
 
@@ -259,32 +265,17 @@ export function SunDock({
           )}
         </div>
 
-        {/* Right: Desktop Other-Day Sun CTA + Maintenant + Best-Window + Auj./Dem. */}
+        {/* Right: Maintenant + Unified Star Best/Least-Bad Pill + Auj./Dem. */}
         <div className="flex shrink-0 items-center gap-1">
-          {!dayHasAnyDirectSun && otherDayBest ? (
-            <button
-              type="button"
-              onClick={() => onSelectDay(selectedDayIdx === 0 ? 1 : 0)}
-              aria-label={`Profiter ${otherDayShortLabel === 'Auj.' ? "d'aujourd'hui" : 'de demain'} (${otherDayBest.startHour}h–${otherDayBest.endHour}h)`}
-              className="hidden h-8 cursor-pointer items-center gap-1 rounded-full bg-[#E8921A] px-2.5 text-[11px] font-bold whitespace-nowrap text-white shadow-xs transition hover:bg-[#d17f11] md:inline-flex"
-            >
-              <Sun weight="duotone" size={12} className="shrink-0 text-[#FAF6EE]" aria-hidden="true" />
-              <span>
-                {otherDayShortLabel} {otherDayBest.startHour}h–{otherDayBest.endHour}h
-              </span>
-            </button>
-          ) : null}
-
           {!isNowActive && (
             <button
               type="button"
               onClick={onJumpNow}
               aria-label="Régler sur l’heure actuelle"
               title="Revenir à maintenant"
-              className="inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center gap-1 rounded-full border border-[#1F1B16]/12 bg-white/95 text-[11px] font-semibold whitespace-nowrap text-[#1F1B16] transition hover:border-[#1F1B16]/35 hover:bg-white min-[388px]:h-7 min-[388px]:w-7 md:h-8 md:w-8 lg:w-auto lg:px-2.5"
+              className="inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-full border border-[#1F1B16]/12 bg-white/95 text-[#1F1B16] transition hover:border-[#1F1B16]/35 hover:bg-white min-[388px]:h-7 min-[388px]:w-7 md:h-8 md:w-8"
             >
               <Clock weight="bold" size={13} className="shrink-0 text-[#5C544B]" aria-hidden="true" />
-              <span className="hidden lg:inline">Maintenant</span>
             </button>
           )}
 
@@ -297,13 +288,23 @@ export function SunDock({
                     : 'border-[#E8921A]/35 bg-[#FEF3C7] text-[#9A5508]'
                 }`}
               >
-                <Check weight="bold" size={12} className="shrink-0" aria-hidden="true" />
+                <Star
+                  weight="fill"
+                  size={11}
+                  className={`shrink-0 ${effectivePreference === 'shade' ? 'text-[#4D7C5F]' : 'text-[#E8921A]'}`}
+                  aria-hidden="true"
+                />
                 Meilleur
               </span>
             ) : (
               <button
                 type="button"
-                onClick={() => onSelectMinutes(bestWindow.startHour * 60 + 30, true)}
+                onClick={() =>
+                  onSelectMinutes(
+                    (day && pickBestWindowStartMinutes(day, durationMin)) ?? bestWindow.startHour * 60,
+                    true
+                  )
+                }
                 className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border border-[#E8921A]/45 bg-[#FEF3C7] px-1.5 text-[10px] font-semibold whitespace-nowrap text-[#9A5508] transition hover:bg-[#FDE68A] min-[388px]:h-7 min-[388px]:text-[10.5px] md:h-8 md:px-2.5 md:text-[11px]"
               >
                 <Star weight="fill" size={11} className="shrink-0 text-[#E8921A]" aria-hidden="true" />
@@ -312,23 +313,27 @@ export function SunDock({
             )
           ) : leastBad ? (
             onLeastBad ? (
-              !otherDayBest && (
-                <span className="hidden items-center gap-1 rounded-full border border-[#4A5D73]/25 bg-[#4A5D73]/12 px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap text-[#334155] lg:inline-flex">
-                  <Check weight="bold" size={12} className="shrink-0" aria-hidden="true" />
-                  Accalmie
-                </span>
-              )
+              <span
+                title={leastBad.reason}
+                className="hidden items-center gap-1 rounded-full border border-[#4A5D73]/30 bg-[#94A8BD]/20 px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap text-[#1E293B] sm:inline-flex"
+              >
+                <Star weight="fill" size={11} className="shrink-0 text-[#4A5D73]" aria-hidden="true" />
+                {leastBadLabel}
+              </span>
             ) : (
               <button
                 type="button"
-                onClick={() => onSelectMinutes(leastBad.hour * 60 + 15, true)}
-                className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border border-[#4A5D73]/30 bg-[#4A5D73]/10 px-1.5 text-[10px] font-semibold whitespace-nowrap text-[#334155] transition hover:border-[#4A5D73]/50 hover:bg-[#4A5D73]/16 min-[388px]:h-7 min-[388px]:text-[10.5px] md:h-8 md:px-2.5 md:text-[11px]"
+                title={leastBad.reason}
+                aria-label={`${leastBadLabel} à ${leastBad.label} — ${leastBad.reason}`}
+                onClick={() =>
+                  onSelectMinutes(
+                    (day && pickLeastBadStartMinutes(day, durationMin)) ?? leastBad.hour * 60,
+                    true
+                  )
+                }
+                className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border border-[#4A5D73]/30 bg-[#94A8BD]/20 px-1.5 text-[10px] font-semibold whitespace-nowrap text-[#1E293B] transition hover:border-[#4A5D73]/50 hover:bg-[#94A8BD]/30 min-[388px]:h-7 min-[388px]:text-[10.5px] md:h-8 md:px-2.5 md:text-[11px]"
               >
-                <WeatherIcon
-                  skyCondition={leastBad.rainMm >= 0.2 ? 'rain' : 'overcast'}
-                  weatherLabel={leastBad.weatherLabel}
-                  size={13}
-                />
+                <Star weight="fill" size={11} className="shrink-0 text-[#4A5D73]" aria-hidden="true" />
                 <span>{leastBad.label}</span>
               </button>
             )
@@ -338,21 +343,23 @@ export function SunDock({
             <Tabs.List className="inline-flex rounded-full bg-[#EAE0CF]/85 p-0.5" aria-label="Jour">
               <Tabs.Tab
                 value="0"
+                title={showOtherDaySunDot && selectedDayIdx === 1 ? otherDayTabTitle : undefined}
                 className="inline-flex min-h-6.5 cursor-pointer items-center gap-1 rounded-full px-1.5 text-[10px] font-semibold text-[#5C544B] transition hover:text-[#1F1B16] data-[active]:bg-white data-[active]:text-[#1F1B16] data-[active]:shadow-xs min-[388px]:min-h-7 min-[388px]:text-[10.5px] md:min-h-7.5 md:px-2.5 md:text-[11px]"
               >
-                <span>Auj.</span>
                 {showOtherDaySunDot && selectedDayIdx === 1 && (
-                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#E8921A] md:hidden" />
+                  <Star weight="fill" size={10} className="shrink-0 text-[#E8921A]" aria-hidden="true" />
                 )}
+                <span>Auj.</span>
               </Tabs.Tab>
               <Tabs.Tab
                 value="1"
+                title={showOtherDaySunDot && selectedDayIdx === 0 ? otherDayTabTitle : undefined}
                 className="inline-flex min-h-6.5 cursor-pointer items-center gap-1 rounded-full px-1.5 text-[10px] font-semibold text-[#5C544B] transition hover:text-[#1F1B16] data-[active]:bg-white data-[active]:text-[#1F1B16] data-[active]:shadow-xs min-[388px]:min-h-7 min-[388px]:text-[10.5px] md:min-h-7.5 md:px-2.5 md:text-[11px]"
               >
-                <span>Dem.</span>
                 {showOtherDaySunDot && selectedDayIdx === 0 && (
-                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#E8921A] md:hidden" />
+                  <Star weight="fill" size={10} className="shrink-0 text-[#E8921A]" aria-hidden="true" />
                 )}
+                <span>Dem.</span>
               </Tabs.Tab>
             </Tabs.List>
           </Tabs.Root>
@@ -471,6 +478,7 @@ export function SunDock({
               type="button"
               aria-pressed={isSelected}
               aria-label={ariaLabel}
+              title={isLeastBad ? leastBad?.reason : undefined}
               onClick={() => onSelectMinutes(hour * 60, true)}
               className={`flex min-h-7.5 cursor-pointer flex-col items-center justify-center rounded-lg px-0.5 py-0.5 leading-none transition md:min-h-10 md:gap-0.5 md:py-1 ${
                 isSelected
@@ -481,15 +489,25 @@ export function SunDock({
               }`}
             >
               <span className="inline-flex items-center justify-center gap-0.5 text-[10px] tabular-nums md:text-[11px]">
-                {isRecommended && (
+                {(isRecommended || isLeastBad) && (
                   <Star
                     weight="fill"
                     size={8}
-                    className="hidden shrink-0 text-[#E8921A] sm:inline md:h-2.5 md:w-2.5"
+                    className={`hidden shrink-0 sm:inline md:h-2.5 md:w-2.5 ${
+                      isRecommended ? 'text-[#E8921A]' : 'text-[#4A5D73]'
+                    }`}
                     aria-hidden="true"
                   />
                 )}
-                <span className={isRecommended && !isSelected ? 'font-semibold text-[#9A5508]' : ''}>
+                <span
+                  className={
+                    isRecommended && !isSelected
+                      ? 'font-semibold text-[#9A5508]'
+                      : isLeastBad && !isSelected
+                        ? 'font-semibold text-[#334155]'
+                        : ''
+                  }
+                >
                   {hour}h
                 </span>
               </span>

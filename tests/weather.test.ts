@@ -13,6 +13,7 @@ import { buildWeatherResponse, getLocalWeather, type WeatherInputs } from '../se
 import { parseMetarSky } from '../server/weather/metarSky.js';
 import { applyNowcast, sunFromMetar } from '../server/weather/nowcast.js';
 import { selectReports } from '../server/weather/providers/metar.js';
+import { pickBestWindowStartMinutes, pickLeastBadStartMinutes } from '../src/lib/bestTime.js';
 
 const NOON = Date.UTC(2026, 5, 21, 12);
 const clearSky = clearSkyOverHour(NOON, 45, 0);
@@ -225,4 +226,96 @@ test('slow observations do not hold the forecast, and complete it on request', a
   assert.equal((await final).observationsPending, undefined);
   assert.equal((await final).observation?.stationId, 'NEAR');
   assert.equal((await getLocalWeather(45, 0)).observation?.stationId, 'NEAR');
+});
+
+test('bestWindow expands contiguously up to 4 hours and records peakHour', () => {
+  const inputs = dayInputs((h) => {
+    h.direct_normal_irradiance.fill(0);
+    h.cloud_cover_low.fill(100);
+    h.direct_radiation.fill(0);
+    h.sunshine_duration.fill(0);
+    for (const hr of [11, 12, 13, 14, 15, 16]) {
+      const idx = hr + 1;
+      h.direct_normal_irradiance[idx] = hr === 14 ? 950 : 880;
+      h.cloud_cover_low[idx] = hr === 14 ? 0 : 12;
+      h.direct_radiation[idx] = 600;
+      h.sunshine_duration[idx] = 3600;
+      h.temperature_2m[idx] = hr === 14 ? 22 : 20;
+      h.apparent_temperature[idx] = hr === 14 ? 22 : 20;
+    }
+  });
+  const day = buildWeatherResponse(inputs, 45, 0, NOON).days[0];
+  assert.ok(day.bestWindow);
+  assert.equal(day.bestWindow.endHour - day.bestWindow.startHour, 4);
+  assert.equal(day.bestWindow.peakHour, 14);
+});
+
+test('leastBadSlot includes a clear context-aware shortLabel', () => {
+  const overcastInputs = dayInputs((h) => {
+    h.direct_normal_irradiance.fill(0);
+    h.direct_radiation.fill(0);
+    h.sunshine_duration.fill(0);
+    h.cloud_cover.fill(95);
+    h.cloud_cover_low.fill(95);
+    h.weather_code.fill(3);
+  });
+  const overcastDay = buildWeatherResponse(overcastInputs, 45, 0, NOON).days[0];
+  assert.equal(overcastDay.bestWindow, null);
+  assert.equal(overcastDay.leastBadSlot?.shortLabel, 'Moins couvert');
+
+  const rainInputs = dayInputs((h) => {
+    h.direct_normal_irradiance.fill(0);
+    h.direct_radiation.fill(0);
+    h.sunshine_duration.fill(0);
+    h.cloud_cover.fill(100);
+    h.cloud_cover_low.fill(100);
+    h.precipitation.fill(1.5);
+    h.precipitation_probability.fill(85);
+    h.weather_code.fill(61);
+    h.precipitation[14] = 0;
+    h.precipitation_probability[14] = 20;
+    h.weather_code[14] = 3;
+  });
+  const rainDay = buildWeatherResponse(rainInputs, 45, 0, NOON).days[0];
+  assert.equal(rainDay.leastBadSlot?.shortLabel, 'Accalmie');
+  assert.equal(rainDay.leastBadSlot?.hour, 13);
+});
+
+test('pickBestWindowStartMinutes places a 1h sunset-edge slot at :00 and centers multi-hour slots', () => {
+  const oneHourDay = buildWeatherResponse(dayInputs(() => {}), 45, 0, NOON).days[0];
+  oneHourDay.sunrise = '2026-12-26T08:40';
+  oneHourDay.sunset = '2026-12-26T17:00';
+  oneHourDay.bestWindow = {
+    startHour: 16,
+    endHour: 17,
+    peakHour: 16,
+    time: '2026-12-26T16:00',
+    score: 60,
+    temp: 10,
+    weatherLabel: 'Ensoleillé',
+    weatherIcon: 'sun',
+    cloudCover: 10,
+    skyCondition: 'sunny',
+  };
+  assert.equal(pickBestWindowStartMinutes(oneHourDay, 30), 16 * 60);
+  assert.equal(pickBestWindowStartMinutes(oneHourDay, 60), 16 * 60);
+
+  const multiHourDay = { ...oneHourDay };
+  multiHourDay.bestWindow = { ...oneHourDay.bestWindow, startHour: 12, endHour: 16, peakHour: 14 };
+  assert.equal(pickBestWindowStartMinutes(multiHourDay, 60), 14 * 60);
+
+  const cloudyDay = { ...oneHourDay, bestWindow: null };
+  cloudyDay.leastBadSlot = {
+    hour: 13,
+    time: '2026-12-26T13:00',
+    label: '13h',
+    temp: 10,
+    rainMm: 0,
+    rainProb: 10,
+    weatherLabel: 'Couvert',
+    weatherIcon: 'cloud',
+    shortLabel: 'Moins couvert',
+    reason: 'Créneau sec le moins couvert (10°C)',
+  };
+  assert.equal(pickLeastBadStartMinutes(cloudyDay, 30), 13 * 60);
 });

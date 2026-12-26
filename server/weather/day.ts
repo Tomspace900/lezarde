@@ -40,45 +40,46 @@ function computeBestWindow(daytimeHours: WeatherHourSlot[]): {
   }
 
   const bi = daytimeHours.findIndex((x) => x.hour === bestSlot.hour);
-  const prev = bi > 0 && daytimeHours[bi - 1].hour === bestSlot.hour - 1 ? daytimeHours[bi - 1] : null;
-  const next =
-    bi >= 0 && bi + 1 < daytimeHours.length && daytimeHours[bi + 1].hour === bestSlot.hour + 1
-      ? daytimeHours[bi + 1]
-      : null;
-
   const isEligibleNeighbor = (slot: WeatherHourSlot | null): slot is WeatherHourSlot =>
     slot !== null &&
     hasDirectSunCondition(slot) &&
     slot.isDay &&
     slot.walkScore >= 30 &&
-    slot.walkScore >= bestSlot.walkScore * 0.72;
+    slot.walkScore >= bestSlot.walkScore * 0.78;
 
-  const prevOk = isEligibleNeighbor(prev);
-  const nextOk = isEligibleNeighbor(next);
-
-  let startSlot = bestSlot;
-  let endHour = bestSlot.hour + 1;
-  if (prevOk && nextOk) {
-    if (prev.walkScore > next.walkScore) {
-      startSlot = prev;
-      endHour = bestSlot.hour + 1;
+  // Expand contiguously both left and right from bestSlot up to 4 hours wide.
+  let startIdx = bi;
+  let endIdx = bi;
+  const MAX_WINDOW_HOURS = 4;
+  while (endIdx - startIdx + 1 < MAX_WINDOW_HOURS) {
+    const leftSlot =
+      startIdx > 0 && daytimeHours[startIdx - 1].hour === daytimeHours[startIdx].hour - 1
+        ? daytimeHours[startIdx - 1]
+        : null;
+    const rightSlot =
+      endIdx + 1 < daytimeHours.length &&
+      daytimeHours[endIdx + 1].hour === daytimeHours[endIdx].hour + 1
+        ? daytimeHours[endIdx + 1]
+        : null;
+    const leftOk = isEligibleNeighbor(leftSlot);
+    const rightOk = isEligibleNeighbor(rightSlot);
+    if (!leftOk && !rightOk) break;
+    if (leftOk && (!rightOk || leftSlot.walkScore >= rightSlot.walkScore)) {
+      startIdx -= 1;
     } else {
-      startSlot = bestSlot;
-      endHour = next.hour + 1;
+      endIdx += 1;
     }
-  } else if (nextOk) {
-    startSlot = bestSlot;
-    endHour = next.hour + 1;
-  } else if (prevOk) {
-    startSlot = prev;
-    endHour = bestSlot.hour + 1;
   }
+
+  const startSlot = daytimeHours[startIdx];
+  const endHour = daytimeHours[endIdx].hour + 1;
 
   return {
     bestSlot,
     bestWindow: {
       startHour: startSlot.hour,
       endHour,
+      peakHour: bestSlot.hour,
       time: startSlot.time,
       score: bestSlot.walkScore,
       temp: bestSlot.temp,
@@ -154,30 +155,34 @@ function computePossibleWindow(
 function describeLeastBadSlot(
   slot: WeatherHourSlot,
   dayStatus: 'rain' | 'overcast'
-): { reason: string; sublineDetail: string } {
+): { shortLabel: string; reason: string; sublineDetail: string } {
   const tempRounded = Math.round(slot.temp);
 
   if (slot.rainMm === 0 && slot.rainProb < 40 && slot.skyCondition !== 'rain') {
     if (dayStatus === 'rain') {
       return {
+        shortLabel: 'Accalmie',
         reason: `Accalmie sèche (${tempRounded}°C)`,
         sublineDetail: `accalmie sèche, ${tempRounded}°C`,
       };
     }
     if (slot.cloudCover < 85) {
       return {
+        shortLabel: 'Éclaircie',
         reason: `Éclaircie timide (${tempRounded}°C)`,
         sublineDetail: `moins couvert, ${tempRounded}°C`,
       };
     }
     return {
-      reason: `Créneau sec mais couvert (${tempRounded}°C)`,
+      shortLabel: 'Moins couvert',
+      reason: `Créneau sec le moins couvert (${tempRounded}°C)`,
       sublineDetail: `sec mais couvert, ${tempRounded}°C`,
     };
   }
 
   if (slot.rainMm === 0) {
     return {
+      shortLabel: 'Accalmie',
       reason: `Accalmie relative (${tempRounded}°C)`,
       sublineDetail: `accalmie relative, ${tempRounded}°C`,
     };
@@ -186,12 +191,14 @@ function describeLeastBadSlot(
   const rainStr = fmtTempFr(slot.rainMm);
   if (slot.rainMm <= 0.5) {
     return {
+      shortLabel: 'Pluie faible',
       reason: `Pluie la plus faible (${rainStr} mm · ${tempRounded}°C)`,
       sublineDetail: `pluie faible, ${tempRounded}°C`,
     };
   }
 
   return {
+    shortLabel: 'Moins pluvieux',
     reason: `Pluie la moins forte (${rainStr} mm · ${tempRounded}°C)`,
     sublineDetail: `${rainStr} mm, ${tempRounded}°C`,
   };
@@ -215,7 +222,7 @@ function computeLeastBadSlot(
       Math.abs(a.hour - 13) - Math.abs(b.hour - 13)
   )[0];
 
-  const { reason, sublineDetail } = describeLeastBadSlot(picked, dayStatus);
+  const { shortLabel, reason, sublineDetail } = describeLeastBadSlot(picked, dayStatus);
   return {
     slot: picked,
     sublineDetail,
@@ -228,6 +235,7 @@ function computeLeastBadSlot(
       rainProb: picked.rainProb,
       weatherLabel: picked.weatherLabel,
       weatherIcon: picked.weatherIcon,
+      shortLabel,
       reason,
     },
   };
