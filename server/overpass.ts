@@ -7,6 +7,7 @@ export interface OverpassElement {
   lat?: number;
   lon?: number;
   nodes?: number[];
+  members?: { type: 'node' | 'way' | 'relation'; ref: number; role: string }[];
   tags?: Record<string, string>;
 }
 

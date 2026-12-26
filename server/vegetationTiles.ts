@@ -1092,3 +1092,147 @@ export async function loadVegetationForZ15Tile(
     return { canopies: [], trees: [], complete: false };
   }
 }
+
+export interface LocalVegetationCanopy {
+  h: number;
+  leafType: 'needleleaved' | 'broadleaved' | 'mixed';
+  kind: CanopyKind;
+  b: [number, number, number, number];
+  r: [number, number][];
+  holes?: [number, number][][];
+}
+
+export interface LocalVegetationTree {
+  x: number;
+  y: number;
+  h: number;
+  rad: number;
+  sp: 0 | 1 | 2 | 3;
+}
+
+export interface LocalWaterPoly {
+  b: [number, number, number, number];
+  r: [number, number][];
+  islands?: [number, number][][];
+}
+
+/**
+ * Loads cached z=14 parent vegetation tiles (IGN BD TOPO canopies + holes + OSM trees/tree_rows
+ * + OpenFreeMap water polygons) projected into the router's local meter coordinate frame — zero
+ * extra network fetches when the 3D map has already loaded the same neighborhood.
+ */
+export async function loadVegetationForZ14Tiles(
+  originLat: number,
+  originLon: number,
+  z14Tiles: TileCoord[]
+): Promise<{
+  canopies: LocalVegetationCanopy[];
+  trees: LocalVegetationTree[];
+  waters: LocalWaterPoly[];
+  cacheStatus: 'HIT' | 'PARTIAL' | 'MISS';
+}> {
+  const loaded = await Promise.all(
+    z14Tiles.map(async (t) => {
+      const parentTile = t.z === TILE_ZOOM ? t : makeTileCoord(t.x >> 1, t.y >> 1, TILE_ZOOM);
+      const key = `${VEG_TILE_VERSION}/${parentTile.key}`;
+      try {
+        const res = await loadOrBuildCachedTile(key, () => buildParentVegTile(parentTile));
+        return { parent: res.value, hit: res.hit };
+      } catch (err) {
+        console.warn(`[VegetationTile z14] Skipped ${parentTile.key}:`, err instanceof Error ? err.message : err);
+        return { parent: null, hit: false };
+      }
+    })
+  );
+
+  const hits = loaded.filter((x) => x.hit).length;
+  const cacheStatus: 'HIT' | 'PARTIAL' | 'MISS' =
+    hits === loaded.length ? 'HIT' : hits === 0 ? 'MISS' : 'PARTIAL';
+
+  const mPerLon = metersPerDegLonAt(originLat);
+  const canopies: LocalVegetationCanopy[] = [];
+  const seenCanopySig = new Set<string>();
+  const trees: LocalVegetationTree[] = [];
+  const seenTreeCells = new Set<string>();
+  const waters: LocalWaterPoly[] = [];
+  const seenWaterSig = new Set<string>();
+
+  const toLocalRing = (
+    geoFlat: number[]
+  ): { r: [number, number][]; b: [number, number, number, number] } | null => {
+    const r: [number, number][] = [];
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i + 1 < geoFlat.length; i += 2) {
+      const x = Math.round(((geoFlat[i] / 1e6 - originLon) * mPerLon) * 10) / 10;
+      const y = Math.round(((geoFlat[i + 1] / 1e6 - originLat) * METERS_PER_DEG_LAT) * 10) / 10;
+      r.push([x, y]);
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+    if (r.length < 3) return null;
+    return { r, b: [minX, minY, maxX, maxY] };
+  };
+
+  for (const item of loaded) {
+    if (!item.parent) continue;
+    for (const c of item.parent.canopies) {
+      const sig = `${c.kind ?? 'wood'}_${c.b[0]}_${c.b[1]}_${c.b[2]}_${c.b[3]}`;
+      if (seenCanopySig.has(sig)) continue;
+      seenCanopySig.add(sig);
+
+      const outer = toLocalRing(c.r);
+      if (!outer) continue;
+      let holes: [number, number][][] | undefined;
+      if (c.holes && c.holes.length > 0) {
+        const list: [number, number][][] = [];
+        for (const hr of c.holes) {
+          const lh = toLocalRing(hr);
+          if (lh) list.push(lh.r);
+        }
+        if (list.length > 0) holes = list;
+      }
+      canopies.push({
+        h: c.h,
+        leafType: c.lt === 1 ? 'needleleaved' : c.lt === 2 ? 'mixed' : 'broadleaved',
+        kind: c.kind ?? 'wood',
+        b: outer.b,
+        r: outer.r,
+        ...(holes ? { holes } : {}),
+      });
+    }
+
+    for (const tr of item.parent.trees) {
+      const x = Math.round(((tr.lonU6 / 1e6 - originLon) * mPerLon) * 10) / 10;
+      const y = Math.round(((tr.latU6 / 1e6 - originLat) * METERS_PER_DEG_LAT) * 10) / 10;
+      const cellKey = `${Math.round(x / 2)}_${Math.round(y / 2)}`;
+      if (seenTreeCells.has(cellKey)) continue;
+      seenTreeCells.add(cellKey);
+      trees.push({ x, y, h: tr.h, rad: tr.rad, sp: tr.sp ?? 0 });
+    }
+
+    for (const w of item.parent.waters ?? []) {
+      const sig = `${w.b[0]}_${w.b[1]}_${w.b[2]}_${w.b[3]}`;
+      if (seenWaterSig.has(sig)) continue;
+      seenWaterSig.add(sig);
+      const outer = toLocalRing(w.r);
+      if (!outer) continue;
+      let islands: [number, number][][] | undefined;
+      if (w.islands && w.islands.length > 0) {
+        const list: [number, number][][] = [];
+        for (const isl of w.islands) {
+          const li = toLocalRing(isl);
+          if (li) list.push(li.r);
+        }
+        if (list.length > 0) islands = list;
+      }
+      waters.push({ b: outer.b, r: outer.r, ...(islands ? { islands } : {}) });
+    }
+  }
+
+  return { canopies, trees, waters, cacheStatus };
+}

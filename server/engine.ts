@@ -15,8 +15,8 @@ import {
 } from '../shared/loopDuration.js';
 import {
   BUILDING_TILE_ZOOM,
-  loadBuildingsForBbox,
   loadBuildingsForPoint,
+  loadBuildingsForZ14Tiles,
   loadSingleBuildingTile,
 } from './buildingTiles.js';
 import { loadElevationForBbox, loadTileElevationGrid } from './elevationTiles.js';
@@ -33,11 +33,12 @@ import {
   makeTileCoord,
   TILE_ZOOM,
 } from './tiles.js';
-import { loadVegetationForZ15Tile } from './vegetationTiles.js';
+import { loadVegetationForZ14Tiles, loadVegetationForZ15Tile } from './vegetationTiles.js';
 import { getLocalWeather, getWeatherAndTimezoneForTime } from './weather/index.js';
 
-/** Covers the farthest point of the longest loop offered */
+/** Default neighborhood radius covering loops up to 35 min; longer walks expand automatically */
 const LOOP_AREA_RADIUS_M = 1350;
+const LONG_LOOP_AREA_RADIUS_M = 1950;
 
 const VALID_STOPS = new Set<StopCategory>(['none', 'cafe', 'restaurant', 'bakery', 'bar', 'park']);
 
@@ -170,22 +171,24 @@ async function getNeighborhoodRouter(
   const originLon = (unionWest + unionEast) * 0.5;
 
   const task = (async () => {
-    // Each z=14 network tile contains 4 z=15 building tiles
-    const maxBuildingTiles = Math.min(28, maxTiles * 4 + 4);
-    const [bRes, nRes, eRes] = await Promise.all([
-      loadBuildingsForBbox(originLat, originLon, unionBbox, maxBuildingTiles),
-      loadNetworkForBbox(originLat, originLon, unionBbox, maxTiles),
-      loadElevationForBbox(originLat, originLon, unionBbox, maxTiles),
+    // Load the exact same z=14 tiles across network, elevation, vegetation, and their 4 z=15 building children
+    const [bRes, nRes, eRes, vRes] = await Promise.all([
+      loadBuildingsForZ14Tiles(originLat, originLon, unionBbox, tiles),
+      loadNetworkForBbox(originLat, originLon, unionBbox, maxTiles, tiles),
+      loadElevationForBbox(originLat, originLon, unionBbox, maxTiles, undefined, tiles),
+      loadVegetationForZ14Tiles(originLat, originLon, tiles),
     ]);
 
     const shadowEngine = new ShadowEngine(bRes.buildings, bRes.meta, {
       woods: nRes.dataset.woods,
+      canopies: vRes.canopies,
+      trees: vRes.trees,
       elevation: eRes.grid,
     });
-    const router = new WalkRouter(nRes.dataset, shadowEngine);
+    const router = new WalkRouter({ ...nRes.dataset, waters: vRes.waters }, shadowEngine);
 
     const tileCache: 'HIT' | 'PARTIAL' | 'MISS' =
-      bRes.cacheStatus === 'HIT' && nRes.cacheStatus === 'HIT'
+      bRes.cacheStatus === 'HIT' && nRes.cacheStatus === 'HIT' && vRes.cacheStatus === 'HIT'
         ? 'HIT'
         : bRes.cacheStatus === 'MISS' && nRes.cacheStatus === 'MISS'
           ? 'MISS'
@@ -689,16 +692,18 @@ export async function handleRoutesRequest(request: Request): Promise<Response> {
   }
 
   try {
-    // Scope tile fetch strictly to the walk's immediate area (1-4 tiles for loops, up to 6 for long A->B)
+    // Scope tile fetch to match the walk's real reach so 45-60 min loops & long A->B never hit tile walls
     let searchBbox: CityBbox;
     let maxTiles = 4;
     if (mode === 'point-to-point') {
       const straightM = distanceMeters(lat, lon, endLat, endLon);
-      const padM = Math.min(700, Math.max(400, straightM * 0.3));
+      const padM = Math.min(800, Math.max(450, straightM * 0.3));
       searchBbox = bboxAroundTwoPoints(lat, lon, endLat, endLon, padM);
-      maxTiles = straightM > 2200 ? 6 : 4;
+      maxTiles = straightM > 2200 ? 9 : 4;
+    } else if (durationMin >= 45) {
+      searchBbox = bboxAroundPoint(lat, lon, LONG_LOOP_AREA_RADIUS_M);
+      maxTiles = 9;
     } else {
-      // Same area for every duration: moving the slider must not wait for new street tiles
       searchBbox = bboxAroundPoint(lat, lon, LOOP_AREA_RADIUS_M);
       maxTiles = 4;
     }

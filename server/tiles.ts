@@ -115,7 +115,9 @@ export function getTilesForBbox(
   maxTiles = 4,
   z = TILE_ZOOM
 ): TileCoord[] {
-  const nw = lonLatToTile(bbox.west, bbox.north, z);
+  const nwLon = bbox.east > bbox.west ? Math.min(bbox.east, bbox.west + 1e-9) : bbox.west;
+  const nwLat = bbox.north > bbox.south ? Math.max(bbox.south, bbox.north - 1e-9) : bbox.north;
+  const nw = lonLatToTile(nwLon, nwLat, z);
   const seLon = bbox.east > bbox.west ? Math.max(bbox.west, bbox.east - 1e-9) : bbox.east;
   const seLat = bbox.north > bbox.south ? Math.min(bbox.north, bbox.south + 1e-9) : bbox.south;
   const se = lonLatToTile(seLon, seLat, z);

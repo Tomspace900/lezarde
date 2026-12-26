@@ -335,9 +335,10 @@ export async function loadElevationForBbox(
   originLon: number,
   bbox: CityBbox,
   maxTiles = 4,
-  meta?: DatasetMeta
+  meta?: DatasetMeta,
+  explicitTiles?: TileCoord[]
 ): Promise<{ grid: ElevationGrid; cacheStatus: 'HIT' | 'PARTIAL' | 'MISS' }> {
-  const tiles = getTilesForBbox(bbox, originLat, originLon, maxTiles, TILE_ZOOM);
+  const tiles = explicitTiles ?? getTilesForBbox(bbox, originLat, originLon, maxTiles, TILE_ZOOM);
   const loaded = await Promise.all(
     tiles.map((t) => {
       const key = `${DEM_TILE_VERSION}/${t.key}`;

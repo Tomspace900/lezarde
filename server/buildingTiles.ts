@@ -1391,14 +1391,15 @@ export async function loadBuildingsForBbox(
   originLon: number,
   bbox: CityBbox,
   maxTiles = 25,
-  circleRadiusMeters?: number
+  circleRadiusMeters?: number,
+  explicitTiles?: TileCoord[]
 ): Promise<{
   meta: DatasetMeta;
   buildings: RawBuilding[];
   cacheStatus: 'HIT' | 'PARTIAL' | 'MISS';
   tileKeys: string[];
 }> {
-  let tiles = getTilesForBbox(bbox, originLat, originLon, maxTiles, BUILDING_TILE_ZOOM);
+  let tiles = explicitTiles ?? getTilesForBbox(bbox, originLat, originLon, maxTiles, BUILDING_TILE_ZOOM);
 
   // If circular loading is requested, skip corner tiles that lie completely outside the circle!
   if (circleRadiusMeters !== undefined) {
@@ -1582,4 +1583,36 @@ export async function loadBuildingsForPoint(
 }> {
   const bbox = bboxAroundPoint(lat, lon, radiusMeters);
   return loadBuildingsForBbox(lat, lon, bbox, 36, radiusMeters);
+}
+
+/**
+ * Loads the exact 4 z=15 building child tiles for every z=14 parent tile so the
+ * routing graph never contains a truncated building quadrant.
+ */
+export async function loadBuildingsForZ14Tiles(
+  originLat: number,
+  originLon: number,
+  bbox: CityBbox,
+  z14Tiles: TileCoord[]
+): Promise<{
+  meta: DatasetMeta;
+  buildings: RawBuilding[];
+  cacheStatus: 'HIT' | 'PARTIAL' | 'MISS';
+  tileKeys: string[];
+}> {
+  const childTiles: TileCoord[] = [];
+  const seen = new Set<string>();
+  for (const pt of z14Tiles) {
+    const cx0 = pt.x << 1;
+    const cy0 = pt.y << 1;
+    for (let dx = 0; dx <= 1; dx++) {
+      for (let dy = 0; dy <= 1; dy++) {
+        const child = makeTileCoord(cx0 + dx, cy0 + dy, BUILDING_TILE_ZOOM);
+        if (seen.has(child.key)) continue;
+        seen.add(child.key);
+        childTiles.push(child);
+      }
+    }
+  }
+  return loadBuildingsForBbox(originLat, originLon, bbox, childTiles.length, undefined, childTiles);
 }

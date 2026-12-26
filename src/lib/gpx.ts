@@ -119,9 +119,14 @@ export interface WalkGuidance {
 function formatSunnySideLabel(
   side: SunnySide | null | undefined,
   hasDirectSun: boolean,
-  isShadeMode: boolean
+  isShadeMode: boolean,
+  inGreenery = false
 ): string | null {
   if (!hasDirectSun || !side) return null;
+  if (inGreenery) {
+    if (side === 'none') return 'Allée à l’ombre';
+    return 'Allée au soleil';
+  }
   if (isShadeMode) {
     if (side === 'left') return 'Trottoir droit à l’ombre';
     if (side === 'right') return 'Trottoir gauche à l’ombre';
@@ -162,6 +167,7 @@ export function computeWalkGuidance(
   let segCursor = 0;
   let currentStreet: string | null = null;
   let currentSide: SunnySide | null = null;
+  let currentInGreenery = false;
   let nextStreetCue: { dist: number; label: string } | null = null;
 
   for (const seg of loop.segments) {
@@ -171,6 +177,7 @@ export function computeWalkGuidance(
     if (prog.matchedIdx >= segStartIdx && prog.matchedIdx <= segEndIdx) {
       currentStreet = seg.streetName ?? null;
       currentSide = seg.sunnySide ?? (seg.inSun ? 'both' : 'none');
+      currentInGreenery = Boolean(seg.inGreenery);
     } else if (segStartIdx > prog.matchedIdx && seg.streetName && seg.streetName !== currentStreet) {
       const aheadDist = Math.round(cum[segStartIdx] - curDist);
       if (aheadDist > 15 && aheadDist <= 450 && !nextStreetCue) {
@@ -225,7 +232,8 @@ export function computeWalkGuidance(
   const sunnySideLabel = formatSunnySideLabel(
     currentSide,
     loop.hasDirectSun,
-    loop.effectivePreference === 'shade'
+    loop.effectivePreference === 'shade',
+    currentInGreenery
   );
 
   return {
