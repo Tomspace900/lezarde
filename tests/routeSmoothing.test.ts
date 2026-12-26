@@ -4,6 +4,8 @@ import type { RouteLoop } from '../shared/types.js';
 import {
   buildSmoothedRoute,
   computeDirectionChevronSamples,
+  computeHorizonBearing,
+  projectPointOntoSmoothedRoute,
   sampleSmoothedRouteAt,
   type SmoothedRoutePoint,
 } from '../src/lib/routeSmoothing.js';
@@ -86,4 +88,52 @@ test('computeDirectionChevronSamples adds departure chevron, optional midpoint, 
   const stemChevrons = computeDirectionChevronSamples(stemLoop);
   assert.equal(stemChevrons.length, 1);
   assert.ok(stemChevrons[0].lon * M_PER_DEG >= 90);
+});
+
+test('computeHorizonBearing stays straight on straight leg and anticipates curves', () => {
+  const straight = buildSmoothedRoute(routeFrom([[0, 0], [0, 300]]));
+  const hStraight = computeHorizonBearing(straight, 40, 99);
+  assert.ok(hStraight < 2 || hStraight > 358);
+
+  // Heading East then turning North at 80 m -> horizon at 20 m leans NE (< 90°)
+  const bend = buildSmoothedRoute(routeFrom([[0, 0], [80, 0], [80, 200]]));
+  const hBend = computeHorizonBearing(bend, 20, 90);
+  assert.ok(hBend > 10 && hBend < 80, `Expected NE lookahead, got ${hBend}`);
+});
+
+test('projectPointOntoSmoothedRoute returns park greenery, off-track distance, and respects hintDistM', () => {
+  const mixed = {
+    segments: [
+      { coords: [[0, 0], [150 / M_PER_DEG, 0]], inSun: true, inGreenery: false },
+      { coords: [[150 / M_PER_DEG, 0], [300 / M_PER_DEG, 0]], inSun: true, inGreenery: true },
+    ],
+  } as unknown as RouteLoop;
+  const sm = buildSmoothedRoute(mixed);
+
+  const onStreet = projectPointOntoSmoothedRoute(sm, 0, 40 / M_PER_DEG);
+  assert.ok(onStreet && onStreet.offTrackM < 2 && onStreet.green === 0);
+
+  const inPark = projectPointOntoSmoothedRoute(sm, 0, 240 / M_PER_DEG);
+  assert.ok(inPark && inPark.offTrackM < 2 && inPark.green > 0.5);
+
+  const offTrack = projectPointOntoSmoothedRoute(sm, 80 / M_PER_DEG, 40 / M_PER_DEG);
+  assert.ok(offTrack && offTrack.offTrackM > 75 && offTrack.offTrackM < 85);
+
+  // Closed loop with near-overlapping outgoing/returning stem: hintDistM locks to the matching pass
+  const loop = buildSmoothedRoute(
+    routeFrom([[0, 0], [200, 0], [200, 120], [100, 120], [100, 8], [0, 8], [0, 0]])
+  );
+  const nearStem = projectPointOntoSmoothedRoute(loop, 4 / M_PER_DEG, 40 / M_PER_DEG, 50);
+  const nearReturn = projectPointOntoSmoothedRoute(
+    loop,
+    4 / M_PER_DEG,
+    40 / M_PER_DEG,
+    loop.totalLengthM - 50
+  );
+  assert.ok(nearStem && nearReturn);
+  assert.ok(nearStem.distM < 120, `Expected outgoing pass, got ${nearStem.distM}`);
+  assert.ok(
+    nearReturn.distM > loop.totalLengthM - 150,
+    `Expected return pass, got ${nearReturn.distM}`
+  );
 });

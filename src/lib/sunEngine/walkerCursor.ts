@@ -3,10 +3,11 @@ import * as THREE from 'three';
 import { sampleAbsoluteTerrainY, type FloatingOrigin } from './coordinates';
 import type { SharedSunUniforms } from './materials';
 
-export interface PreviewCursorState {
+export interface WalkerCursorState {
   lat: number;
   lon: number;
-  bearingDeg: number;
+  /** Forward compass bearing (0 = North, clockwise), or null if heading is unknown */
+  bearingDeg: number | null;
   /** 0 on streets, 1 inside parks/woods */
   green: number;
 }
@@ -96,10 +97,11 @@ transformed.xz += (rightXZ * aCursorOffset.x + fwdXZ * aCursorOffset.y) * uRoute
 }
 
 /**
- * Terrain-aligned, screen-space 3D preview cursor rendered inside the WebGL scene so it
- * physically receives live building/tree GPU shadows and reflects park green outlines.
+ * Terrain-aligned, screen-space 3D walker cursor shared by Live GPS walk and Play 3D.
+ * Rendered inside the WebGL scene so it physically receives live building/tree GPU shadows
+ * and reflects park green outlines.
  */
-export class PreviewCursor3D {
+export class WalkerCursor3D {
   private readonly group = new THREE.Group();
   private readonly outerGeom: THREE.BufferGeometry;
   private readonly innerGeom: THREE.BufferGeometry;
@@ -123,7 +125,7 @@ export class PreviewCursor3D {
 
   private readonly origin: FloatingOrigin;
   private readonly samplePoolElev: (x: number, z: number) => number | null;
-  private lastState: PreviewCursorState | null = null;
+  private lastState: WalkerCursorState | null = null;
 
   constructor(
     scene: THREE.Scene,
@@ -169,7 +171,7 @@ diffuseColor.rgb = mix(ringCol, ringCol * 0.65, uNightMix);`
           'gl_FragColor.a *= smoothstep(0.0, 0.1, uZoomFade);\n#include <fog_fragment>'
         );
     };
-    this.ringMat.customProgramCacheKey = () => 'preview-cursor-ring';
+    this.ringMat.customProgramCacheKey = () => 'walker-cursor-ring';
 
     this.ringShadowMat = new THREE.ShadowMaterial({
       color: 0x1a2842,
@@ -188,7 +190,7 @@ diffuseColor.rgb = mix(ringCol, ringCol * 0.65, uNightMix);`
           'gl_FragColor.a *= smoothstep(0.0, 0.1, uZoomFade);\n#include <fog_fragment>'
         );
     };
-    this.ringShadowMat.customProgramCacheKey = () => 'preview-cursor-ring-shadow';
+    this.ringShadowMat.customProgramCacheKey = () => 'walker-cursor-ring-shadow';
 
     this.fillMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
@@ -222,7 +224,7 @@ diffuseColor.rgb = mix(fillCol, uNightColor, uNightMix);`
           'gl_FragColor.a *= smoothstep(0.0, 0.1, uZoomFade);\n#include <fog_fragment>'
         );
     };
-    this.fillMat.customProgramCacheKey = () => 'preview-cursor-fill';
+    this.fillMat.customProgramCacheKey = () => 'walker-cursor-fill';
 
     this.fillShadowMat = new THREE.ShadowMaterial({
       color: 0x4a5d73,
@@ -241,7 +243,7 @@ diffuseColor.rgb = mix(fillCol, uNightColor, uNightMix);`
           'gl_FragColor.a *= smoothstep(0.0, 0.1, uZoomFade);\n#include <fog_fragment>'
         );
     };
-    this.fillShadowMat.customProgramCacheKey = () => 'preview-cursor-fill-shadow';
+    this.fillShadowMat.customProgramCacheKey = () => 'walker-cursor-fill-shadow';
 
     this.arrowMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
@@ -271,7 +273,7 @@ diffuseColor.rgb = mix(fillCol, uNightColor, uNightMix);`
           'gl_FragColor.a *= smoothstep(0.0, 0.1, uZoomFade);\n#include <fog_fragment>'
         );
     };
-    this.arrowMat.customProgramCacheKey = () => 'preview-cursor-arrow';
+    this.arrowMat.customProgramCacheKey = () => 'walker-cursor-arrow';
 
     this.ringMesh = new THREE.Mesh(this.outerGeom, this.ringMat);
     this.ringMesh.renderOrder = 14;
@@ -309,14 +311,14 @@ diffuseColor.rgb = mix(fillCol, uNightColor, uNightMix);`
     scene.add(this.group);
   }
 
-  getState(): PreviewCursorState | null {
+  getState(): WalkerCursorState | null {
     return this.lastState;
   }
 
   update(
     map: maplibregl.Map | null,
     terrainEnabled: boolean,
-    cursor: PreviewCursorState | null,
+    cursor: WalkerCursorState | null,
     shadowsActive: boolean,
     sunActive: boolean,
     shadowScale: number
@@ -340,8 +342,14 @@ diffuseColor.rgb = mix(fillCol, uNightColor, uNightMix);`
       ) ?? 0;
     this.group.position.set(cx, baseY + 0.45, cz);
 
-    const rad = (cursor.bearingDeg * Math.PI) / 180;
-    this.uCursorRight.value.set(Math.cos(rad), Math.sin(rad));
+    if (cursor.bearingDeg !== null && Number.isFinite(cursor.bearingDeg)) {
+      const rad = (cursor.bearingDeg * Math.PI) / 180;
+      this.uCursorRight.value.set(Math.cos(rad), Math.sin(rad));
+      this.arrowMesh.visible = true;
+    } else {
+      this.arrowMesh.visible = false;
+    }
+
     this.uParkMix.value = Math.max(0, Math.min(1, cursor.green));
     this.uSunLit.value = sunActive ? 1 : 0;
 

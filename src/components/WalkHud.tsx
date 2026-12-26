@@ -1,5 +1,6 @@
-import { NavigationArrow, Signpost, Sun, Tree } from '@phosphor-icons/react';
+import { Compass, NavigationArrow, Signpost, Sun, Tree } from '@phosphor-icons/react';
 import type { RouteLoop } from '../../shared/types';
+import type { WalkFollowMode } from '../lib/walkCameraController';
 import { WeatherIcon } from './Icons';
 
 interface WalkHudProps {
@@ -9,6 +10,7 @@ interface WalkHudProps {
   nextCueText?: string | null;
   sunnySideLabel?: string | null;
   followGps: boolean;
+  followMode?: WalkFollowMode;
   onFollow: () => void;
   onStop: () => void;
 }
@@ -20,6 +22,7 @@ export function WalkHud({
   nextCueText,
   sunnySideLabel,
   followGps,
+  followMode = 'chase',
   onFollow,
   onStop,
 }: WalkHudProps) {
@@ -52,14 +55,35 @@ export function WalkHud({
             type="button"
             onClick={onFollow}
             aria-pressed={followGps}
-            aria-label="Recentrer sur ma position"
+            aria-label={
+              !followGps
+                ? 'Recentrer sur ma position'
+                : followMode === 'north-up'
+                  ? 'Suivi Nord actif — passer en suivi orienté'
+                  : 'Suivi orienté actif — passer au Nord'
+            }
+            title={
+              !followGps
+                ? 'Recentrer sur ma position'
+                : followMode === 'north-up'
+                  ? 'Suivi Nord (toucher pour orienter)'
+                  : 'Suivi orienté (toucher pour Nord)'
+            }
             className={`inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border transition ${
               followGps
                 ? 'border-[#E8921A] bg-[#E8921A] text-white'
                 : 'border-white/20 bg-white/10 text-[#FAF6EE] hover:bg-white/20'
             }`}
           >
-            <NavigationArrow weight="duotone" size={16} aria-hidden="true" />
+            {followGps && followMode === 'north-up' ? (
+              <Compass weight="duotone" size={16} aria-hidden="true" />
+            ) : (
+              <NavigationArrow
+                weight={followGps ? 'fill' : 'duotone'}
+                size={16}
+                aria-hidden="true"
+              />
+            )}
           </button>
 
           <button

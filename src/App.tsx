@@ -42,6 +42,7 @@ import {
   type PerfDebugOverrides,
 } from './lib/perfDebug';
 import { computeWalkGuidance } from './lib/gpx';
+import type { WalkFollowMode } from './lib/walkCameraController';
 import { setWalkActiveForPwa } from './lib/pwaUpdate';
 import {
   WalkMap,
@@ -346,6 +347,8 @@ export function App() {
   const [userGpsPos, setUserGpsPos] = useState<LatLon | null>(null);
   const [userHeadingDeg, setUserHeadingDeg] = useState<number | null>(null);
   const [followGps, setFollowGps] = useState(true);
+  const [walkFollowMode, setWalkFollowMode] = useState<WalkFollowMode>('chase');
+  const [liveWalkNow, setLiveWalkNow] = useState<Date | null>(null);
   const [walkGpsStatus, setWalkGpsStatus] = useState('Recherche GPS…');
   const [walkMetrics, setWalkMetrics] = useState('');
   const [walkNextCue, setWalkNextCue] = useState<string | null>(null);
@@ -413,11 +416,11 @@ export function App() {
   const sun = useMemo(
     () =>
       getSunPositionClient(
-        getInstantInTimeZone(selectedDate, minutesOfDay, activeTimeZone),
+        liveWalkNow ?? getInstantInTimeZone(selectedDate, minutesOfDay, activeTimeZone),
         start.lat,
         start.lon
       ),
-    [selectedDate, minutesOfDay, activeTimeZone, start.lat, start.lon]
+    [liveWalkNow, selectedDate, minutesOfDay, activeTimeZone, start.lat, start.lon]
   );
 
   const activeDay = useMemo(
@@ -465,6 +468,16 @@ export function App() {
     const now = getNowInTimeZone(activeTimeZone);
     return selectedDate === now.dateStr && Math.abs(minutesOfDay - now.minutes) <= 15;
   }, [activeTimeZone, selectedDate, minutesOfDay]);
+
+  useEffect(() => {
+    if (!walkingLoop || !isNowActive) {
+      setLiveWalkNow(null);
+      return;
+    }
+    setLiveWalkNow(new Date());
+    const id = window.setInterval(() => setLiveWalkNow(new Date()), 60_000);
+    return () => window.clearInterval(id);
+  }, [walkingLoop, isNowActive]);
 
   const selectDay = useCallback(
     (idx: number) => {
@@ -1663,6 +1676,7 @@ export function App() {
       setSelectedLoopId(loop.id);
       setWalkingLoop(loop);
       setFollowGps(true);
+      setWalkFollowMode(qualityTier === '2d' ? 'north-up' : 'chase');
 
       // Request iOS Safari compass permission inside the user gesture when available
       const DeviceOri = window.DeviceOrientationEvent as
@@ -1690,7 +1704,7 @@ export function App() {
 
       startGpsWatch(loop, sessionId);
     },
-    [userGpsPos, acquireWakeLock, startGpsWatch]
+    [userGpsPos, qualityTier, acquireWakeLock, startGpsWatch]
   );
 
   const handleUseCurrentLocation = useCallback(
@@ -1851,8 +1865,13 @@ export function App() {
   }, []);
 
   const handleRecenter = useCallback(() => {
+    if (previewingLoopId) {
+      stopPreview();
+      setFitTrigger((v) => v + 1);
+      return;
+    }
     mapRef.current?.fitActiveRoute();
-  }, []);
+  }, [previewingLoopId, stopPreview]);
 
   const handleExitPointToPoint = useCallback(() => {
     reverseDestAbortRef.current?.abort();
@@ -2049,6 +2068,7 @@ export function App() {
           userGpsPos={userGpsPos}
           userHeadingDeg={userHeadingDeg}
           followGps={followGps}
+          walkFollowMode={walkFollowMode}
           onSelectLoop={handleUserSelectLoop}
           onPickMapPoint={(pt) => setPickedPoint(pt)}
           onLongPress={handleMapLongPress}
@@ -2308,9 +2328,13 @@ export function App() {
             nextCueText={walkNextCue}
             sunnySideLabel={walkSunnySideLabel}
             followGps={followGps}
+            followMode={walkFollowMode}
             onFollow={() => {
-              setFollowGps(true);
-              if (userGpsPos) mapRef.current?.flyToPoint(userGpsPos.lat, userGpsPos.lon, 17);
+              if (!followGps) {
+                setFollowGps(true);
+              } else {
+                setWalkFollowMode((m) => (m === 'chase' ? 'north-up' : 'chase'));
+              }
             }}
             onStop={() => stopWalkMode(true)}
           />

@@ -366,6 +366,110 @@ export function sampleSmoothedRouteAt(
   return { lon: p0.lon, lat: p0.lat, bearingDeg, green: p0.green };
 }
 
+const HORIZON_OFFSETS = [25, 60, 100, 145];
+const HORIZON_WEIGHTS = [0.35, 0.3, 0.22, 0.13];
+
+/**
+ * Vector-weighted forward compass bearing averaging 25–145 m ahead along a smoothed route
+ * so chase cameras turn smoothly before tight corners.
+ */
+export function computeHorizonBearing(
+  smoothed: SmoothedRouteResult,
+  distM: number,
+  fallbackBearingDeg = 0
+): number {
+  let sx = 0;
+  let sy = 0;
+  for (let i = 0; i < HORIZON_OFFSETS.length; i++) {
+    const s = sampleSmoothedRouteAt(smoothed, distM + HORIZON_OFFSETS[i], 45);
+    if (!s) continue;
+    const rad = (s.bearingDeg * Math.PI) / 180;
+    sx += Math.sin(rad) * HORIZON_WEIGHTS[i];
+    sy += Math.cos(rad) * HORIZON_WEIGHTS[i];
+  }
+  if (sx === 0 && sy === 0) return fallbackBearingDeg;
+  return ((Math.atan2(sx, sy) * 180) / Math.PI + 360) % 360;
+}
+
+export interface SmoothedRouteProjection {
+  distM: number;
+  offTrackM: number;
+  green: number;
+  tangentBearingDeg: number;
+  horizonBearingDeg: number;
+}
+
+/**
+ * Projects a lat/lon point onto the nearest segment of a smoothed route.
+ * When `hintDistM` is supplied, prefers a forward window (`[-60, +350]` m) if within 45 m
+ * so closed loops and out-and-back stems stay locked to the walker's current pass.
+ */
+export function projectPointOntoSmoothedRoute(
+  smoothed: SmoothedRouteResult,
+  lat: number,
+  lon: number,
+  hintDistM?: number
+): SmoothedRouteProjection | null {
+  const { points, totalLengthM, isClosed } = smoothed;
+  if (points.length < 2 || totalLengthM <= 0) return null;
+
+  const cosLat = Math.max(0.05, Math.cos((lat * Math.PI) / 180));
+  const mPerLon = 111_320 * cosLat;
+  const mPerLat = 111_320;
+
+  let bestGlobal = { distM: 0, offTrackM: Infinity, green: 0 };
+  let bestWindow = { distM: 0, offTrackM: Infinity, green: 0, score: Infinity };
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const ax = (a.lon - lon) * mPerLon;
+    const ay = (a.lat - lat) * mPerLat;
+    const bx = (b.lon - lon) * mPerLon;
+    const by = (b.lat - lat) * mPerLat;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    const t = lenSq > 1e-8 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lenSq)) : 0;
+    const px = ax + dx * t;
+    const py = ay + dy * t;
+    const offTrackM = Math.hypot(px, py);
+    const segDistM = a.distM + (b.distM - a.distM) * t;
+    const green = a.green + (b.green - a.green) * t;
+
+    if (offTrackM < bestGlobal.offTrackM) {
+      bestGlobal = { distM: segDistM, offTrackM, green };
+    }
+
+    if (hintDistM !== undefined && Number.isFinite(hintDistM)) {
+      let delta = segDistM - hintDistM;
+      if (isClosed) {
+        if (delta < -totalLengthM / 2) delta += totalLengthM;
+        else if (delta > totalLengthM / 2) delta -= totalLengthM;
+      }
+      if (delta >= -60 && delta <= 350) {
+        // Tie-break near-overlapping outgoing/return stems toward the walker's current pass
+        const score = offTrackM + 0.02 * Math.abs(delta);
+        if (score < bestWindow.score) {
+          bestWindow = { distM: segDistM, offTrackM, green, score };
+        }
+      }
+    }
+  }
+
+  const best = bestWindow.offTrackM <= 45 ? bestWindow : bestGlobal;
+  const tangentBearingDeg = sampleSmoothedRouteAt(smoothed, best.distM, 14)?.bearingDeg ?? 0;
+  const horizonBearingDeg = computeHorizonBearing(smoothed, best.distM, tangentBearingDeg);
+
+  return {
+    distM: best.distM,
+    offTrackM: best.offTrackM,
+    green: best.green,
+    tangentBearingDeg,
+    horizonBearingDeg,
+  };
+}
+
 /**
  * Computes subtle route direction chevrons: 1 departure chevron placed past any shared start stem,
  * plus 1 smaller midpoint chevron on longer routes (>= 1.5 km).
