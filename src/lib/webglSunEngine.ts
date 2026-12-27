@@ -29,6 +29,7 @@ import {
   createSunMaterials,
   DAY_GROUND_COLOR,
   DAY_SKY_COLOR,
+  SUNNY_SHADOW_OPACITY,
   type SunEnvironmentParams,
 } from './sunEngine/materials';
 import { WalkerCursor3D, type WalkerCursorState } from './sunEngine/walkerCursor';
@@ -304,7 +305,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       qualityPreset.enable3D;
     sharedUniforms.uPreviewLiveSun.value = liveShadowsOn ? 1.0 : 0.0;
     routeXray.setPreviewShadowActive(liveShadowsOn);
-    const shadowScale = Math.min(1, materials.shadowPlaneMaterial.opacity / 0.42);
+    const shadowScale = Math.min(1, materials.shadowPlaneMaterial.opacity / SUNNY_SHADOW_OPACITY);
     const sunActive = sharedUniforms.uSunActive.value > 0.05;
     walkerCursor.update(
       mapRef,
@@ -987,7 +988,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
         hasBuildings &&
         perfOverrides.enableShadows &&
         qualityPreset.enable3D;
-      const shadowScale = Math.min(1, materials.shadowPlaneMaterial.opacity / 0.42);
+      const shadowScale = Math.min(1, materials.shadowPlaneMaterial.opacity / SUNNY_SHADOW_OPACITY);
       const sunActive = sharedUniforms.uSunActive.value > 0.05;
       walkerCursor.update(
         mapRef,

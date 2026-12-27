@@ -28,8 +28,9 @@ const NIGHT_GROUND_COLOR = new THREE.Color(0x32435c);
 const SKY_SHADOW_TINT_DAY = new THREE.Color(0x6f9ad1);
 const SKY_SHADOW_TINT_GOLDEN = new THREE.Color(0x7c93c4);
 
-const MIDDAY_SHADOW_COLOR = new THREE.Color(0x1d2c48);
-const GOLDEN_SHADOW_COLOR = new THREE.Color(0x243b63);
+const MIDDAY_SHADOW_COLOR = new THREE.Color(0x243857);
+const GOLDEN_SHADOW_COLOR = new THREE.Color(0x2a4066);
+export const SUNNY_SHADOW_OPACITY = 0.30;
 
 const VEIL_NIGHT_COLOR = new THREE.Color(0x0f172a);
 const VEIL_OVERCAST_COLOR = new THREE.Color(0x334155);
@@ -415,8 +416,8 @@ export function createSunMaterials(sharedUniforms: SharedSunUniforms): SunMateri
   });
 
   const shadowPlaneMaterial = new THREE.ShadowMaterial({
-    color: 0x1a2842,
-    opacity: 0.42,
+    color: 0x243857,
+    opacity: SUNNY_SHADOW_OPACITY,
     transparent: true,
     depthWrite: false,
     polygonOffset: true,
@@ -838,7 +839,7 @@ export function applyAtmosphereEnvironment(
   } else if (skyCondition === 'partly-cloudy') {
     nextCastShadow = sunVisibility > 0.05;
     sunIntensity = (0.95 + 1.55 * sf) * sunVisibility;
-    shadowOpacity = (0.16 + 0.24 * sf) * sunVisibility;
+    shadowOpacity = (0.12 + 0.17 * sf) * sunVisibility;
 
     tmpSkyColor
       .copy(CLOUDY_SKY_COLOR)
@@ -856,7 +857,7 @@ export function applyAtmosphereEnvironment(
   } else {
     nextCastShadow = sunVisibility > 0.05;
     sunIntensity = 2.75 * sunVisibility;
-    shadowOpacity = 0.42 * sunVisibility;
+    shadowOpacity = SUNNY_SHADOW_OPACITY * sunVisibility;
 
     tmpSkyColor
       .copy(DAY_SKY_COLOR)
@@ -886,8 +887,8 @@ export function applyAtmosphereEnvironment(
     .copy(MIDDAY_SHADOW_COLOR)
     .lerp(GOLDEN_SHADOW_COLOR, goldenMix);
   materials.shadowPlaneMaterial.opacity = shadowOpacity;
-  materials.routeCasingShadowMat.opacity = 0.3 * Math.min(1, shadowOpacity / 0.42);
-  materials.routeCoreShadowMat.opacity = 0.94 * Math.min(1, shadowOpacity / 0.24);
+  materials.routeCasingShadowMat.opacity = 0.3 * Math.min(1, shadowOpacity / SUNNY_SHADOW_OPACITY);
+  materials.routeCoreShadowMat.opacity = 0.94 * Math.min(1, shadowOpacity / 0.2);
   materials.veilMaterial.color.copy(tmpVeilColor);
   materials.veilMaterial.opacity = veilOpacity * sharedUniforms.uZoomFade.value;
 

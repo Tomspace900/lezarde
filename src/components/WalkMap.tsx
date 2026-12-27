@@ -755,10 +755,10 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
             paint: {
               'hillshade-illumination-anchor': 'map',
               'hillshade-illumination-direction': ((initEnv.sun.azimuthDeg % 360) + 360) % 360,
-              'hillshade-exaggeration': initEnv.skyCondition === 'night' ? 0.16 : 0.45,
-              'hillshade-shadow-color': '#354A66',
+              'hillshade-exaggeration': initEnv.skyCondition === 'night' ? 0.12 : 0.22,
+              'hillshade-shadow-color': '#536780',
               'hillshade-highlight-color': '#FFF9EE',
-              'hillshade-accent-color': '#64748B',
+              'hillshade-accent-color': '#7A8CA3',
             },
           },
           waterLayerId ?? firstRoadOrLabelId
@@ -816,34 +816,71 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
               : 0.55
           );
         } else if (layer.id === 'highway_minor' && layer.type === 'line') {
-          // Sunlit warm alabaster street fills for crisp Midi Doré solar shadow contrast
-          map.setPaintProperty(layer.id, 'line-color', '#FCF9F3');
+          // Crisp white street fills so streets stay clearly legible under 3D solar shadows
+          map.setPaintProperty(layer.id, 'line-color', '#FFFFFF');
+          map.setPaintProperty(layer.id, 'line-opacity', 1);
+          map.setPaintProperty(layer.id, 'line-width', [
+            'interpolate',
+            ['exponential', 1.55],
+            ['zoom'],
+            13,
+            2.2,
+            16,
+            5.2,
+            20,
+            22,
+          ]);
         } else if (layer.id === 'highway_path' && layer.type === 'line') {
-          map.setPaintProperty(layer.id, 'line-color', '#E5DCCD');
+          // Distinct warm sandstone footpath dashes so pedestrian trails stay readable in parks and shade
+          map.setPaintProperty(layer.id, 'line-color', '#A5957E');
+          map.setPaintProperty(layer.id, 'line-opacity', 0.95);
+          map.setPaintProperty(layer.id, 'line-width', [
+            'interpolate',
+            ['exponential', 1.2],
+            ['zoom'],
+            13,
+            1.3,
+            16,
+            2.4,
+            20,
+            8.5,
+          ]);
+          map.setPaintProperty(layer.id, 'line-dasharray', [2.4, 1.4]);
         } else if (layer.id === 'highway_major_inner' && layer.type === 'line') {
-          map.setPaintProperty(layer.id, 'line-color', '#FFFDF8');
+          map.setPaintProperty(layer.id, 'line-color', '#FFFFFF');
         } else if (layer.id === 'highway_major_casing' && layer.type === 'line') {
-          map.setPaintProperty(layer.id, 'line-color', '#DDD2C0');
+          map.setPaintProperty(layer.id, 'line-color', '#BCAE98');
         } else if (layer.id === 'highway_major_subtle' && layer.type === 'line') {
-          map.setPaintProperty(layer.id, 'line-color', 'rgba(221, 210, 192, 0.72)');
+          map.setPaintProperty(layer.id, 'line-color', 'rgba(188, 174, 152, 0.82)');
         } else if (
           (layer.id === 'highway_motorway_inner' ||
             layer.id === 'highway_motorway_bridge_inner') &&
           layer.type === 'line'
         ) {
-          map.setPaintProperty(layer.id, 'line-color', '#FBF6EC');
+          map.setPaintProperty(layer.id, 'line-color', '#FFFDF8');
         } else if (
           (layer.id === 'highway_motorway_casing' ||
             layer.id === 'highway_motorway_bridge_casing') &&
           layer.type === 'line'
         ) {
-          map.setPaintProperty(layer.id, 'line-color', '#D5C8B4');
+          map.setPaintProperty(layer.id, 'line-color', '#B8A992');
         } else if (layer.id === 'highway_motorway_subtle' && layer.type === 'line') {
-          map.setPaintProperty(layer.id, 'line-color', '#E3D7C4');
+          map.setPaintProperty(layer.id, 'line-color', '#D2C4AE');
         } else if (layer.id === 'tunnel_motorway_inner' && layer.type === 'line') {
           map.setPaintProperty(layer.id, 'line-color', '#F2EAE0');
         } else if (layer.id === 'tunnel_motorway_casing' && layer.type === 'line') {
-          map.setPaintProperty(layer.id, 'line-color', '#D9CEBC');
+          map.setPaintProperty(layer.id, 'line-color', '#C5B8A4');
+        } else if (
+          (layer.id === 'highway-name-minor' || layer.id === 'highway-name-major') &&
+          layer.type === 'symbol'
+        ) {
+          map.setPaintProperty(layer.id, 'text-color', '#3A3229');
+          map.setPaintProperty(layer.id, 'text-halo-color', 'rgba(255, 253, 248, 0.94)');
+          map.setPaintProperty(layer.id, 'text-halo-width', 1.6);
+        } else if (layer.id === 'highway-name-path' && layer.type === 'symbol') {
+          map.setPaintProperty(layer.id, 'text-color', '#594E42');
+          map.setPaintProperty(layer.id, 'text-halo-color', 'rgba(255, 253, 248, 0.94)');
+          map.setPaintProperty(layer.id, 'text-halo-width', 1.4);
         } else if (layer.id === 'park' && layer.type === 'fill') {
           // Warm botanical sage harmonized with limestone #FAF6EE & lifted 3D tree crowns
           map.setPaintProperty(layer.id, 'fill-color', '#DDE8D5');
@@ -891,6 +928,63 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
           },
           afterWaterId
         );
+      }
+
+      // Add subtle warm-stone street & footpath casings so roads and trails stay crisp under shadows
+      if (map.getSource('openmaptiles')) {
+        const minorLayer = styleLayers.find(
+          (l): l is maplibregl.LineLayerSpecification => l.id === 'highway_minor' && l.type === 'line'
+        );
+        if (minorLayer && !map.getLayer('lezarde-highway-minor-casing')) {
+          map.addLayer(
+            {
+              id: 'lezarde-highway-minor-casing',
+              type: 'line',
+              source: 'openmaptiles',
+              'source-layer': minorLayer['source-layer'] ?? 'transportation',
+              ...(minorLayer.filter ? { filter: minorLayer.filter } : {}),
+              layout: { 'line-join': 'round', 'line-cap': 'round' },
+              paint: {
+                'line-color': '#C5B8A3',
+                'line-opacity': ['interpolate', ['linear'], ['zoom'], 12.5, 0, 13.5, 0.9],
+                'line-width': [
+                  'interpolate',
+                  ['exponential', 1.55],
+                  ['zoom'],
+                  13,
+                  3.6,
+                  16,
+                  7.0,
+                  20,
+                  25,
+                ],
+              },
+            },
+            'highway_minor'
+          );
+        }
+
+        const pathLayer = styleLayers.find(
+          (l): l is maplibregl.LineLayerSpecification => l.id === 'highway_path' && l.type === 'line'
+        );
+        if (pathLayer && !map.getLayer('lezarde-highway-path-casing')) {
+          map.addLayer(
+            {
+              id: 'lezarde-highway-path-casing',
+              type: 'line',
+              source: 'openmaptiles',
+              'source-layer': pathLayer['source-layer'] ?? 'transportation',
+              ...(pathLayer.filter ? { filter: pathLayer.filter } : {}),
+              layout: { 'line-join': 'round', 'line-cap': 'round' },
+              paint: {
+                'line-color': '#FAF6EE',
+                'line-opacity': ['interpolate', ['linear'], ['zoom'], 13, 0, 14, 0.85],
+                'line-width': ['interpolate', ['exponential', 1.2], ['zoom'], 13, 2.3, 16, 4.0, 20, 11],
+              },
+            },
+            'highway_path'
+          );
+        }
       }
 
       // Add soft grass/garden tint from OpenFreeMap landcover so urban squares & lawns read as green
@@ -1206,10 +1300,15 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     const layer = createWebGLSunLayer();
     sunLayerRef.current = layer;
 
-    // Mount 3D WebGL layer ABOVE native terrain-draped active-route-line so 3D buildings naturally
-    // occlude the vivid street route, while Three.js draws a GreaterDepth terrain-draped X-Ray pass
-    // strictly on pixels occluded behind 3D buildings (0 double-trace on open streets!).
-    map.addLayer(layer);
+    // Mount 3D WebGL layer ABOVE native terrain-draped active-route-line and BELOW symbol labels
+    // so 3D buildings naturally occlude the street route while street & place names stay crisp
+    // and un-darkened above shadows and roofs.
+    const firstSymbolLayerId = (map.getStyle()?.layers ?? []).find((l) => l.type === 'symbol')?.id;
+    if (firstSymbolLayerId && map.getLayer(firstSymbolLayerId)) {
+      map.addLayer(layer, firstSymbolLayerId);
+    } else {
+      map.addLayer(layer);
+    }
 
     layer.setQualityTier(qualityTierRef.current);
     layer.setPerfDebugOverrides(perfDebugRef.current);
@@ -1367,7 +1466,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         const golden = 1 - smoothstep(2.0, 17.5, sun.altitudeDeg);
         const isNight = resolvedSkyCondition === 'night' || sun.altitudeDeg <= -0.5;
         const isFlatSky = resolvedSkyCondition === 'overcast' || resolvedSkyCondition === 'rain';
-        const exag = Math.round((isNight ? 0.16 : isFlatSky ? 0.24 : 0.42 + golden * 0.16) * 20) / 20;
+        const exag = Math.round((isNight ? 0.12 : isFlatSky ? 0.14 : 0.20 + golden * 0.08) * 20) / 20;
         const hiColor = isNight ? '#334155' : golden > 0.45 ? '#FFE5BC' : '#FFF9EE';
         const hillshadeKey = `${azQuant}|${exag}|${hiColor}`;
 
