@@ -25,7 +25,7 @@ import {
  * and clean circular neighborhood assembly.
  */
 export const BUILDING_TILE_ZOOM = 15;
-const BUILDINGS_TILE_VERSION = 'bldg-v4';
+const BUILDINGS_TILE_VERSION = 'bldg-v5';
 const TTL_FULL_SECONDS = 7 * 24 * 3600; // 7 days when LoD1 + S3DB succeeded
 const TTL_PARTIAL_SECONDS = 600; // 10 min when S3DB enrichment timed out so retries recover quickly
 
@@ -396,7 +396,7 @@ function queryGrid(
 // -----------------------------------------------------------------------------
 // Source 1: IGN BD TOPO WFS (France, z=15, COUNT=5000 + parallel full pagination)
 // -----------------------------------------------------------------------------
-interface IgnBuildingProps {
+export interface IgnBuildingProps {
   cleabs?: string;
   hauteur?: number | null;
   nombre_d_etages?: number | null;
@@ -409,6 +409,88 @@ interface IgnBuildingProps {
   nature?: string | null;
   usage_1?: string | null;
   construction_legere?: boolean | string | null;
+}
+
+const MAX_PLAUSIBLE_IGN_HEIGHT_M = 350;
+const MAX_PLAUSIBLE_IGN_FLOORS = 100;
+const MAX_PLAUSIBLE_IGN_ROOF_RISE_M = 25;
+const MAX_PLAUSIBLE_GLOBAL_HEIGHT_M = 600;
+
+/**
+ * Converts a nullable JSON property to a finite number without JavaScript's
+ * `Number(null) === 0` / `Number("") === 0` coercion trap.
+ */
+function toFiniteNumber(val: unknown): number {
+  if (val === null || val === undefined || val === '') return NaN;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+/**
+ * Resolves eave height and roof rise from IGN BD TOPO v3 attributes, guarding against
+ * null altitudes (which previously coerced to 0 m ASL and turned flat-roofed buildings
+ * in elevated cities into ~150-400 m skyscrapers) and unclamped roof-altitude outliers.
+ */
+export function resolveIgnBuildingHeights(props: IgnBuildingProps): {
+  eaveH: number;
+  measuredRise: number;
+  hasAltMaxToit: boolean;
+} {
+  const isLight =
+    props.construction_legere === true || String(props.construction_legere) === 'true';
+
+  const rawH = toFiniteNumber(props.hauteur);
+  const floors = toFiniteNumber(props.nombre_d_etages);
+  const altMinSol = toFiniteNumber(props.altitude_minimale_sol);
+  const altMinToit = toFiniteNumber(props.altitude_minimale_toit);
+  const altMaxToit = toFiniteNumber(props.altitude_maximale_toit);
+
+  const hasValidH = Number.isFinite(rawH) && rawH > 0 && rawH <= MAX_PLAUSIBLE_IGN_HEIGHT_M;
+  const hasValidFloors =
+    Number.isFinite(floors) && floors > 0 && floors <= MAX_PLAUSIBLE_IGN_FLOORS;
+  const hasAltSol = Number.isFinite(altMinSol) && altMinSol > -50 && altMinSol < 4500;
+  const hasAltMinToit = Number.isFinite(altMinToit) && altMinToit > -50 && altMinToit < 4500;
+  const hasAltMaxToit = Number.isFinite(altMaxToit) && altMaxToit > -50 && altMaxToit < 4500;
+
+  let eaveH = hasValidH ? rawH : NaN;
+  if (!Number.isFinite(eaveH) && hasAltMinToit && hasAltSol) {
+    const diff = altMinToit - altMinSol;
+    if (diff >= 2.0 && diff <= MAX_PLAUSIBLE_IGN_HEIGHT_M) {
+      eaveH = diff;
+    }
+  }
+  if (!Number.isFinite(eaveH) && hasValidFloors) {
+    eaveH = floors * 3.1;
+  }
+  if (!Number.isFinite(eaveH) && hasAltMaxToit && hasAltSol) {
+    const diff = altMaxToit - altMinSol;
+    if (diff >= 2.5 && diff <= MAX_PLAUSIBLE_IGN_HEIGHT_M) {
+      eaveH = Math.max(2.5, diff * 0.85);
+    }
+  }
+  if (!Number.isFinite(eaveH)) {
+    eaveH = isLight ? 3.0 : 7.5;
+  }
+
+  if (hasAltMaxToit && hasAltSol && hasValidFloors && floors >= 2 && eaveH < floors * 2.2) {
+    const altTotal = altMaxToit - altMinSol;
+    if (altTotal > eaveH + 3.0 && altTotal < 180) {
+      eaveH = Math.max(eaveH, Math.min(floors * 3.1, altTotal * 0.86));
+    }
+  }
+
+  let measuredRise = 0;
+  if (hasAltMaxToit && hasAltMinToit && altMaxToit > altMinToit + 0.3) {
+    const diff = altMaxToit - altMinToit;
+    if (diff <= MAX_PLAUSIBLE_IGN_ROOF_RISE_M) {
+      measuredRise = diff;
+    }
+  } else if (hasAltMaxToit && hasAltSol && altMaxToit - altMinSol > eaveH + 0.6) {
+    const diff = altMaxToit - altMinSol - eaveH;
+    if (diff <= 14) measuredRise = diff;
+  }
+
+  return { eaveH, measuredRise, hasAltMaxToit };
 }
 
 interface IgnWfsResponse {
@@ -537,50 +619,7 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
         const wallCol = parseIgnWallColor(props.materiaux_des_murs);
         const rawRoofCode = String(props.materiaux_de_la_toiture ?? '').trim();
 
-        const rawH = Number(props.hauteur);
-        const floors = Number(props.nombre_d_etages);
-        const altMinSol = Number(props.altitude_minimale_sol);
-        const altMinToit = Number(props.altitude_minimale_toit);
-        const altMaxToit = Number(props.altitude_maximale_toit);
-
-        const hasAltSol = Number.isFinite(altMinSol) && altMinSol > -50 && altMinSol < 4500;
-        const hasAltMinToit = Number.isFinite(altMinToit) && altMinToit > -50 && altMinToit < 4500;
-        const hasAltMaxToit = Number.isFinite(altMaxToit) && altMaxToit > -50 && altMaxToit < 4500;
-
-        let eaveH = Number.isFinite(rawH) && rawH > 0 ? rawH : NaN;
-        if (!Number.isFinite(eaveH) && hasAltMinToit && hasAltSol && altMinToit - altMinSol >= 2.0) {
-          eaveH = altMinToit - altMinSol;
-        }
-        if (!Number.isFinite(eaveH) && Number.isFinite(floors) && floors > 0) {
-          eaveH = floors * 3.1;
-        }
-        if (!Number.isFinite(eaveH) && hasAltMaxToit && hasAltSol && altMaxToit - altMinSol >= 2.5) {
-          eaveH = Math.max(2.5, (altMaxToit - altMinSol) * 0.85);
-        }
-        if (!Number.isFinite(eaveH)) {
-          eaveH = isLight ? 3.0 : 7.5;
-        }
-
-        if (
-          hasAltMaxToit &&
-          hasAltSol &&
-          Number.isFinite(floors) &&
-          floors >= 2 &&
-          eaveH < floors * 2.2
-        ) {
-          const altTotal = altMaxToit - altMinSol;
-          if (altTotal > eaveH + 3.0 && altTotal < 180) {
-            eaveH = Math.max(eaveH, Math.min(floors * 3.1, altTotal * 0.86));
-          }
-        }
-
-        let measuredRise = 0;
-        if (hasAltMaxToit && hasAltMinToit && altMaxToit > altMinToit + 0.3) {
-          measuredRise = altMaxToit - altMinToit;
-        } else if (hasAltMaxToit && hasAltSol && altMaxToit - altMinSol > eaveH + 0.6) {
-          const diff = altMaxToit - altMinSol - eaveH;
-          if (diff <= 14) measuredRise = diff;
-        }
+        const { eaveH, measuredRise, hasAltMaxToit } = resolveIgnBuildingHeights(props);
 
         if (eaveH + measuredRise < 2.5) continue;
 
@@ -687,7 +726,8 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
             }
           }
 
-          const totalH = Math.max(2.5, eaveH + (roofShape > 0 ? roofH : measuredRise * 0.35));
+          const clampedRise = Math.min(measuredRise, maxPlausibleRise);
+          const totalH = Math.max(2.5, eaveH + (roofShape > 0 ? roofH : clampedRise * 0.35));
           const simplified = simplifyClosedGeoRing(flat, cLat, 0.35);
           const entry: CachedGeoBuilding = {
             h: Math.round(totalH * 10) / 10,
@@ -853,12 +893,13 @@ async function fetchOpenFreeMapParentZ14(z14x: number, z14y: number): Promise<Ca
       const props = feat.properties;
       if (props.hide_3d === true || props.hide_3d === 1) continue;
 
-      let h = Number(props.render_height);
-      if (!Number.isFinite(h) || h <= 0) h = 8.0;
+      let h = toFiniteNumber(props.render_height);
+      if (!Number.isFinite(h) || h <= 0 || h > MAX_PLAUSIBLE_GLOBAL_HEIGHT_M) h = 8.0;
       if (h < 2.2) continue;
 
-      const mhRaw = Number(props.render_min_height);
-      const mh = Number.isFinite(mhRaw) && mhRaw > 0.1 ? Math.round(mhRaw * 10) / 10 : 0;
+      const mhRaw = toFiniteNumber(props.render_min_height);
+      const mh =
+        Number.isFinite(mhRaw) && mhRaw > 0.1 && mhRaw < h ? Math.round(mhRaw * 10) / 10 : 0;
       const wc = typeof props.colour === 'string' ? parseColorHex(props.colour) : 0;
 
       const geom = feat.loadGeometry();
@@ -1116,19 +1157,23 @@ function enrichTileWithOsmS3dbPayload(
     if (stats.area < 1.5) continue;
 
     let h = parseMeters(tags.height);
+    if (Number.isFinite(h) && h > MAX_PLAUSIBLE_GLOBAL_HEIGHT_M) h = NaN;
     const levels = parseFloat(tags['building:levels'] ?? '');
+    const validLevels = Number.isFinite(levels) && levels > 0 && levels <= 150 ? levels : NaN;
     const roofLevels = parseFloat(tags['roof:levels'] ?? '');
+    const validRoofLevels =
+      Number.isFinite(roofLevels) && roofLevels > 0 && roofLevels <= 10 ? roofLevels : NaN;
     let minH = parseMeters(tags.min_height);
-    if (!Number.isFinite(minH) || minH < 0) {
+    if (!Number.isFinite(minH) || minH < 0 || minH > MAX_PLAUSIBLE_GLOBAL_HEIGHT_M) {
       const minLevels = parseFloat(tags['building:min_level'] ?? '');
-      minH = Number.isFinite(minLevels) && minLevels > 0 ? minLevels * 3.1 : 0;
+      minH = Number.isFinite(minLevels) && minLevels > 0 && minLevels <= 150 ? minLevels * 3.1 : 0;
     }
 
     const roofShape = parseRoofShape(tags);
     let roofH = parseMeters(tags['roof:height']);
-    if (!Number.isFinite(roofH) || roofH < 0) {
-      if (Number.isFinite(roofLevels) && roofLevels > 0) {
-        roofH = roofLevels * 2.6;
+    if (!Number.isFinite(roofH) || roofH < 0 || roofH > 60) {
+      if (Number.isFinite(validRoofLevels)) {
+        roofH = validRoofLevels * 2.6;
       } else if (roofShape > 0) {
         const span = Math.min(stats.bbox[2] - stats.bbox[0], stats.bbox[3] - stats.bbox[1]);
         if (roofShape === 1) roofH = Math.min(span * 0.75, 10);
@@ -1141,8 +1186,8 @@ function enrichTileWithOsmS3dbPayload(
 
     const hasExplicitHeight = Number.isFinite(h) && h > 0;
     if (!hasExplicitHeight) {
-      if (Number.isFinite(levels) && levels > 0) {
-        h = levels * 3.1 + (roofH > 0 ? roofH : 0);
+      if (Number.isFinite(validLevels)) {
+        h = validLevels * 3.1 + (roofH > 0 ? roofH : 0);
       } else if (isPart) {
         continue;
       } else {
