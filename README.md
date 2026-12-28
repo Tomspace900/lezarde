@@ -31,6 +31,7 @@ npm run dev:web      # Vite sur :5173 (proxy /api -> :3456)
 - **Backend & Déploiement** : Vercel Serverless Functions (`api/*.ts`, Fluid Compute) + serveur local ESM (`server/index.ts`, `server/engine.ts`, `server/buildingTiles.ts`, `server/networkTiles.ts`, `server/tileCache.ts`, `server/geocode.ts`, `server/router.ts`, `server/shadows.ts`, `server/sun.ts`, `server/weather/`), cache multi-niveaux (RAM + Vercel Runtime Cache / disque local).
 - **Données mondiales (100 % gratuit, sans clé API)** :
   - **IGN BD TOPO WFS** (France) + **OpenFreeMap MVT** (Monde) + **OSM Simple 3D Buildings** : bâtiments 3D LoD1/LoD2 par tuiles `z=15` à la volée.
+  - **IGN LiDAR HD + BD ORTHO infrarouge** (France, WMS-R sans clé) : position, hauteur et couronne de chaque arbre, teinte réelle des toits. Ailleurs, ou si l'IGN ne répond pas : arbres OSM et zones boisées.
   - **OpenStreetMap (Overpass multi-miroirs + fallback OpenFreeMap MVT)** : réseau piéton par tuiles `z=14`, places, parcs et arrêts (cafés, restaurants, boulangeries, bars).
   - **BAN + Photon (Komoot)** : géocodage et reverse-géocodage mondial avec scoring unifié.
   - **Open-Meteo (`timezone=auto`)** : météo horaire, fuseau horaire local réel, rayonnement direct et détection des meilleurs créneaux solaires.

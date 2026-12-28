@@ -2,7 +2,9 @@ import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
 import type { CityBbox, DatasetMeta } from '../shared/types.js';
 import type { RawBuilding } from './shadows.js';
+import { facadeColor, mainMaterialDigit, sampleRoofColor } from './facades.js';
 import { fetchIgnWfsJson } from './ignClient.js';
+import { loadInfraredRaster, type InfraredRaster } from './ignRasters.js';
 import { getCombinedZ14OverpassEnrichment, type OverpassResponse } from './overpass.js';
 import { loadOrBuildCachedTile } from './tileCache.js';
 import {
@@ -25,7 +27,7 @@ import {
  * and clean circular neighborhood assembly.
  */
 export const BUILDING_TILE_ZOOM = 15;
-const BUILDINGS_TILE_VERSION = 'bldg-v5';
+const BUILDINGS_TILE_VERSION = 'bldg-v6';
 const TTL_FULL_SECONDS = 7 * 24 * 3600; // 7 days when LoD1 + S3DB succeeded
 const TTL_PARTIAL_SECONDS = 600; // 10 min when S3DB enrichment timed out so retries recover quickly
 
@@ -33,6 +35,8 @@ interface CachedGeoBuilding {
   h: number;
   /** Flat [lon_u6, lat_u6, ...] closed ring in integer microdegrees */
   r: number[];
+  /** Flat closed courtyard rings, same encoding as `r` */
+  holes?: number[][];
   mh?: number;
   rs?: number;
   rh?: number;
@@ -49,6 +53,9 @@ interface CachedBuildingTile {
   s3db: boolean;
   buildings: CachedGeoBuilding[];
 }
+
+/** Smaller openings are light wells: invisible at map scale and never walkable */
+const MIN_COURTYARD_M2 = 14;
 
 // Compact numeric enums shared with client WebGL engine
 const ROOF_SHAPE_MAP: Record<string, number> = {
@@ -258,8 +265,10 @@ function simplifyClosedGeoRing(flat: number[], refLat: number, epsMeters = 0.35)
   return out;
 }
 
-interface LocalWorkingBuilding extends RawBuilding {
+interface LocalWorkingBuilding extends Omit<RawBuilding, 'holes'> {
   geoRing: number[];
+  /** Courtyards stay in microdegrees: tile enrichment only compares outer footprints */
+  holes?: number[][];
   area: number;
   cx: number;
   cy: number;
@@ -408,6 +417,7 @@ export interface IgnBuildingProps {
   materiaux_de_la_toiture?: string | null;
   nature?: string | null;
   usage_1?: string | null;
+  date_d_apparition?: string | null;
   construction_legere?: boolean | string | null;
 }
 
@@ -503,29 +513,90 @@ interface IgnWfsResponse {
   }[];
 }
 
-function parseIgnRoofMaterial(code: string | null | undefined): number {
-  if (!code) return 0;
-  const c = String(code).trim();
-  if (!c) return 0;
-  const first = c[0];
-  if (first === '1') return 2; // Tuiles -> terracotta
-  if (first === '2') return 1; // Ardoises -> slate
-  if (first === '3') return 3; // Zinc / alu -> metal/zinc
-  if (first === '4') return 4; // Béton / terrasse -> stone/concrete
-  return 0;
+function parseIgnRoofMaterial(code: string | null | undefined, eaveH: number): number {
+  // Tall buildings mixing tiles and zinc carry the zinc on the street side
+  if (eaveH >= 13 && String(code ?? '').includes('3')) return 3;
+  switch (mainMaterialDigit(code)) {
+    case '1':
+      return 2; // Tuiles -> terracotta
+    case '2':
+      return 1; // Ardoises -> slate
+    case '3':
+      return 3; // Zinc / alu
+    case '4':
+      return 4; // Béton / terrasse
+    default:
+      return 0;
+  }
 }
 
-function parseIgnWallColor(code: string | null | undefined): number {
-  if (!code) return 0;
-  const c = String(code).trim();
-  if (!c) return 0;
-  const first = c[0];
-  if (first === '1') return 0xefe5d4; // Pierre -> warm limestone
-  if (first === '2') return 0xdfd0b8; // Meulière -> ochre-stone
-  if (first === '3') return 0xdedad2; // Béton -> cool light grey-beige
-  if (first === '4') return 0xd6b29a; // Briques -> warm muted brick
-  if (first === '6') return 0xcbb89d; // Bois -> warm timber
-  return 0;
+/** Closed flat ring in integer microdegrees, without repeated points; `null` when degenerate */
+function toFlatU6Ring(points: Iterable<readonly [number, number]>): number[] | null {
+  const flat: number[] = [];
+  for (const [lon, lat] of points) {
+    if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+    const lonU6 = Math.round(lon * 1e6);
+    const latU6 = Math.round(lat * 1e6);
+    if (flat.length >= 2 && flat[flat.length - 2] === lonU6 && flat[flat.length - 1] === latU6) continue;
+    flat.push(lonU6, latU6);
+  }
+  if (flat.length < 6) return null;
+  if (flat[0] !== flat[flat.length - 2] || flat[1] !== flat[flat.length - 1]) flat.push(flat[0], flat[1]);
+  return flat.length >= 8 ? flat : null;
+}
+
+function flatRingAreaM2(flat: number[], refLat: number): number {
+  let area2 = 0;
+  for (let i = 0; i + 3 < flat.length; i += 2) {
+    area2 +=
+      (flat[i] - flat[0]) * (flat[i + 3] - flat[1]) - (flat[i + 2] - flat[0]) * (flat[i + 1] - flat[1]);
+  }
+  return Math.abs(area2) * 0.5e-12 * metersPerDegLonAt(refLat) * METERS_PER_DEG_LAT;
+}
+
+function toCourtyards(rings: Iterable<readonly [number, number]>[], refLat: number): number[][] {
+  const out: number[][] = [];
+  for (const ring of rings) {
+    const flat = toFlatU6Ring(ring);
+    if (flat && flatRingAreaM2(flat, refLat) >= MIN_COURTYARD_M2) {
+      out.push(simplifyClosedGeoRing(flat, refLat, 0.35));
+    }
+  }
+  return out;
+}
+
+/** Extra wait for roof imagery once buildings have arrived: past it, the tile ships and is refined later */
+const ROOF_IMAGERY_BUDGET_MS = 5_000;
+
+function withinBudget<T>(task: Promise<T>, budgetMs: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), budgetMs);
+    void task.then((value) => {
+      clearTimeout(timer);
+      resolve(value);
+    });
+  });
+}
+
+function hashId(id: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+function measuredRoofColor(infrared: InfraredRaster | null, z14Tile: TileCoord, flat: number[]): number {
+  if (!infrared) return 0;
+  const { west, east, north, south } = z14Tile.bbox;
+  const ring: [number, number][] = [];
+  // Mercator is linear in latitude to well under a pixel across a z=14 tile
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    ring.push([
+      ((flat[i] / 1e6 - west) / (east - west)) * infrared.size - 0.5,
+      ((north - flat[i + 1] / 1e6) / (north - south)) * infrared.size - 0.5,
+    ]);
+  }
+  return sampleRoofColor(infrared, ring);
 }
 
 async function fetchIgnWfsPage(
@@ -537,13 +608,15 @@ async function fetchIgnWfsPage(
     `https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature` +
     `&TYPENAMES=BDTOPO_V3:batiment&OUTPUTFORMAT=application/json` +
     `&COUNT=${count}&STARTINDEX=${startIndex}` +
-    `&PROPERTYNAME=cleabs,hauteur,nombre_d_etages,altitude_minimale_sol,altitude_minimale_toit,altitude_maximale_toit,materiaux_des_murs,materiaux_de_la_toiture,nature,usage_1,construction_legere,geometrie` +
+    `&PROPERTYNAME=cleabs,hauteur,nombre_d_etages,altitude_minimale_sol,altitude_minimale_toit,altitude_maximale_toit,materiaux_des_murs,materiaux_de_la_toiture,nature,usage_1,date_d_apparition,construction_legere,geometrie` +
     `&BBOX=${bboxStr},CRS:84`;
 
-  return await fetchIgnWfsJson<IgnWfsResponse>(url, { timeoutMs: 8_500, maxRetries: 1 });
+  return await fetchIgnWfsJson<IgnWfsResponse>(url, { timeoutMs: 5_000, maxRetries: 1 });
 }
 
 interface IgnParentZ14Buckets {
+  /** False when the infrared imagery failed: roofs then fall back to their declared material */
+  roofsMeasured: boolean;
   /** Keyed by z=15 tileKey (`15_x_y`) -> buildings owned by that child tile */
   byZ15: Record<string, CachedGeoBuilding[]>;
 }
@@ -594,6 +667,8 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
       }
     }
 
+    // Only now: heavy images downloaded alongside the buildings request make it time out
+    const infrared = await withinBudget(loadInfraredRaster(parentTile), ROOF_IMAGERY_BUDGET_MS);
     const seen = new Set<string>();
     const byZ15: Record<string, CachedGeoBuilding[]> = {};
     const z15MinX = parentTile.x << 1;
@@ -615,11 +690,18 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
           props.construction_legere === true || String(props.construction_legere) === 'true';
         const nature = String(props.nature ?? '').toLowerCase();
         const usage = String(props.usage_1 ?? '').toLowerCase();
-        const roofMat = parseIgnRoofMaterial(props.materiaux_de_la_toiture);
-        const wallCol = parseIgnWallColor(props.materiaux_des_murs);
-        const rawRoofCode = String(props.materiaux_de_la_toiture ?? '').trim();
+        const roofDigit = mainMaterialDigit(props.materiaux_de_la_toiture);
 
         const { eaveH, measuredRise, hasAltMaxToit } = resolveIgnBuildingHeights(props);
+        const roofMat = parseIgnRoofMaterial(props.materiaux_de_la_toiture, eaveH);
+        const wallCol = facadeColor({
+          wallMaterial: props.materiaux_des_murs,
+          builtOn: props.date_d_apparition,
+          usage,
+          eaveH,
+          isLight,
+          seed: hashId(String(id ?? '')),
+        });
 
         if (eaveH + measuredRise < 2.5) continue;
 
@@ -635,35 +717,18 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
         for (const poly of polys) {
           const outer = poly[0];
           if (!outer || outer.length < 4) continue;
-          const flat: number[] = [];
+          const flat = toFlatU6Ring(outer);
+          if (!flat) continue;
           let minLon = Infinity;
           let maxLon = -Infinity;
           let minLat = Infinity;
           let maxLat = -Infinity;
-          for (let k = 0; k < outer.length; k++) {
-            const lon = outer[k][0];
-            const lat = outer[k][1];
-            if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
-            const lonU6 = Math.round(lon * 1e6);
-            const latU6 = Math.round(lat * 1e6);
-            if (
-              flat.length >= 2 &&
-              flat[flat.length - 2] === lonU6 &&
-              flat[flat.length - 1] === latU6
-            ) {
-              continue;
-            }
-            flat.push(lonU6, latU6);
+          for (const [lon, lat] of outer) {
             if (lon < minLon) minLon = lon;
             if (lon > maxLon) maxLon = lon;
             if (lat < minLat) minLat = lat;
             if (lat > maxLat) maxLat = lat;
           }
-          if (flat.length < 6) continue;
-          if (flat[0] !== flat[flat.length - 2] || flat[1] !== flat[flat.length - 1]) {
-            flat.push(flat[0], flat[1]);
-          }
-          if (flat.length < 8) continue;
 
           const cLon = (minLon + maxLon) * 0.5;
           const cLat = (minLat + maxLat) * 0.5;
@@ -690,11 +755,9 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
           let roofShape = 0;
 
           const isFlatMaterial =
-            rawRoofCode.startsWith('4') || (usage.includes('industriel') && roofH < 1.3);
-          const isPitchedMaterial =
-            rawRoofCode.startsWith('1') ||
-            rawRoofCode.startsWith('2') ||
-            rawRoofCode.startsWith('3');
+            roofDigit === '4' || (usage.includes('industriel') && roofH < 1.3);
+          const isPitchedMaterial = roofDigit === '1' || roofDigit === '2' || roofDigit === '3';
+          const courtyards = toCourtyards(poly.slice(1), cLat);
 
           if (!isLight && !isFlatMaterial) {
             if (
@@ -726,6 +789,9 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
             }
           }
 
+          // Roof volumes are solid shapes: around a courtyard, a level roof at mid-rise is closer
+          if (courtyards.length > 0) roofShape = 0;
+
           const clampedRise = Math.min(measuredRise, maxPlausibleRise);
           const totalH = Math.max(2.5, eaveH + (roofShape > 0 ? roofH : clampedRise * 0.35));
           const simplified = simplifyClosedGeoRing(flat, cLat, 0.35);
@@ -733,6 +799,7 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
             h: Math.round(totalH * 10) / 10,
             r: simplified,
           };
+          if (courtyards.length > 0) entry.holes = courtyards;
           if (roofShape > 0 && roofH >= 0.8) {
             entry.rs = roofShape;
             entry.rh = Math.round(roofH * 10) / 10;
@@ -742,11 +809,9 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
           } else if (isLight) {
             entry.rm = 3;
           }
-          if (wallCol > 0) {
-            entry.wc = wallCol;
-          } else if (isLight) {
-            entry.wc = 0xd6d1c8;
-          }
+          const roofCol = measuredRoofColor(infrared, parentTile, flat);
+          if (roofCol > 0) entry.rc = roofCol;
+          entry.wc = wallCol;
 
           const childKey = `${BUILDING_TILE_ZOOM}_${owner.x}_${owner.y}`;
           let arr = byZ15[childKey];
@@ -759,7 +824,7 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
       }
     }
 
-    return { byZ15 };
+    return { roofsMeasured: infrared !== null, byZ15 };
   })();
 
   ignParentMemo.set(memoKey, task);
@@ -775,19 +840,27 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
   }
 }
 
-async function fetchIgnTileBuildings(tile: TileCoord): Promise<CachedGeoBuilding[]> {
+/** Building outlines of a z=14 tile in France, as flat microdegree rings (shares the buildings request) */
+export async function loadIgnFootprints(z14Tile: TileCoord): Promise<number[][]> {
+  const { byZ15 } = await fetchIgnParentZ14(z14Tile);
+  return Object.values(byZ15).flatMap((list) => list.map((b) => b.r));
+}
+
+async function fetchIgnTileBuildings(
+  tile: TileCoord
+): Promise<{ buildings: CachedGeoBuilding[]; roofsMeasured: boolean }> {
   const z14x = tile.z === 15 ? tile.x >> 1 : tile.x;
   const z14y = tile.z === 15 ? tile.y >> 1 : tile.y;
   const parentTile = makeTileCoord(z14x, z14y, TILE_ZOOM);
   const buckets = await fetchIgnParentZ14(parentTile);
   if (tile.z === 15) {
-    return buckets.byZ15[tile.key] ?? [];
+    return { buildings: buckets.byZ15[tile.key] ?? [], roofsMeasured: buckets.roofsMeasured };
   }
   const all: CachedGeoBuilding[] = [];
   for (const list of Object.values(buckets.byZ15)) {
     for (const b of list) all.push(b);
   }
-  return all;
+  return { buildings: all, roofsMeasured: buckets.roofsMeasured };
 }
 
 // -----------------------------------------------------------------------------
@@ -902,42 +975,36 @@ async function fetchOpenFreeMapParentZ14(z14x: number, z14y: number): Promise<Ca
         Number.isFinite(mhRaw) && mhRaw > 0.1 && mhRaw < h ? Math.round(mhRaw * 10) / 10 : 0;
       const wc = typeof props.colour === 'string' ? parseColorHex(props.colour) : 0;
 
+      const toLonLat = (pt: { x: number; y: number }): [number, number] => {
+        const mercY = Math.PI * (1 - (2 * (z14y + pt.y / extent)) / n);
+        return [((z14x + pt.x / extent) / n) * 360 - 180, (Math.atan(Math.sinh(mercY)) * 180) / Math.PI];
+      };
+
       const geom = feat.loadGeometry();
-      for (const ring of geom) {
+      for (let ringIdx = 0; ringIdx < geom.length; ringIdx++) {
+        const ring = geom[ringIdx];
         if (ring.length < 4) continue;
         if (mvtRingSignedArea(ring) <= 0) continue;
 
-        const flat: number[] = [];
+        // MVT lists the inner rings of a polygon right after its outer ring
+        const innerRings: [number, number][][] = [];
+        for (let k = ringIdx + 1; k < geom.length && mvtRingSignedArea(geom[k]) <= 0; k++) {
+          innerRings.push(geom[k].map(toLonLat));
+        }
+
+        const lonLats = ring.map(toLonLat);
+        const flat = toFlatU6Ring(lonLats);
+        if (!flat) continue;
         let minLon = Infinity;
         let maxLon = -Infinity;
         let minLat = Infinity;
         let maxLat = -Infinity;
-        for (let k = 0; k < ring.length; k++) {
-          const px = ring[k].x;
-          const py = ring[k].y;
-          const lon = ((z14x + px / extent) / n) * 360 - 180;
-          const mercY = Math.PI * (1 - (2 * (z14y + py / extent)) / n);
-          const lat = (Math.atan(Math.sinh(mercY)) * 180) / Math.PI;
-          const lonU6 = Math.round(lon * 1e6);
-          const latU6 = Math.round(lat * 1e6);
-          if (
-            flat.length >= 2 &&
-            flat[flat.length - 2] === lonU6 &&
-            flat[flat.length - 1] === latU6
-          ) {
-            continue;
-          }
-          flat.push(lonU6, latU6);
+        for (const [lon, lat] of lonLats) {
           if (lon < minLon) minLon = lon;
           if (lon > maxLon) maxLon = lon;
           if (lat < minLat) minLat = lat;
           if (lat > maxLat) maxLat = lat;
         }
-        if (flat.length < 6) continue;
-        if (flat[0] !== flat[flat.length - 2] || flat[1] !== flat[flat.length - 1]) {
-          flat.push(flat[0], flat[1]);
-        }
-        if (flat.length < 8) continue;
         const cLat = (minLat + maxLat) * 0.5;
         const mPerLonAtLat = metersPerDegLonAt(cLat);
         const spanX = (maxLon - minLon) * mPerLonAtLat;
@@ -965,6 +1032,8 @@ async function fetchOpenFreeMapParentZ14(z14x: number, z14y: number): Promise<Ca
           h: Math.round(finalH * 10) / 10,
           r: simplifyClosedGeoRing(flat, cLat, 0.35),
         };
+        const courtyards = toCourtyards(innerRings, cLat);
+        if (courtyards.length > 0) b.holes = courtyards;
         if (mh > 0.1) b.mh = mh;
         if (wc > 0) b.wc = wc;
         out.push(b);
@@ -1052,6 +1121,7 @@ function toCachedGeoBuilding(b: LocalWorkingBuilding): CachedGeoBuilding {
     h: b.h,
     r: b.geoRing,
   };
+  if (b.holes) out.holes = b.holes;
   if (b.mh && b.mh > 0.1) out.mh = b.mh;
   if (b.rs) out.rs = b.rs;
   if (b.rh && b.rh > 0.1) out.rh = b.rh;
@@ -1340,6 +1410,8 @@ function enrichTileWithOsmS3dbPayload(
           wc: ob.wc || base.wc,
           osm: 1,
         };
+        // OSM ways carry no courtyard: keep the base ones when both outlines describe the same building
+        if (base.holes && bestScore > 1.1) baseUpgraded[bestIdx].holes = base.holes;
         baseGeometryUpgraded[bestIdx] = 1;
       } else if (wantsGeometryUpgrade && ob.h >= 3.0) {
         addedOsmBuildings.push(ob);
@@ -1374,14 +1446,16 @@ async function buildBuildingTile(
   let base: CachedGeoBuilding[] = [];
   let source: 'ign' | 'openfreemap' = 'openfreemap';
   let baseSucceeded = false;
+  let roofsMeasured = true;
 
   const inFrance = isInFranceCoverage(tile.centerLat, tile.centerLon);
   const basePromise = (async () => {
     if (inFrance) {
       try {
         const ign = await fetchIgnTileBuildings(tile);
-        if (ign.length > 0) {
-          base = ign;
+        if (ign.buildings.length > 0) {
+          base = ign.buildings;
+          roofsMeasured = ign.roofsMeasured;
           source = 'ign';
           baseSucceeded = true;
           return;
@@ -1414,7 +1488,7 @@ async function buildBuildingTile(
   // tiles (ocean, forest, rural) for the full TTL once all upstream sources succeeded.
   const resolvedSource = source as 'ign' | 'openfreemap';
   const degradedFranceFallback = inFrance && resolvedSource !== 'ign';
-  const fullyEnriched = enriched && !degradedFranceFallback;
+  const fullyEnriched = enriched && !degradedFranceFallback && roofsMeasured;
   const ttlSeconds = fullyEnriched ? TTL_FULL_SECONDS : TTL_PARTIAL_SECONDS;
 
   return {
@@ -1425,6 +1499,17 @@ async function buildBuildingTile(
     },
     ttlSeconds,
   };
+}
+
+function toLocalRing(flat: number[], meta: DatasetMeta): [number, number][] {
+  const ring: [number, number][] = [];
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    ring.push([
+      Math.round((flat[i] / 1e6 - meta.center.lon) * meta.metersPerDegLon * 10) / 10,
+      Math.round((flat[i + 1] / 1e6 - meta.center.lat) * meta.metersPerDegLat * 10) / 10,
+    ]);
+  }
+  return ring;
 }
 
 /**
@@ -1528,6 +1613,7 @@ export async function loadBuildingsForBbox(
         b: [minX, minY, maxX, maxY],
         r: ring,
       };
+      if (gb.holes) rb.holes = gb.holes.map((hole) => toLocalRing(hole, meta));
       if (gb.mh) rb.mh = gb.mh;
       if (gb.rs) rb.rs = gb.rs;
       if (gb.rh) rb.rh = gb.rh;
@@ -1595,6 +1681,7 @@ export async function loadSingleBuildingTile(
       b: [minX, minY, maxX, maxY],
       r: ring,
     };
+    if (gb.holes) rb.holes = gb.holes.map((hole) => toLocalRing(hole, meta));
     if (gb.mh) rb.mh = gb.mh;
     if (gb.rs) rb.rs = gb.rs;
     if (gb.rh) rb.rh = gb.rh;

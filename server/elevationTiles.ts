@@ -47,7 +47,7 @@ function paethPredictor(a: number, b: number, c: number): number {
 /**
  * Pure-TypeScript 8-bit non-interlaced PNG decoder for AWS Mapzen Terrarium RGB tiles.
  */
-function decodePngRgb(buf: Buffer): { width: number; height: number; channels: number; data: Uint8Array } {
+export function decodePngRgb(buf: Buffer): { width: number; height: number; channels: number; data: Uint8Array } {
   const sig = buf.subarray(0, 8);
   if (
     sig.length < 8 ||

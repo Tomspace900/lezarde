@@ -35,6 +35,7 @@ import {
 import { WalkerCursor3D, type WalkerCursorState } from './sunEngine/walkerCursor';
 import { RouteXrayOverlay } from './sunEngine/routeXray';
 import { SHADOW_MAP_SIZE_DESKTOP, SolarShadowRig } from './sunEngine/shadowMapCache';
+import { SkyViewMap } from './sunEngine/skyView';
 import { GpuTilePool } from './sunEngine/tilePool';
 import { createTreeArchetypeGeometries } from './sunEngine/treeArchetypes';
 
@@ -93,6 +94,8 @@ export function createWebGLSunLayer(): WebGLSunLayer {
   const materials = createSunMaterials(sharedUniforms);
   const treeGeoms = createTreeArchetypeGeometries();
   const shadowRig = new SolarShadowRig(sunLight, sharedUniforms);
+  const skyView = new SkyViewMap(sharedUniforms);
+  let skyTimer: number | null = null;
 
   // Full-city atmospheric ground veil
   const veilGeometry = new THREE.PlaneGeometry(24000, 24000);
@@ -242,6 +245,25 @@ export function createWebGLSunLayer(): WebGLSunLayer {
     return qualityPreset.enableTerrain3D && Boolean(mapRef?.getTerrain());
   };
 
+  const hasSunShadowOnGround = (): boolean =>
+    perfOverrides.enableShadows &&
+    shadowRig.shadowsWanted &&
+    materials.shadowPlaneMaterial.opacity > 0.01;
+
+  const isGroundShaded = (): boolean =>
+    perfOverrides.enableShadowPlane &&
+    (hasSunShadowOnGround() || (skyView.isReady && sharedUniforms.uSkyStrength.value > 0.01));
+
+  const applySkyViewSize = (): void => {
+    skyView.setSize(
+      !perfOverrides.enableSkyView
+        ? 0
+        : isCoarseDevice
+          ? qualityPreset.skyMapSizeMobile
+          : qualityPreset.skyMapSizeDesktop
+    );
+  };
+
   const triggerRepaint = (): void => {
     mapRef?.triggerRepaint();
   };
@@ -256,6 +278,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
     getMap: () => mapRef,
     getQualityPreset: () => qualityPreset,
     isTerrainEnabled,
+    isGroundShaded,
     getFocusXZ: () => [focusX, focusZ],
     getActiveCircleRadius: () => activeCircleRadius,
     rebaseOriginTo: (center) => {
@@ -272,6 +295,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       shadowRig.shadowCenterZ = focusZ;
       shadowRig.invalidateKeepTargets();
       shadowRig.updateSunRigPosition();
+      skyView.invalidate();
     },
     onTileCommitted: (hasVisual, hasTerrain) => {
       if (routeXray.needsTerrainRefresh) {
@@ -280,7 +304,10 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       tilePool.evictFarthestIfNeeded(focusX, focusZ);
       syncTileVisibilityAndGround();
       if (!hasVisual && !hasTerrain) return;
-      if (hasVisual) hasBuildings = true;
+      if (hasVisual) {
+        hasBuildings = true;
+        skyView.markDirty();
+      }
       if (!shadowRig.hasActiveMap() && currentEnv) {
         applyEnvironment(currentEnv);
       } else {
@@ -326,6 +353,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
     isContextLost = true;
     clearPendingGpuQueries();
     shadowRig.dispose();
+    skyView.releaseTargets();
   };
 
   const handleContextRestored = (): void => {
@@ -355,13 +383,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
     veilMesh.position.set(shadowRig.shadowCenterX, flatBaseY + 0.02, shadowRig.shadowCenterZ);
     const groundExtent = shadowRig.shadowHalfSpan * 2.15;
     shadowPlane.scale.set(groundExtent, 1, groundExtent);
-    shadowPlane.visible =
-      perfOverrides.enableShadows &&
-      perfOverrides.enableShadowPlane &&
-      !usePerTileTerrainShadow &&
-      hasBuildings &&
-      shadowRig.shadowsWanted &&
-      materials.shadowPlaneMaterial.opacity > 0.01;
+    shadowPlane.visible = !usePerTileTerrainShadow && hasBuildings && isGroundShaded();
   }
 
   function applyFadeUniforms(effRadius: number): void {
@@ -396,6 +418,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       : qualityPreset.shadowCacheDesktop;
 
     applyPoolBudget();
+    applySkyViewSize();
 
     if (!qualityPreset.enable3D) {
       veilMesh.visible = false;
@@ -436,6 +459,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
     perfOverrides = next;
 
     sharedUniforms.uMicroCraft.value = next.enableMicroCraft ? 1.0 : 0.0;
+    applySkyViewSize();
     shadowRig.enableShadowCache = next.enableShadowCache;
     shadowRig.shadowRadiusOverride = next.shadowRadiusM === 'auto' ? null : next.shadowRadiusM;
 
@@ -535,6 +559,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       hasBuildings = tilePool.tilePool.size > 0;
       routeXray.rebuild(mapRef, isTerrainEnabled(), isRoute3DActive());
       shadowRig.invalidateKeepTargets();
+      skyView.invalidate();
       rebased = true;
     }
 
@@ -600,6 +625,8 @@ export function createWebGLSunLayer(): WebGLSunLayer {
   }
 
   function applyEnvironment(params: SunEnvironmentParams): void {
+    // Crowns drawn in the cached shadow maps depend on the foliage
+    if (currentEnv && currentEnv.leafAmount !== params.leafAmount) shadowRig.invalidateKeepTargets();
     currentEnv = params;
     const atm = applyAtmosphereEnvironment(params, sharedUniforms, materials, hemiLight, sunLight);
     shadowRig.setLightDirection(atm.lightDir[0], atm.lightDir[1], atm.lightDir[2]);
@@ -772,13 +799,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
         shadowRig.scheduleStreamShadowRefresh(hasBuildings, triggerRepaint);
       }
 
-      const showTerrainBase =
-        perfOverrides.enableShadows &&
-        perfOverrides.enableShadowPlane &&
-        terrainEnabled &&
-        tilePool.regionHasRelief &&
-        shadowRig.shadowsWanted &&
-        materials.shadowPlaneMaterial.opacity > 0.01;
+      const showTerrainBase = terrainEnabled && tilePool.regionHasRelief && isGroundShaded();
 
       const tCullStart = telemetryOn ? performance.now() : 0;
       const tileStats = tilePool.cullForCamera(
@@ -824,6 +845,29 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       let shadowMs = 0;
       let mainMs = 0;
       try {
+        if (hasBuildings) {
+          const wasReady = skyView.isReady;
+          const retryMs = skyView.update(
+            renderer,
+            gl,
+            scene,
+            focusX,
+            focusZ,
+            shadowRig.shadowHalfSpan,
+            (render) => tilePool.withAllBuildings(render)
+          );
+          if (retryMs !== null && skyTimer === null) {
+            skyTimer = window.setTimeout(() => {
+              skyTimer = null;
+              triggerRepaint();
+            }, retryMs + 5);
+          }
+          if (!wasReady && skyView.isReady) {
+            syncTileVisibilityAndGround();
+            triggerRepaint();
+          }
+        }
+
         cacheMissKey = perfOverrides.enableShadows
           ? shadowRig.prepareShadowPass(gl, renderer, hasBuildings)
           : null;
@@ -933,6 +977,8 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       gpuTimerExt = null;
       tilePool.disposeWorkers();
       shadowRig.dispose();
+      if (skyTimer !== null) window.clearTimeout(skyTimer);
+      skyTimer = null;
 
       try {
         tilePool.disposeAllTiles();
@@ -941,6 +987,7 @@ export function createWebGLSunLayer(): WebGLSunLayer {
         routeXray.dispose();
         walkerCursor.dispose();
         treeGeoms.dispose();
+        skyView.dispose();
         materials.dispose();
         shadowPlaneGeometry.dispose();
         veilGeometry.dispose();

@@ -107,6 +107,7 @@ self.onmessage = (event: MessageEvent<TileWorkerRequest>) => {
       const result = buildPackedTileGeometry({
         schemaVersion: pack.schemaVersion,
         buildings: pack.buildings,
+        buildingHoles: pack.buildingHoles,
         canopies: pack.canopies,
         trees: pack.trees,
         elevation: pack.elevation,

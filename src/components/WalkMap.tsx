@@ -13,6 +13,7 @@ import type {
   SunPosition,
   WeatherDay,
 } from '../../shared/types';
+import { isLeafFall, leafAmount } from '../../shared/season';
 import { createWebGLSunLayer, type SunEnvironmentParams, type WebGLSunLayer } from '../lib/webglSunEngine';
 import { QUALITY_PRESETS, type MapQualityTier } from '../lib/mapQuality';
 import {
@@ -91,6 +92,8 @@ interface WalkMapProps {
   hasDirectSun?: boolean;
   skyCondition?: SkyCondition;
   sunshineFactor?: number;
+  /** Month of the displayed day (1-12): drives the foliage of deciduous trees */
+  month: number;
   loops: RouteLoop[];
   selectedLoopId: string | null;
   fitTrigger?: number;
@@ -339,6 +342,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     hasDirectSun = true,
     skyCondition,
     sunshineFactor,
+    month,
     loops,
     selectedLoopId,
     fitTrigger = 0,
@@ -420,15 +424,21 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     skyCondition ?? (!sun.isDay ? 'night' : hasDirectSun ? 'sunny' : 'overcast');
   const resolvedSunshineFactor =
     sunshineFactor ?? (resolvedSkyCondition === 'sunny' ? 1 : resolvedSkyCondition === 'partly-cloudy' ? 0.55 : 0);
+  const treeLeafAmount = leafAmount(month, start.lat);
+  const treesTurning = isLeafFall(month, start.lat);
   const latestEnvRef = useRef<SunEnvironmentParams>({
     sun,
     skyCondition: resolvedSkyCondition,
     sunshineFactor: resolvedSunshineFactor,
+    leafAmount: treeLeafAmount,
+    isAutumn: treesTurning,
   });
   latestEnvRef.current = {
     sun,
     skyCondition: resolvedSkyCondition,
     sunshineFactor: resolvedSunshineFactor,
+    leafAmount: treeLeafAmount,
+    isAutumn: treesTurning,
   };
 
   const cbRef = useRef({
@@ -910,10 +920,10 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         }
       }
 
-      // Subtle mineral shoreline outline around lakes, ponds, and rivers
+      // Mineral shoreline around lakes and rivers. Drawn under the water fill, which hides the seams
+      // where tiles and OSM polygons cut a river: only the outer half of the bank line shows.
       if (map.getSource('openmaptiles') && waterLayerId && !map.getLayer('lezarde-water-shore')) {
-        const waterIdx = styleLayers.findIndex((l) => l.id === waterLayerId);
-        const afterWaterId = waterIdx >= 0 ? styleLayers[waterIdx + 1]?.id : firstRoadOrLabelId;
+        map.setPaintProperty(waterLayerId, 'fill-antialias', false);
         map.addLayer(
           {
             id: 'lezarde-water-shore',
@@ -922,11 +932,11 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
             'source-layer': 'water',
             paint: {
               'line-color': initWater.shore,
-              'line-width': 1.2,
+              'line-width': 2.6,
               'line-opacity': initWater.shoreOpacity,
             },
           },
-          afterWaterId
+          waterLayerId
         );
       }
 
@@ -1448,6 +1458,8 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       sun,
       skyCondition: resolvedSkyCondition,
       sunshineFactor: resolvedSunshineFactor,
+      leafAmount: treeLeafAmount,
+      isAutumn: treesTurning,
     });
     const map = mapRef.current;
     if (map && mapReady) {
@@ -1515,7 +1527,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         }
       }
     }
-  }, [mapReady, sun, resolvedSkyCondition, resolvedSunshineFactor]);
+  }, [mapReady, sun, resolvedSkyCondition, resolvedSunshineFactor, treeLeafAmount, treesTurning]);
 
   // 6. Sync routes & POI markers
   useEffect(() => {

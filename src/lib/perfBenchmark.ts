@@ -116,7 +116,7 @@ export const AUTO_TEST_SUITES: readonly AutoTestSuiteMeta[] = [
   },
   {
     id: 'ab-perf',
-    label: 'Benchmark A/B (11 configs)',
+    label: 'Benchmark A/B (12 configs)',
     shortDesc: 'Même trajectoire caméra + soleil forcé · isolation goulots',
     approxSec: 32,
   },
@@ -173,6 +173,12 @@ export const BENCH_SCENARIOS: readonly BenchScenarioDef[] = [
     label: '3D+ Ombres OFF',
     tier: '3d-plus',
     overrides: { ...d, enableShadows: false },
+  },
+  {
+    id: 'sky-view-off',
+    label: '3D+ Ciel visible OFF',
+    tier: '3d-plus',
+    overrides: { ...d, enableSkyView: false },
   },
   {
     id: 'geom-lite',
@@ -446,7 +452,7 @@ async function runAbPerfSuite(
 
     return {
       id: 'ab-perf',
-      label: 'Benchmark A/B (11 configs)',
+      label: 'Benchmark A/B (12 configs)',
       status,
       durationMs: Math.round(performance.now() - suiteStart),
       summary: base
@@ -1019,7 +1025,7 @@ export function formatAutoTestMarkdown(report: AutoTestFullReport): string {
       const base = s.abRows[0];
       lines.push(
         '',
-        '#### Détail Benchmark A/B (11 configs)',
+        '#### Détail Benchmark A/B (12 configs)',
         '| Scénario | FPS moy | 1% low | Med ms | P95 ms | Max ms | Δ P95 | MapLibre | Three | Shadow | GPU | Calls/Tris | Canvas |',
         '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|'
       );

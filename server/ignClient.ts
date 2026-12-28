@@ -141,7 +141,10 @@ export async function fetchIgnWfsJson<T>(
     } catch (err) {
       if (callerSignal?.aborted) throw err;
       lastErr = err instanceof Error ? err : new Error(String(err));
-      if (attempt < maxRetries && /429|503|502/.test(lastErr.message)) {
+      if (attempt < maxRetries && lastErr.name === 'TimeoutError') {
+        // Usual answer: 1 to 2 s. A stalled request goes through at once on a second try
+        retryDelayMs = 50;
+      } else if (attempt < maxRetries && /429|503|502/.test(lastErr.message)) {
         retryDelayMs = Math.min((attempt + 1) * 900 + 250, 3200);
       } else {
         throw lastErr;

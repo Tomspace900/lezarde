@@ -352,6 +352,8 @@ export interface BuildingsTilePack {
   origin: BuildingsOrigin;
   count: number;
   buildings: CompactBuilding[];
+  /** Courtyards: [index in `buildings`, x0, y0, x1, y1, ...], one entry per inner ring */
+  buildingHoles?: number[][];
   canopies?: CompactCanopy[];
   trees?: CompactTrees;
   elevation?: TileElevationGrid;
