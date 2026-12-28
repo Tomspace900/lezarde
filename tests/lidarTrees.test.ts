@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { facadeColor, mainMaterialDigit, sampleRoofColor } from '../server/facades.js';
+import { harmonizeRoofMaterials, mainMaterialDigit } from '../server/buildingTiles.js';
 import type { HeightRaster, InfraredRaster } from '../server/ignRasters.js';
 import { coversWholeTile, detectTrees } from '../server/lidarTrees.js';
+import { mergeTrees } from '../server/vegetationTiles.js';
 import { isLeafFall, leafAmount } from '../shared/season.js';
 
 const SIZE = 128;
@@ -80,24 +81,22 @@ test('BD TOPO material codes with a leading zero keep their material', () => {
   assert.equal(mainMaterialDigit(null), '0');
 });
 
-test('roof tone follows the imagery: tiles are warm, zinc is neutral, planted roofs are green', () => {
-  const ring: [number, number][] = [[10, 10], [40, 10], [40, 40], [10, 40], [10, 10]];
-  const tone = (nir: number, red: number, green: number) => {
-    const c = sampleRoofColor(rasters(() => ({ nir, red, green })).infrared, ring);
-    return { r: c >> 16, g: (c >> 8) & 255, b: c & 255 };
-  };
-  const tiles = tone(170, 170, 120);
-  assert.ok(tiles.r > tiles.g + 25 && tiles.g > tiles.b);
-  const zinc = tone(140, 140, 140);
-  assert.ok(Math.abs(zinc.r - zinc.b) < 15);
-  const planted = tone(210, 70, 90);
-  assert.ok(planted.g > planted.r);
+test('OSM trees missed by the survey are kept, matched ones only lend their species', () => {
+  const at = (lonU6: number, latU6: number, sp: 0 | 1 | 2 | 3, h = 10) => ({ lonU6, latU6, h, rad: 3, sp });
+  const merged = mergeTrees([at(0, 0, 0, 15)], [at(20, 10, 2, 8), at(400, 0, 1, 7)], () => false, 78_000);
+  assert.deepEqual(merged.map((t) => [t.lonU6, t.h, t.sp]), [[0, 15, 2], [400, 7, 1]]);
 });
 
-test('façade colors are stable for a building and vary between neighbours', () => {
-  const input = { wallMaterial: '10', builtOn: '1880-01-01', eaveH: 18, isLight: false };
-  assert.equal(facadeColor({ ...input, seed: 0.3 }), facadeColor({ ...input, seed: 0.3 }));
-  assert.ok(new Set([0.05, 0.3, 0.6, 0.95].map((seed) => facadeColor({ ...input, seed }))).size > 1);
+test('a district keeps one roof family: unknown and stray roofs follow their street', () => {
+  const house = (i: number, rm?: number, sizeU6 = 90) => {
+    const x = i * 60;
+    return { h: 9, rs: 2, r: [x, 0, x + sizeU6, 0, x + sizeU6, sizeU6, x, sizeU6, x, 0], ...(rm ? { rm } : {}) };
+  };
+  const street = [house(0, 3), house(1, 3), house(2, 3), house(3, 2), house(4), house(5, 3), house(6, 3), house(7, 3)];
+  const church = house(8, 1, 1200);
+  harmonizeRoofMaterials([...street, church], 45);
+  assert.deepEqual(street.map((b) => b.rm), new Array(8).fill(3));
+  assert.equal(church.rm, 1);
 });
 
 test('foliage follows the hemisphere', () => {

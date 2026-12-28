@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveIgnBuildingHeights } from '../server/buildingTiles.js';
+import { resolveIgnBuildingHeights, resolveOsmRoofHeight } from '../server/buildingTiles.js';
 
 test('IGN null altitude_minimale_toit does not coerce to 0 m ASL and inflate measuredRise', () => {
   const res = resolveIgnBuildingHeights({
@@ -50,4 +50,20 @@ test('IGN sentinel or outlier hauteur and roof rise values are rejected cleanly'
   });
   assert.equal(res.eaveH, 9.0);
   assert.equal(res.measuredRise, 0);
+});
+
+test('a tagged spire keeps its height, however tall', () => {
+  const spire = { taggedM: 64, levels: NaN, shape: 1, totalM: 114, spanM: 21 };
+  assert.equal(resolveOsmRoofHeight(spire), 64);
+});
+
+test('an impossible roof height falls back to the footprint', () => {
+  const house = { taggedM: 900, levels: NaN, shape: 2, totalM: 9, spanM: 10 };
+  assert.ok(resolveOsmRoofHeight(house) < 5);
+});
+
+test('a slender tower without a tagged roof height still tapers, a wide one gets a low cap', () => {
+  const tower = { taggedM: NaN, levels: NaN, shape: 1, totalM: 90, spanM: 15 };
+  assert.ok(resolveOsmRoofHeight(tower) > 30);
+  assert.ok(resolveOsmRoofHeight({ ...tower, totalM: 20 }) <= 10);
 });

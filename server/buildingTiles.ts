@@ -2,9 +2,7 @@ import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
 import type { CityBbox, DatasetMeta } from '../shared/types.js';
 import type { RawBuilding } from './shadows.js';
-import { facadeColor, mainMaterialDigit, sampleRoofColor } from './facades.js';
 import { fetchIgnWfsJson } from './ignClient.js';
-import { loadInfraredRaster, type InfraredRaster } from './ignRasters.js';
 import { getCombinedZ14OverpassEnrichment, type OverpassResponse } from './overpass.js';
 import { loadOrBuildCachedTile } from './tileCache.js';
 import {
@@ -27,7 +25,7 @@ import {
  * and clean circular neighborhood assembly.
  */
 export const BUILDING_TILE_ZOOM = 15;
-const BUILDINGS_TILE_VERSION = 'bldg-v6';
+const BUILDINGS_TILE_VERSION = 'bldg-v7';
 const TTL_FULL_SECONDS = 7 * 24 * 3600; // 7 days when LoD1 + S3DB succeeded
 const TTL_PARTIAL_SECONDS = 600; // 10 min when S3DB enrichment timed out so retries recover quickly
 
@@ -417,7 +415,6 @@ export interface IgnBuildingProps {
   materiaux_de_la_toiture?: string | null;
   nature?: string | null;
   usage_1?: string | null;
-  date_d_apparition?: string | null;
   construction_legere?: boolean | string | null;
 }
 
@@ -513,6 +510,30 @@ interface IgnWfsResponse {
   }[];
 }
 
+/** Codes list two materials ("01" = stone alone, "14" = brick and stone), 0 meaning undetermined */
+export function mainMaterialDigit(code: string | null | undefined): string {
+  const digits = String(code ?? '').trim();
+  return digits[0] && digits[0] !== '0' ? digits[0] : (digits[1] ?? '0');
+}
+
+function parseIgnWallColor(code: string | null | undefined): number {
+  switch (mainMaterialDigit(code)) {
+    case '1':
+      return 0xefe5d4; // Pierre -> warm limestone
+    case '2':
+      return 0xdfd0b8; // Meulière -> ochre-stone
+    case '3':
+    case '5':
+      return 0xdedad2; // Béton, aggloméré -> cool light grey-beige
+    case '4':
+      return 0xd6b29a; // Briques -> warm muted brick
+    case '6':
+      return 0xcbb89d; // Bois -> warm timber
+    default:
+      return 0;
+  }
+}
+
 function parseIgnRoofMaterial(code: string | null | undefined, eaveH: number): number {
   // Tall buildings mixing tiles and zinc carry the zinc on the street side
   if (eaveH >= 13 && String(code ?? '').includes('3')) return 3;
@@ -565,38 +586,69 @@ function toCourtyards(rings: Iterable<readonly [number, number]>[], refLat: numb
   return out;
 }
 
-/** Extra wait for roof imagery once buildings have arrived: past it, the tile ships and is refined later */
-const ROOF_IMAGERY_BUDGET_MS = 5_000;
+const MATERIAL_CELL_M = 40;
+/** Large level roofs are usually gravel or concrete terraces: they keep their neutral tone */
+const MAX_BLENDED_ROOF_M2 = 1500;
+/** Old city blocks around a courtyard, churches: large, yet roofed like their street */
+const MAX_INHERITING_PITCHED_ROOF_M2 = 4000;
+const MAX_INHERITING_FLAT_ROOF_M2 = 260;
+const DISTRICT_MAJORITY = 0.5;
+const STRAY_SHARE = 0.35;
 
-function withinBudget<T>(task: Promise<T>, budgetMs: number): Promise<T | null> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(null), budgetMs);
-    void task.then((value) => {
-      clearTimeout(timer);
-      resolve(value);
-    });
-  });
-}
+/**
+ * Gives each district one dominant roof family. Declared materials are patchy: many roofs have none,
+ * and stray codes sprinkle orange over zinc streets. An unknown roof takes the dominant material
+ * around it, and a small roof at odds with nearly all its neighbours follows them.
+ */
+export function harmonizeRoofMaterials(buildings: CachedGeoBuilding[], refLat: number): void {
+  const cellLat = (MATERIAL_CELL_M / METERS_PER_DEG_LAT) * 1e6;
+  const cellLon = (MATERIAL_CELL_M / metersPerDegLonAt(refLat)) * 1e6;
+  const cellOf = (b: CachedGeoBuilding): [number, number] => [
+    Math.floor(b.r[0] / cellLon),
+    Math.floor(b.r[1] / cellLat),
+  ];
+  const isRoofing = (material: number | undefined) => material === 1 || material === 2 || material === 3;
 
-function hashId(id: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-}
-
-function measuredRoofColor(infrared: InfraredRaster | null, z14Tile: TileCoord, flat: number[]): number {
-  if (!infrared) return 0;
-  const { west, east, north, south } = z14Tile.bbox;
-  const ring: [number, number][] = [];
-  // Mercator is linear in latitude to well under a pixel across a z=14 tile
-  for (let i = 0; i + 1 < flat.length; i += 2) {
-    ring.push([
-      ((flat[i] / 1e6 - west) / (east - west)) * infrared.size - 0.5,
-      ((north - flat[i + 1] / 1e6) / (north - south)) * infrared.size - 0.5,
-    ]);
+  /** Buildings per cell and material (index 1 = slate, 2 = tiles, 3 = metal) */
+  const counts = new Map<string, number[]>();
+  for (const b of buildings) {
+    if (!isRoofing(b.rm)) continue;
+    const key = cellOf(b).join('_');
+    const cell = counts.get(key) ?? [0, 0, 0, 0];
+    cell[b.rm ?? 0]++;
+    counts.set(key, cell);
   }
-  return sampleRoofColor(infrared, ring);
+
+  const decided = buildings.map((b): number | undefined => {
+    if (b.rm && !isRoofing(b.rm)) return b.rm;
+    const areaM2 = flatRingAreaM2(b.r, refLat);
+    const isTraditional = Boolean(b.rs) || Boolean(b.holes);
+    const maxAreaM2 = b.rm
+      ? MAX_BLENDED_ROOF_M2
+      : isTraditional
+        ? MAX_INHERITING_PITCHED_ROOF_M2
+        : MAX_INHERITING_FLAT_ROOF_M2;
+    if (areaM2 > maxAreaM2) return b.rm;
+
+    const [x, y] = cellOf(b);
+    const around = [0, 0, 0, 0];
+    for (let cx = x - 1; cx <= x + 1; cx++) {
+      for (let cy = y - 1; cy <= y + 1; cy++) {
+        const cell = counts.get(`${cx}_${cy}`);
+        if (cell) for (let m = 1; m <= 3; m++) around[m] += cell[m];
+      }
+    }
+    const total = around[1] + around[2] + around[3];
+    if (total === 0) return b.rm;
+    const dominant = [1, 2, 3].reduce((best, m) => (around[m] > around[best] ? m : best), 1);
+    if (!b.rm) return dominant;
+    const isStray =
+      around[b.rm] <= total * STRAY_SHARE && around[dominant] >= total * DISTRICT_MAJORITY && total >= 6;
+    return isStray ? dominant : b.rm;
+  });
+  buildings.forEach((b, i) => {
+    if (decided[i]) b.rm = decided[i];
+  });
 }
 
 async function fetchIgnWfsPage(
@@ -608,15 +660,13 @@ async function fetchIgnWfsPage(
     `https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature` +
     `&TYPENAMES=BDTOPO_V3:batiment&OUTPUTFORMAT=application/json` +
     `&COUNT=${count}&STARTINDEX=${startIndex}` +
-    `&PROPERTYNAME=cleabs,hauteur,nombre_d_etages,altitude_minimale_sol,altitude_minimale_toit,altitude_maximale_toit,materiaux_des_murs,materiaux_de_la_toiture,nature,usage_1,date_d_apparition,construction_legere,geometrie` +
+    `&PROPERTYNAME=cleabs,hauteur,nombre_d_etages,altitude_minimale_sol,altitude_minimale_toit,altitude_maximale_toit,materiaux_des_murs,materiaux_de_la_toiture,nature,usage_1,construction_legere,geometrie` +
     `&BBOX=${bboxStr},CRS:84`;
 
   return await fetchIgnWfsJson<IgnWfsResponse>(url, { timeoutMs: 5_000, maxRetries: 1 });
 }
 
 interface IgnParentZ14Buckets {
-  /** False when the infrared imagery failed: roofs then fall back to their declared material */
-  roofsMeasured: boolean;
   /** Keyed by z=15 tileKey (`15_x_y`) -> buildings owned by that child tile */
   byZ15: Record<string, CachedGeoBuilding[]>;
 }
@@ -667,8 +717,6 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
       }
     }
 
-    // Only now: heavy images downloaded alongside the buildings request make it time out
-    const infrared = await withinBudget(loadInfraredRaster(parentTile), ROOF_IMAGERY_BUDGET_MS);
     const seen = new Set<string>();
     const byZ15: Record<string, CachedGeoBuilding[]> = {};
     const z15MinX = parentTile.x << 1;
@@ -694,14 +742,7 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
 
         const { eaveH, measuredRise, hasAltMaxToit } = resolveIgnBuildingHeights(props);
         const roofMat = parseIgnRoofMaterial(props.materiaux_de_la_toiture, eaveH);
-        const wallCol = facadeColor({
-          wallMaterial: props.materiaux_des_murs,
-          builtOn: props.date_d_apparition,
-          usage,
-          eaveH,
-          isLight,
-          seed: hashId(String(id ?? '')),
-        });
+        const wallCol = parseIgnWallColor(props.materiaux_des_murs);
 
         if (eaveH + measuredRise < 2.5) continue;
 
@@ -809,9 +850,11 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
           } else if (isLight) {
             entry.rm = 3;
           }
-          const roofCol = measuredRoofColor(infrared, parentTile, flat);
-          if (roofCol > 0) entry.rc = roofCol;
-          entry.wc = wallCol;
+          if (wallCol > 0) {
+            entry.wc = wallCol;
+          } else if (isLight) {
+            entry.wc = 0xd6d1c8;
+          }
 
           const childKey = `${BUILDING_TILE_ZOOM}_${owner.x}_${owner.y}`;
           let arr = byZ15[childKey];
@@ -824,7 +867,8 @@ async function fetchIgnParentZ14(parentTile: TileCoord): Promise<IgnParentZ14Buc
       }
     }
 
-    return { roofsMeasured: infrared !== null, byZ15 };
+    harmonizeRoofMaterials(Object.values(byZ15).flat(), parentTile.centerLat);
+    return { byZ15 };
   })();
 
   ignParentMemo.set(memoKey, task);
@@ -846,21 +890,19 @@ export async function loadIgnFootprints(z14Tile: TileCoord): Promise<number[][]>
   return Object.values(byZ15).flatMap((list) => list.map((b) => b.r));
 }
 
-async function fetchIgnTileBuildings(
-  tile: TileCoord
-): Promise<{ buildings: CachedGeoBuilding[]; roofsMeasured: boolean }> {
+async function fetchIgnTileBuildings(tile: TileCoord): Promise<CachedGeoBuilding[]> {
   const z14x = tile.z === 15 ? tile.x >> 1 : tile.x;
   const z14y = tile.z === 15 ? tile.y >> 1 : tile.y;
   const parentTile = makeTileCoord(z14x, z14y, TILE_ZOOM);
   const buckets = await fetchIgnParentZ14(parentTile);
   if (tile.z === 15) {
-    return { buildings: buckets.byZ15[tile.key] ?? [], roofsMeasured: buckets.roofsMeasured };
+    return buckets.byZ15[tile.key] ?? [];
   }
   const all: CachedGeoBuilding[] = [];
   for (const list of Object.values(buckets.byZ15)) {
     for (const b of list) all.push(b);
   }
-  return { buildings: all, roofsMeasured: buckets.roofsMeasured };
+  return all;
 }
 
 // -----------------------------------------------------------------------------
@@ -1139,6 +1181,37 @@ async function getCachedParentS3db(z14Tile: TileCoord): Promise<OverpassResponse
   return getCombinedZ14OverpassEnrichment(z14Tile, includeWoods);
 }
 
+const SPIRE_MAX_SPAN_M = 26;
+const SPIRE_MIN_SLENDERNESS = 3.5;
+const SPIRE_SHARE = 0.48;
+const MAX_ROOF_WITHOUT_HEIGHT_M = 30;
+
+/** Bell towers rarely have a mapped roof height: slender ones end in a long spire, not a small cap */
+function isSpire(heightM: number, spanM: number): boolean {
+  return spanM <= SPIRE_MAX_SPAN_M && heightM >= spanM * SPIRE_MIN_SLENDERNESS;
+}
+
+/**
+ * Roof height of an OSM building. A tagged value is only checked against the building itself: any
+ * fixed ceiling flattens real spires (some exceed 60 m) into a tall shaft with a tiny cap.
+ */
+export function resolveOsmRoofHeight(roof: {
+  taggedM: number;
+  levels: number;
+  shape: number;
+  totalM: number;
+  spanM: number;
+}): number {
+  const { taggedM, levels, shape, totalM, spanM } = roof;
+  const maxM = totalM > 0 ? totalM : MAX_ROOF_WITHOUT_HEIGHT_M;
+  if (Number.isFinite(taggedM) && taggedM >= 0 && taggedM <= maxM) return taggedM;
+  if (Number.isFinite(levels)) return levels * 2.6;
+  if (shape === 0) return 0;
+  if (shape === 1) return isSpire(totalM, spanM) ? totalM * SPIRE_SHARE : Math.min(spanM * 0.75, 10);
+  if (shape === 4) return Math.min(spanM * 0.5, 12);
+  return Math.min(Math.max(1.8, spanM * 0.24), 5.5);
+}
+
 function enrichTileWithOsmS3dbPayload(
   tile: TileCoord,
   baseGeoBuildings: CachedGeoBuilding[],
@@ -1240,19 +1313,14 @@ function enrichTileWithOsmS3dbPayload(
     }
 
     const roofShape = parseRoofShape(tags);
-    let roofH = parseMeters(tags['roof:height']);
-    if (!Number.isFinite(roofH) || roofH < 0 || roofH > 60) {
-      if (Number.isFinite(validRoofLevels)) {
-        roofH = validRoofLevels * 2.6;
-      } else if (roofShape > 0) {
-        const span = Math.min(stats.bbox[2] - stats.bbox[0], stats.bbox[3] - stats.bbox[1]);
-        if (roofShape === 1) roofH = Math.min(span * 0.75, 10);
-        else if (roofShape === 4) roofH = Math.min(span * 0.5, 12);
-        else roofH = Math.min(Math.max(1.8, span * 0.24), 5.5);
-      } else {
-        roofH = 0;
-      }
-    }
+    const span = Math.min(stats.bbox[2] - stats.bbox[0], stats.bbox[3] - stats.bbox[1]);
+    const roofH = resolveOsmRoofHeight({
+      taggedM: parseMeters(tags['roof:height']),
+      levels: validRoofLevels,
+      shape: roofShape,
+      totalM: h,
+      spanM: span,
+    });
 
     const hasExplicitHeight = Number.isFinite(h) && h > 0;
     if (!hasExplicitHeight) {
@@ -1265,11 +1333,8 @@ function enrichTileWithOsmS3dbPayload(
       }
     }
 
-    if (h > 0 && roofH > 0) {
-      const maxRoof = Math.max(0, h - minH);
-      if (roofH > maxRoof) roofH = maxRoof;
-    }
 
+    const cappedRoofH = h > 0 ? Math.min(roofH, Math.max(0, h - minH)) : roofH;
     const roofMat = parseRoofMaterial(tags);
     const roofCol = parseColorHex(tags['roof:colour'] || tags['roof:color']);
     const wallCol = parseColorHex(tags['building:colour'] || tags['building:color']);
@@ -1287,7 +1352,7 @@ function enrichTileWithOsmS3dbPayload(
       h: h > 0 ? Math.round(h * 10) / 10 : 0,
       mh: minH > 0.1 ? Math.round(minH * 10) / 10 : 0,
       rs: roofShape,
-      rh: roofH > 0.1 ? Math.round(roofH * 10) / 10 : 0,
+      rh: cappedRoofH > 0.1 ? Math.round(cappedRoofH * 10) / 10 : 0,
       ro: roofAcross ? 1 : 0,
       rd: roofDirDeg !== null ? Math.round(roofDirDeg) : -1,
       rm: roofMat,
@@ -1446,16 +1511,14 @@ async function buildBuildingTile(
   let base: CachedGeoBuilding[] = [];
   let source: 'ign' | 'openfreemap' = 'openfreemap';
   let baseSucceeded = false;
-  let roofsMeasured = true;
 
   const inFrance = isInFranceCoverage(tile.centerLat, tile.centerLon);
   const basePromise = (async () => {
     if (inFrance) {
       try {
         const ign = await fetchIgnTileBuildings(tile);
-        if (ign.buildings.length > 0) {
-          base = ign.buildings;
-          roofsMeasured = ign.roofsMeasured;
+        if (ign.length > 0) {
+          base = ign;
           source = 'ign';
           baseSucceeded = true;
           return;
@@ -1488,7 +1551,7 @@ async function buildBuildingTile(
   // tiles (ocean, forest, rural) for the full TTL once all upstream sources succeeded.
   const resolvedSource = source as 'ign' | 'openfreemap';
   const degradedFranceFallback = inFrance && resolvedSource !== 'ign';
-  const fullyEnriched = enriched && !degradedFranceFallback && roofsMeasured;
+  const fullyEnriched = enriched && !degradedFranceFallback;
   const ttlSeconds = fullyEnriched ? TTL_FULL_SECONDS : TTL_PARTIAL_SECONDS;
 
   return {

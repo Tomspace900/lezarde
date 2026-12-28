@@ -894,6 +894,9 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         } else if (layer.id === 'park' && layer.type === 'fill') {
           // Warm botanical sage harmonized with limestone #FAF6EE & lifted 3D tree crowns
           map.setPaintProperty(layer.id, 'fill-color', '#DDE8D5');
+          // This layer also holds heritage perimeters (UNESCO, historic centres), which would paint
+          // whole city centres as lawns. Real urban parks come from `landcover`, tinted below.
+          map.setFilter(layer.id, ['in', ['get', 'class'], ['literal', ['national_park', 'nature_reserve']]]);
         } else if (layer.id === 'landcover_wood' && layer.type === 'fill') {
           map.setPaintProperty(layer.id, 'fill-color', '#CFDDC7');
         } else if (layer.id === 'water' && layer.type === 'fill') {

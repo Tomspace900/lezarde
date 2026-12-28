@@ -56,9 +56,11 @@ Active routes render in **two stacked layers**, so greenery can be sunny or shad
 - **Night**: in 3D the white base turns to dark navy (`#1B2940`) and the line to moonlit slate (`#9DB2CC`), so the route stays readable without glowing.
 
 ### 3D City Tones
-- **Measured first, invented last**: roofs take the tone seen in aerial imagery, façades a palette by era, use and material (`server/facades.ts`). Where no data exists, close variants of Pierre Blonde replace a single flat beige.
+- **One roof family per district**: frank, warm tiles, blue-grey zinc or slate, with slight variations between neighbours and no stray patches (`harmonizeRoofMaterials`). Walls stay Pierre Blonde, clearly lighter than roofs.
 - **Street depth**: narrow streets are darker than squares at any hour (baked sky view, `src/lib/sunEngine/skyView.ts`), kept light enough for street names to stay readable.
-- **Seasons**: deciduous crowns turn in autumn and are translucent in winter. The same foliage (`shared/season.ts`) drives the shade used to plan walks.
+- **Trees are always opaque and coloured**: green in summer, golden in autumn, soft olive in winter, never grey.
+- **Windows** are tone on tone, only visible up close, and never drawn on spires, domes or landmark towers.
+- **Seasons**: the same foliage (`shared/season.ts`) drives the shade used to plan walks.
 
 Desktop keeps a top-right corner stack `[Installer] [Legend] [(i)]` (with `(i)` tucked in the corner, opening downward only on tap/click). Mobile places the discreet visible `[Legend] [(i)]` stack (`Soleil · Parcs · Ombre`, or `Trajet · Parcs` when overcast) at **bottom-left directly above `SunDock`** (opposite `[Recentrer]`, with `(i)` opening upward cleanly), keeping `SunDock` clear and leaving the top under filters free of legend clutter. `RouteCard` mirrors the route split via a bottom-edge composition bar (`4px` unselected / `6px` selected: sun amber `#E8921A` / shade slate `#4A5D73`, with a half-height parks/forests strip `#4D7C5F` across their boundary) alongside concise 1-line metrics (`duration · km · D+ · % vert · % eau`) while spots stay directly on the 3D map. In **Frais / Fraîcheur** mode (`effectivePreference === 'shade'`), active `RouteCard` borders shift from `#E8921A` to `#4D7C5F`.
 

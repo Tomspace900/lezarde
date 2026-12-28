@@ -112,7 +112,9 @@ const STONE_HIGH = hexToLinearRgb(0xddcfba);
 
 const ROOF_SLATE = hexToLinearRgb(0x637180);
 const ROOF_TERRACOTTA = hexToLinearRgb(0xc2815d);
-const ROOF_METAL = hexToLinearRgb(0x8d9aa6);
+/** Tiles age differently from one roof to the next */
+const TERRACOTTA_TONES = [0xc58a69, 0xc99070, 0xbf8464, 0xcb9676, 0xc48c6e].map(hexToLinearRgb);
+const ROOF_METAL = hexToLinearRgb(0xa0a6ad);
 const ROOF_STONE = hexToLinearRgb(0xdfd0b8);
 
 /** Where no data gives a wall or roof tone: close, plausible variants instead of one flat beige */
@@ -142,10 +144,10 @@ function sampleWallColor(
 
   if (wallColorHex > 0) {
     const osmCol = hexToLinearRgb(wallColorHex);
-    lerpRgb(out, osmCol, 0.82, out);
+    lerpRgb(out, osmCol, 0.52, out);
     scaleRgb(out, 0.97 + deterministicHash(Math.round(cx * 0.5), Math.round(cz * 0.5)) * 0.06);
   } else {
-    lerpRgb(out, pickVariant(UNKNOWN_WALLS, Math.round(cx), Math.round(cz)), 0.6, out);
+    lerpRgb(out, pickVariant(UNKNOWN_WALLS, Math.round(cx), Math.round(cz)), 0.4, out);
   }
   return out;
 }
@@ -161,14 +163,14 @@ function sampleRoofColor(
 ): RGB {
   if (roofColorHex > 0) {
     const rc = hexToLinearRgb(roofColorHex);
-    lerpRgb(rc, ROOF_STONE, 0.08, out);
+    lerpRgb(rc, ROOF_STONE, 0.22, out);
     return out;
   }
 
   if (roofMat === 1) {
     copyRgb(ROOF_SLATE, out);
   } else if (roofMat === 2) {
-    copyRgb(ROOF_TERRACOTTA, out);
+    copyRgb(pickVariant(TERRACOTTA_TONES, Math.round(cx) + 5, Math.round(cz) + 11), out);
   } else if (roofMat === 3) {
     copyRgb(ROOF_METAL, out);
   } else if (roofMat === 4) {
@@ -333,6 +335,8 @@ function triangulateSimplePolygonXZ(ptsX: number[], ptsZ: number[]): number[] {
   }
   return out;
 }
+
+const LANDMARK_HEIGHT_M = 60;
 
 interface RingXZ {
   x: number[];
@@ -897,7 +901,9 @@ function buildBuildingsPacked(
     const eaveY = centroidRelY + eaveH;
 
     const seed01 = deterministicHash(Math.round(centroidX * 0.5) + 7, Math.round(centroidZ * 0.5) + 13);
-    const seedI8 = Math.max(-127, Math.min(127, Math.round((seed01 * 2 - 1) * 127)));
+    // -127 marks spires, domes and very tall volumes: the shader leaves them without windows
+    const isLandmark = roofShape === 1 || roofShape === 4 || h > LANDMARK_HEIGHT_M;
+    const seedI8 = isLandmark ? -127 : Math.round((seed01 * 2 - 1) * 120);
 
     sampleWallColor(h, wallColorHex, centroidX, centroidZ, wallCol);
     sampleRoofColor(roofShape, roofMat, roofColorHex, wallCol, centroidX, centroidZ, roofCol);

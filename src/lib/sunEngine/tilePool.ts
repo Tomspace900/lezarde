@@ -33,8 +33,6 @@ import {
 const TILE_REVEAL_MS = 320;
 const CONIFER_ARCHETYPE = 1;
 const TREE_DETAIL_RADIUS_M = 750;
-/** Under this foliage, crowns are drawn see-through */
-const BARE_BELOW_LEAF = 0.2;
 const TILE_FETCH_TIMEOUT_MS = 15_000;
 const WORKER_WATCHDOG_MS = 18_000;
 const _tmpMatrix = new THREE.Matrix4();
@@ -811,8 +809,6 @@ export class GpuTilePool {
     const useZoomFade = sharedUniforms.uZoomFade.value < 0.99;
     const allowTerrainCastAuto = usePerTileTerrainShadow && sunAltitudeDeg < 28;
     const enableEdges = this.resolveEnableEdges(qualityPreset);
-    const deciduousMaterial =
-      sharedUniforms.uLeaf.value < BARE_BELOW_LEAF ? materials.bareCrownMaterial : materials.canopyMaterial;
 
     for (const entry of this.tilePool.values()) {
       const distFocus = Math.hypot(entry.centerX - focusX, entry.centerZ - focusZ);
@@ -860,9 +856,6 @@ export class GpuTilePool {
 
       if (entry.hasTrees) {
         this.applyTreeLod(entry);
-        for (const tm of entry.treeMeshes) {
-          if (tm.arch !== CONIFER_ARCHETYPE) tm.mesh.material = deciduousMaterial;
-        }
         const showTrees = dbg.enableTrees && (entry.revealed ? entry.inRenderRange : false);
         for (const tm of entry.treeMeshes) {
           if (entry.revealed || !entry.inRenderRange || !dbg.enableTrees) {

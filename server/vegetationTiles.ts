@@ -6,7 +6,7 @@ import { fetchIgnWfsJson } from './ignClient.js';
 import { loadHeightRaster, loadInfraredRaster } from './ignRasters.js';
 import { coversWholeTile, detectTrees } from './lidarTrees.js';
 import { getCombinedZ14OverpassEnrichment } from './overpass.js';
-import { loadOrBuildCachedTile } from './tileCache.js';
+import { loadOrBuildCachedTile, peekOrWarmCachedTile } from './tileCache.js';
 import {
   isInFranceCoverage,
   lonLatToTile,
@@ -17,8 +17,12 @@ import {
   type TileCoord,
 } from './tiles.js';
 
-const VEG_TILE_VERSION = 'veg-v7';
+const VEG_TILE_VERSION = 'veg-v8';
 const TTL_VEG_FULL_SECONDS = 7 * 24 * 3600;
+const SURVEY_VERSION = 'lidar-v2';
+const TTL_SURVEY_SECONDS = 60 * 24 * 3600;
+/** The survey takes a few seconds in the background: pick it up on one of the next visits */
+const TTL_VEG_AWAITING_SURVEY_SECONDS = 60;
 const TTL_VEG_PARTIAL_SECONDS = 600; // 10 min on transient IGN/Overpass failure
 const MAX_TREES_PER_Z15_TILE = 420;
 /** LiDAR trees replace the scattered ones (up to 1,100 per tile), within the same GPU budget */
@@ -634,6 +638,7 @@ function rasterizeRings(rings: number[][], tile: TileCoord, size: number): Uint8
 
 /** Neighbouring crowns overlap, and a drawn crown is a bit narrower than its nominal radius */
 const CROWN_SPREAD = 1.15;
+const MAX_CROWN_RATIO = 0.52;
 
 type TreeSurvey =
   | { status: 'surveyed'; trees: CachedVegTree[] }
@@ -642,7 +647,6 @@ type TreeSurvey =
   | { status: 'failed' };
 
 async function surveyLidarTrees(z14Tile: TileCoord): Promise<TreeSurvey> {
-  if (!isInFranceCoverage(z14Tile.centerLat, z14Tile.centerLon)) return { status: 'uncovered' };
   try {
     // Buildings first: see `fetchIgnParentZ14`
     const footprints = await loadIgnFootprints(z14Tile);
@@ -673,7 +677,8 @@ async function surveyLidarTrees(z14Tile: TileCoord): Promise<TreeSurvey> {
         lonU6: Math.round((west + ((t.px + 0.5) / size) * (east - west)) * 1e6),
         latU6: Math.round((north - ((t.py + 0.5) / size) * (north - south)) * 1e6),
         h: Math.round(t.heightM * 10) / 10,
-        rad: Math.round(t.radiusM * CROWN_SPREAD * 10) / 10,
+        // A crown wider than its tree is tall is a clump of small trees, not one flat tree
+        rad: Math.round(Math.min(t.radiusM * CROWN_SPREAD, t.heightM * MAX_CROWN_RATIO) * 10) / 10,
         sp: 0,
       })),
     };
@@ -686,46 +691,59 @@ async function surveyLidarTrees(z14Tile: TileCoord): Promise<TreeSurvey> {
   }
 }
 
-const SPECIES_MATCH_M = 6;
+const SAME_TREE_M = 6;
+const MAX_CROWN_REACH_M = 11;
 
-/** Gives surveyed trees the species of the nearest OSM tree, or of the wood they stand in */
-function applySpecies(
+/**
+ * Surveyed trees, given the species of the closest OSM tree or of the wood they stand in, plus the
+ * OSM trees the survey missed (planted since the flight, or too slender to be measured).
+ */
+export function mergeTrees(
   surveyed: CachedVegTree[],
   osmTrees: CachedVegTree[],
-  coniferAt: (lonU6: number, latU6: number) => boolean,
+  isConiferWood: (lonU6: number, latU6: number) => boolean,
   mPerLon: number
-): void {
-  const cellLon = (SPECIES_MATCH_M / mPerLon) * 1e6;
-  const cellLat = (SPECIES_MATCH_M / METERS_PER_DEG_LAT) * 1e6;
-  const grid = new Map<string, CachedVegTree[]>();
-  for (const t of osmTrees) {
-    if (t.sp === 0) continue;
+): CachedVegTree[] {
+  const cellLon = (MAX_CROWN_REACH_M / mPerLon) * 1e6;
+  const cellLat = (MAX_CROWN_REACH_M / METERS_PER_DEG_LAT) * 1e6;
+  const merged: CachedVegTree[] = surveyed.map((t) => ({ ...t, sp: 0 }));
+  const matchM = new Array<number>(merged.length).fill(SAME_TREE_M);
+  const grid = new Map<string, number[]>();
+  merged.forEach((t, i) => {
     const key = `${Math.floor(t.lonU6 / cellLon)}_${Math.floor(t.latU6 / cellLat)}`;
     const bucket = grid.get(key);
-    if (bucket) bucket.push(t);
-    else grid.set(key, [t]);
-  }
-  for (const tree of surveyed) {
-    const gx = Math.floor(tree.lonU6 / cellLon);
-    const gy = Math.floor(tree.latU6 / cellLat);
-    let best = SPECIES_MATCH_M;
+    if (bucket) bucket.push(i);
+    else grid.set(key, [i]);
+  });
+
+  const missed: CachedVegTree[] = [];
+  for (const osm of osmTrees) {
+    const gx = Math.floor(osm.lonU6 / cellLon);
+    const gy = Math.floor(osm.latU6 / cellLat);
+    let isSeen = false;
     for (let x = gx - 1; x <= gx + 1; x++) {
       for (let y = gy - 1; y <= gy + 1; y++) {
-        for (const o of grid.get(`${x}_${y}`) ?? []) {
+        for (const i of grid.get(`${x}_${y}`) ?? []) {
           const d = Math.hypot(
-            ((o.lonU6 - tree.lonU6) / 1e6) * mPerLon,
-            ((o.latU6 - tree.latU6) / 1e6) * METERS_PER_DEG_LAT
+            ((osm.lonU6 - merged[i].lonU6) / 1e6) * mPerLon,
+            ((osm.latU6 - merged[i].latU6) / 1e6) * METERS_PER_DEG_LAT
           );
-          if (d < best) {
-            best = d;
-            tree.sp = o.sp;
+          // Already drawn: same trunk, or standing under this crown
+          if (d < Math.max(SAME_TREE_M, merged[i].rad)) isSeen = true;
+          if (d < matchM[i]) {
+            matchM[i] = d;
+            merged[i].sp = osm.sp;
           }
         }
       }
     }
-    if (tree.sp === 0 && coniferAt(tree.lonU6, tree.latU6)) tree.sp = 1;
-    else if (tree.sp === 0 && tree.h > 9 && tree.rad < tree.h * 0.13) tree.sp = 2;
+    if (!isSeen) missed.push(osm);
   }
+
+  merged.forEach((t, i) => {
+    if (matchM[i] === SAME_TREE_M && isConiferWood(t.lonU6, t.latU6)) t.sp = 1;
+  });
+  return [...merged, ...missed];
 }
 
 async function buildParentVegTile(
@@ -737,7 +755,12 @@ async function buildParentVegTile(
     fetchIgnVegetationZ14(z14Tile),
     fetchOpenFreeMapVegZ14(z14Tile),
     getCombinedZ14OverpassEnrichment(z14Tile, !inFrance),
-    surveyLidarTrees(z14Tile),
+    inFrance
+      ? peekOrWarmCachedTile<TreeSurvey>(`${SURVEY_VERSION}/${z14Tile.key}`, async () => {
+          const data = await surveyLidarTrees(z14Tile);
+          return { data, ttlSeconds: data.status === 'failed' ? TTL_VEG_PARTIAL_SECONDS : TTL_SURVEY_SECONDS };
+        })
+      : Promise.resolve<TreeSurvey>({ status: 'uncovered' }),
   ]);
   const ignWoods = ignResult ?? [];
 
@@ -994,18 +1017,22 @@ async function buildParentVegTile(
   }
 
   const complete =
-    osm !== null && ofmVeg.ok && ignResult !== null && survey.status !== 'failed';
-  const ttlSeconds = complete ? TTL_VEG_FULL_SECONDS : TTL_VEG_PARTIAL_SECONDS;
-  if (survey.status === 'surveyed') {
+    osm !== null && ofmVeg.ok && ignResult !== null && survey !== null && survey.status !== 'failed';
+  const ttlSeconds = complete
+    ? TTL_VEG_FULL_SECONDS
+    : survey === null
+      ? TTL_VEG_AWAITING_SURVEY_SECONDS
+      : TTL_VEG_PARTIAL_SECONDS;
+  if (survey?.status === 'surveyed') {
     const conifers = canopies.filter((c) => c.lt === 1);
-    applySpecies(
+    const surveyedTrees = mergeTrees(
       survey.trees,
       trees,
       (lonU6, latU6) => conifers.some((c) => isInsideCanopy(lonU6, latU6, c)),
       metersPerDegLonAt(z14Tile.centerLat)
     );
     return {
-      data: { complete, surveyed: true, canopies, trees: survey.trees, waters },
+      data: { complete, surveyed: true, canopies, trees: surveyedTrees, waters },
       ttlSeconds,
     };
   }

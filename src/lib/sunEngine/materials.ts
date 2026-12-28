@@ -34,13 +34,13 @@ const NIGHT_GROUND_COLOR = new THREE.Color(0x32435c);
 const SKY_SHADOW_TINT_DAY = new THREE.Color(0x6f9ad1);
 const SKY_SHADOW_TINT_GOLDEN = new THREE.Color(0x7c93c4);
 
-const MIDDAY_SHADOW_COLOR = new THREE.Color(0x2c3850);
+const MIDDAY_SHADOW_COLOR = new THREE.Color(0x243857);
 const GOLDEN_SHADOW_COLOR = new THREE.Color(0x2a4066);
 export const SUNNY_SHADOW_OPACITY = 0.30;
 
 /** Kept light on purpose: streets and their names must stay readable */
-const SKY_STRENGTH_SUNNY = 0.24;
-const SKY_STRENGTH_DIFFUSE = 0.36;
+const SKY_STRENGTH_SUNNY = 0.14;
+const SKY_STRENGTH_DIFFUSE = 0.28;
 
 const VEIL_NIGHT_COLOR = new THREE.Color(0x0f172a);
 const VEIL_OVERCAST_COLOR = new THREE.Color(0x334155);
@@ -149,8 +149,6 @@ export interface SunMaterials {
   canopyMaterial: THREE.MeshLambertMaterial;
   /** Same shader for conifers, which ignore the season */
   evergreenMaterial: THREE.MeshLambertMaterial;
-  /** Leafless crowns: translucent, hence drawn after the opaque scene */
-  bareCrownMaterial: THREE.MeshLambertMaterial;
   treeShadowDepthMaterial: THREE.MeshDepthMaterial;
   edgesMaterial: THREE.LineBasicMaterial;
   routeXrayCasingMat: THREE.MeshBasicMaterial;
@@ -253,7 +251,7 @@ gl_FragColor.rgb *= mix(1.0, contactAO, wallMask);
 if (wallMask > 0.01) {
   float streetSky = skyOpenness(vBldgWorldXZ + wN.xz * 3.0);
   float depthInStreet = 1.0 - smoothstep(0.0, 17.0, vRelHeight);
-  gl_FragColor.rgb *= 1.0 - 0.34 * (1.0 - streetSky) * depthInStreet * wallMask;
+  gl_FragColor.rgb *= 1.0 - 0.16 * (1.0 - streetSky) * depthInStreet * wallMask;
 }
 
 // 2. Sky-blue shadow bounce tint, sunlit sidewalk warm bounce & golden-hour rim lift
@@ -298,7 +296,7 @@ if (uMicroCraft > 0.5 && wallMask > 0.2 && detailFade > 0.01) {
     if (vRelHeight > 3.45) {
       float sharpness = 1.0 - smoothstep(0.22, 0.75, max(fwidth(horiz), fwidth(vRelHeight)));
       vec3 glass = gl_FragColor.rgb * vec3(0.60, 0.67, 0.76) + uSkyShadowTint * 0.03;
-      float glazing = winMask * (1.0 - uNightMix) * mix(0.06, 0.62, sharpness);
+      float glazing = winMask * (1.0 - uNightMix) * mix(0.04, 0.24, sharpness) * step(-0.97, vBldgSeed);
       gl_FragColor.rgb = mix(gl_FragColor.rgb, glass, glazing);
     }
 
@@ -546,8 +544,6 @@ transformed.y += aTerrainY * uTerrainMix;`
   const canopyMaterial = new THREE.MeshLambertMaterial(crownParams);
   const evergreenMaterial = new THREE.MeshLambertMaterial(crownParams);
   evergreenMaterial.defines = { EVERGREEN: '' };
-  const bareCrownMaterial = new THREE.MeshLambertMaterial({ ...crownParams, transparent: true });
-  bareCrownMaterial.defines = { BARE_CROWN: '' };
   canopyMaterial.onBeforeCompile = (shader) => {
     shader.uniforms.uFadeCenter = sharedUniforms.uFadeCenter;
     shader.uniforms.uFadeStart = sharedUniforms.uFadeStart;
@@ -687,17 +683,13 @@ vec3 botanicalTint = vTreeHue >= 0.0
   : mix(vec3(1.0), coolTint, -vTreeHue);
 diffuseColor.rgb *= mix(vec3(1.0), botanicalTint, vCrownMask);
 #ifndef EVERGREEN
-  // Autumn gold and rust first, then the warm grey of bare branches
-  float turning = uAutumn * (1.0 - uLeaf) * vCrownMask;
-#ifdef BARE_CROWN
-  // Twigs veil what stands behind them; the trunk stays solid
-  diffuseColor.a = mix(1.0, 0.52 + 0.16 * vCanopyDensity, vCrownMask);
-#endif
+  // Autumn gold first, then a soft olive: a hint of the season that keeps parks green and inviting
+  float turning = uAutumn * 4.0 * uLeaf * (1.0 - uLeaf) * vCrownMask;
   float crownLuma = dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
   vec3 autumnCrown = mix(vec3(1.95, 1.02, 0.30), vec3(1.75, 0.72, 0.26), clamp(vTreeHue * 0.5 + 0.5, 0.0, 1.0)) * crownLuma;
-  vec3 bareCrown = vec3(1.10, 0.96, 0.82) * (crownLuma * 0.62 + 0.03);
-  diffuseColor.rgb = mix(diffuseColor.rgb, autumnCrown, min(1.0, turning * 2.4));
-  diffuseColor.rgb = mix(diffuseColor.rgb, bareCrown, smoothstep(0.45, 1.0, 1.0 - uLeaf) * vCrownMask);
+  vec3 winterCrown = vec3(1.08, 1.04, 0.70) * crownLuma;
+  diffuseColor.rgb = mix(diffuseColor.rgb, autumnCrown, min(1.0, turning));
+  diffuseColor.rgb = mix(diffuseColor.rgb, winterCrown, 0.38 * smoothstep(0.45, 1.0, 1.0 - uLeaf) * vCrownMask);
 #endif
 
 float baseAO = mix(mix(0.90, 0.82, uZoomClose), 1.0, smoothstep(0.18, 0.62, vTreeLocalY));
@@ -719,7 +711,6 @@ if (cFade > 0.001) {
   };
 
   evergreenMaterial.onBeforeCompile = canopyMaterial.onBeforeCompile;
-  bareCrownMaterial.onBeforeCompile = canopyMaterial.onBeforeCompile;
 
   // Unified Layer-1 instanced shadow-proxy depth material (1 InstancedMesh per tile, respects uTerrainMix!)
   const treeShadowDepthMaterial = new THREE.MeshDepthMaterial();
@@ -822,7 +813,6 @@ ${BAYER_GLSL}`
     buildingDepthMaterial,
     canopyMaterial,
     evergreenMaterial,
-    bareCrownMaterial,
     treeShadowDepthMaterial,
     edgesMaterial,
     routeXrayCasingMat,
@@ -835,7 +825,6 @@ ${BAYER_GLSL}`
       buildingDepthMaterial.dispose();
       canopyMaterial.dispose();
       evergreenMaterial.dispose();
-      bareCrownMaterial.dispose();
       treeShadowDepthMaterial.dispose();
       edgesMaterial.dispose();
       routeXrayCasingMat.dispose();
