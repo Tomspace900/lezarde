@@ -50,6 +50,8 @@ const FALLBACK_LABEL = process.env.DEFAULT_START_LABEL ?? 'Bordeaux, France';
 const SERVER_ROUTE_CACHE_MAX = 100;
 const SERVER_ROUTE_CACHE_TTL_MS = 5 * 60 * 1000; // routes embed the weather, which follows live observations
 
+const SURVEY_RETRY_MS = 30_000;
+
 const BUILDING_WIRE_CACHE_MAX = 96;
 const BUILDING_WIRE_PARTIAL_TTL_MS = 60_000;
 
@@ -206,7 +208,9 @@ async function getNeighborhoodRouter(
       const oldest = neighborhoodCache.keys().next().value;
       if (oldest !== undefined) neighborhoodCache.delete(oldest);
     }
-    neighborhoodCache.set(key, { router, builtAt: Date.now() });
+    // Plan the next walks with the real trees as soon as their survey is ready
+    const ageMs = vRes.isSurveyPending ? NEIGHBORHOOD_CACHE_TTL_MS - SURVEY_RETRY_MS : 0;
+    neighborhoodCache.set(key, { router, builtAt: Date.now() - ageMs });
 
     return { router, tileCache };
   })();
@@ -538,11 +542,24 @@ export async function handleBuildingsRequest(request: Request): Promise<Response
         ...(vegRes.canopies.length > 0 ? { canopies: vegRes.canopies } : {}),
         ...(vegRes.trees.length > 0 ? { trees: vegRes.trees } : {}),
         ...(elevGrid ? { elevation: elevGrid } : {}),
+        ...(vegRes.isSurveyPending ? { treesPending: true } : {}),
         tileCache: cacheStatus,
       };
       // Pin a tile for days whenever every upstream source answered (including legitimately empty tiles)
       const isComplete = s3db && vegRes.complete && elevGrid !== undefined;
       const body = JSON.stringify(payload);
+      if (vegRes.isSurveyPending) {
+        // Provisional trees: the map asks again within seconds, no cache may answer in between
+        return new Response(body, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Tile-Cache': cacheStatus,
+            'X-Tile-Partial': '1',
+          },
+        });
+      }
       setCachedBuildingWire(wireKey, body, isComplete, now);
       return new Response(body, {
         status: 200,

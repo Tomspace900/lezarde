@@ -52,7 +52,7 @@ export interface WebGLSunLayer extends maplibregl.CustomLayerInterface {
   setActiveRoute: (loop: RouteLoop | null) => void;
   setLiveWalkVisuals: (active: boolean) => void;
   setWalkerCursor: (cursor: WalkerCursorState | null) => void;
-  upsertTile: (pack: BuildingsTilePack) => void;
+  upsertTile: (pack: BuildingsTilePack, url: string) => void;
   fetchAndUpsertTile: (tileKey: string, url: string, signal?: AbortSignal) => Promise<boolean>;
   hasTile: (tileKey: string) => boolean;
   setEnvironment: (params: SunEnvironmentParams) => void;
@@ -1048,8 +1048,8 @@ export function createWebGLSunLayer(): WebGLSunLayer {
       triggerRepaint();
     },
 
-    upsertTile(pack) {
-      tilePool.upsertTile(pack);
+    upsertTile(pack, url) {
+      tilePool.upsertTile(pack, url);
     },
 
     fetchAndUpsertTile(tileKey, url, signal) {

@@ -31,6 +31,7 @@ export interface TileWorkerResponse {
   error?: string;
   origin?: BuildingsOrigin;
   elevation?: TileElevationGrid;
+  treesPending?: boolean;
   result?: PackedTileGeometryResult;
 }
 
@@ -117,6 +118,7 @@ self.onmessage = (event: MessageEvent<TileWorkerRequest>) => {
         tileKey: pack.tileKey || tileKey,
         origin: pack.origin,
         elevation: pack.elevation,
+        treesPending: pack.treesPending,
         result,
       };
       self.postMessage(response, collectTransferables(result));

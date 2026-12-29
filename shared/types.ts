@@ -357,6 +357,8 @@ export interface BuildingsTilePack {
   canopies?: CompactCanopy[];
   trees?: CompactTrees;
   elevation?: TileElevationGrid;
+  /** Trees are provisional: the real ones are being surveyed, ask again in a few seconds */
+  treesPending?: boolean;
   tileCache?: 'HIT' | 'PARTIAL' | 'MISS';
 }
 

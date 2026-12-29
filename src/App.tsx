@@ -1029,7 +1029,7 @@ export function App() {
         }
         const ctrl = new AbortController();
         tileInFlightRef.current.set(nextTile.key, ctrl);
-        const url = `/api/buildings?z=${nextTile.z}&x=${nextTile.x}&y=${nextTile.y}&v=9`;
+        const url = `/api/buildings?z=${nextTile.z}&x=${nextTile.x}&y=${nextTile.y}&v=10`;
         const handle = mapRef.current;
         if (!handle) {
           tileInFlightRef.current.delete(nextTile.key);

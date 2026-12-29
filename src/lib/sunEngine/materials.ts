@@ -296,7 +296,7 @@ if (uMicroCraft > 0.5 && wallMask > 0.2 && detailFade > 0.01) {
     if (vRelHeight > 3.45) {
       float sharpness = 1.0 - smoothstep(0.22, 0.75, max(fwidth(horiz), fwidth(vRelHeight)));
       vec3 glass = gl_FragColor.rgb * vec3(0.60, 0.67, 0.76) + uSkyShadowTint * 0.03;
-      float glazing = winMask * (1.0 - uNightMix) * mix(0.04, 0.24, sharpness) * step(-0.97, vBldgSeed);
+      float glazing = winMask * (1.0 - uNightMix) * mix(0.04, 0.34, sharpness) * step(-0.97, vBldgSeed);
       gl_FragColor.rgb = mix(gl_FragColor.rgb, glass, glazing);
     }
 

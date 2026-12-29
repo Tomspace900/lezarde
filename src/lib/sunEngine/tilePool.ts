@@ -33,6 +33,8 @@ import {
 const TILE_REVEAL_MS = 320;
 const CONIFER_ARCHETYPE = 1;
 const TREE_DETAIL_RADIUS_M = 750;
+/** Surveying the trees of a new area takes 3 to 15 s on the server */
+const TREE_REFINE_DELAYS_MS = [5_000, 8_000, 15_000, 30_000] as const;
 const TILE_FETCH_TIMEOUT_MS = 15_000;
 const WORKER_WATCHDOG_MS = 18_000;
 const _tmpMatrix = new THREE.Matrix4();
@@ -170,6 +172,7 @@ export interface WorkerFetchResult {
   tileKey: string;
   origin: BuildingsOrigin;
   elevation?: TileElevationGrid;
+  treesPending?: boolean;
   built: PackedTileGeometryResult;
 }
 
@@ -270,6 +273,7 @@ export class TileGeometryWorkerPool {
       tileKey: pack.tileKey || tileKey,
       origin: pack.origin,
       elevation: pack.elevation,
+      treesPending: pack.treesPending,
       built: buildPackedTileGeometry({
         schemaVersion: pack.schemaVersion,
         buildings: pack.buildings,
@@ -336,6 +340,7 @@ export class TileGeometryWorkerPool {
           tileKey: msg.tileKey || tileKey,
           origin: msg.origin,
           elevation: msg.elevation,
+          treesPending: msg.treesPending,
           built: msg.result,
         };
       }
@@ -459,6 +464,7 @@ export class GpuTilePool {
   maxTilePoolSize = 84;
 
   private workerEpoch = 0;
+  private readonly refineTimers = new Set<number>();
   private workerPool: TileGeometryWorkerPool | null = null;
   private debugOverrides: PerfDebugOverrides = { ...DEFAULT_PERF_DEBUG_OVERRIDES };
   private effectiveLowPolyTrees = false;
@@ -503,6 +509,8 @@ export class GpuTilePool {
 
   disposeAllTiles(): void {
     this.workerEpoch++;
+    for (const timer of this.refineTimers) window.clearTimeout(timer);
+    this.refineTimers.clear();
     this.inFlightTileKeys.clear();
     for (const entry of this.tilePool.values()) {
       this.disposeTileEntry(entry);
@@ -1052,9 +1060,11 @@ export class GpuTilePool {
     tileKey: string,
     origin: BuildingsOrigin,
     elevation: TileElevationGrid | undefined,
-    built: PackedTileGeometryResult
+    built: PackedTileGeometryResult,
+    isRefinement = false
   ): boolean {
-    if (this.tilePool.has(tileKey)) return true;
+    const replaced = this.tilePool.get(tileKey);
+    if (replaced && !isRefinement) return true;
 
     const coords = this.ensureOriginCoversTile(origin);
     if (!coords) return false;
@@ -1093,7 +1103,7 @@ export class GpuTilePool {
     const activeCircleRadius = this.ctx.getActiveCircleRadius();
     const distFromFocus = Math.hypot(dx - focusX, dz - focusZ);
     const inRenderRange = distFromFocus <= activeCircleRadius + 720;
-    const revealDelayMs = hasAnyVisual
+    const revealDelayMs = hasAnyVisual && !isRefinement
       ? Math.min(140, Math.round((distFromFocus / 2400) * 140))
       : 0;
     const halfSpanM = Math.max(
@@ -1271,7 +1281,8 @@ export class GpuTilePool {
       tileMeterScale,
       centerX: dx,
       centerZ: dz,
-      addedAt: performance.now(),
+      // A refined tile takes its place at once, without growing out of the ground again
+      addedAt: performance.now() - (isRefinement ? TILE_REVEAL_MS + 1 : 0),
       revealDelayMs,
       revealed: !hasAnyVisual,
       inRenderRange,
@@ -1287,6 +1298,7 @@ export class GpuTilePool {
       this.conformTerrainMeshToMap(mapRef, tileEntry);
     }
 
+    if (replaced) this.disposeTileEntry(replaced);
     this.tilePool.set(tileKey, tileEntry);
 
     if (hasTerrain) {
@@ -1301,7 +1313,8 @@ export class GpuTilePool {
     return true;
   }
 
-  upsertTile(pack: BuildingsTilePack): void {
+  /** `url` lets provisional trees be refreshed later */
+  upsertTile(pack: BuildingsTilePack, url: string): void {
     if (this.tilePool.has(pack.tileKey) || this.inFlightTileKeys.has(pack.tileKey)) {
       return;
     }
@@ -1329,11 +1342,34 @@ export class GpuTilePool {
       .then((built) => {
         this.inFlightTileKeys.delete(pack.tileKey);
         if (myEpoch !== this.workerEpoch || !this.ctx.getMap()) return;
-        this.commitBuiltTile(pack.tileKey, pack.origin, pack.elevation, built);
+        const isCommitted = this.commitBuiltTile(pack.tileKey, pack.origin, pack.elevation, built);
+        if (isCommitted && pack.treesPending) this.scheduleTreeRefinement(pack.tileKey, url, 0);
       })
       .catch(() => {
         this.inFlightTileKeys.delete(pack.tileKey);
       });
+  }
+
+  /** Swaps provisional trees for the surveyed ones as soon as the server has them */
+  private scheduleTreeRefinement(tileKey: string, url: string, attempt: number): void {
+    if (attempt >= TREE_REFINE_DELAYS_MS.length) return;
+    // Spread requests: a first visit brings dozens of tiles at once
+    const delayMs = TREE_REFINE_DELAYS_MS[attempt] + Math.random() * 2_500;
+    const epoch = this.workerEpoch;
+    const timer = window.setTimeout(() => {
+      this.refineTimers.delete(timer);
+      void (async () => {
+        if (epoch !== this.workerEpoch || !this.tilePool.has(tileKey) || !this.workerPool) return;
+        const fetched = await this.workerPool.fetchAndBuild(tileKey, url).catch(() => null);
+        if (epoch !== this.workerEpoch || !this.tilePool.has(tileKey) || !this.ctx.getMap()) return;
+        if (!fetched || fetched.treesPending) {
+          this.scheduleTreeRefinement(tileKey, url, attempt + 1);
+          return;
+        }
+        this.commitBuiltTile(tileKey, fetched.origin, fetched.elevation, fetched.built, true);
+      })();
+    }, delayMs);
+    this.refineTimers.add(timer);
   }
 
   async fetchAndUpsertTile(
@@ -1359,6 +1395,7 @@ export class GpuTilePool {
           tileKey: pack.tileKey || tileKey,
           origin: pack.origin,
           elevation: pack.elevation,
+          treesPending: pack.treesPending,
           built: buildPackedTileGeometry({
             schemaVersion: pack.schemaVersion,
             buildings: pack.buildings,
@@ -1372,7 +1409,9 @@ export class GpuTilePool {
       if (!fetched || signal?.aborted || myEpoch !== this.workerEpoch || !this.ctx.getMap()) {
         return false;
       }
-      return this.commitBuiltTile(fetched.tileKey, fetched.origin, fetched.elevation, fetched.built);
+      const isCommitted = this.commitBuiltTile(fetched.tileKey, fetched.origin, fetched.elevation, fetched.built);
+      if (isCommitted && fetched.treesPending) this.scheduleTreeRefinement(tileKey, url, 0);
+      return isCommitted;
     } catch {
       return false;
     } finally {

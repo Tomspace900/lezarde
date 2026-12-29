@@ -17,12 +17,10 @@ import {
   type TileCoord,
 } from './tiles.js';
 
-const VEG_TILE_VERSION = 'veg-v8';
+const VEG_TILE_VERSION = 'veg-v9';
 const TTL_VEG_FULL_SECONDS = 7 * 24 * 3600;
 const SURVEY_VERSION = 'lidar-v2';
 const TTL_SURVEY_SECONDS = 60 * 24 * 3600;
-/** The survey takes a few seconds in the background: pick it up on one of the next visits */
-const TTL_VEG_AWAITING_SURVEY_SECONDS = 60;
 const TTL_VEG_PARTIAL_SECONDS = 600; // 10 min on transient IGN/Overpass failure
 const MAX_TREES_PER_Z15_TILE = 420;
 /** LiDAR trees replace the scattered ones (up to 1,100 per tile), within the same GPU budget */
@@ -746,34 +744,63 @@ export function mergeTrees(
   return [...merged, ...missed];
 }
 
+function isInsideCanopy(lonU6: number, latU6: number, c: CachedVegCanopy): boolean {
+  if (lonU6 < c.b[0] || lonU6 > c.b[2] || latU6 < c.b[1] || latU6 > c.b[3]) return false;
+  if (!pointInFlatRingU6(lonU6, latU6, c.r)) return false;
+  return !c.holes?.some((hole) => pointInFlatRingU6(lonU6, latU6, hole));
+}
+
+/**
+ * Vegetation of a z=14 tile, with the LiDAR trees as soon as they are known. The survey takes a few
+ * seconds and never delays the answer: until then `isSurveyPending` tells callers to ask again.
+ */
+async function loadParentVegTile(
+  z14Tile: TileCoord
+): Promise<{ value: CachedParentVegTile; hit: boolean; isSurveyPending: boolean }> {
+  const baseKey = `${VEG_TILE_VERSION}/${z14Tile.key}`;
+  const inFrance = isInFranceCoverage(z14Tile.centerLat, z14Tile.centerLon);
+  const [base, survey] = await Promise.all([
+    loadOrBuildCachedTile(baseKey, () => buildParentVegTile(z14Tile)),
+    inFrance
+      ? peekOrWarmCachedTile<TreeSurvey>(`${SURVEY_VERSION}/${z14Tile.key}`, async () => {
+          const data = await surveyLidarTrees(z14Tile);
+          const ttlSeconds = data.status === 'failed' ? TTL_VEG_PARTIAL_SECONDS : TTL_SURVEY_SECONDS;
+          return { data, ttlSeconds };
+        })
+      : Promise.resolve<TreeSurvey>({ status: 'uncovered' }),
+  ]);
+  if (survey?.status !== 'surveyed') {
+    const complete = base.value.complete && survey?.status === 'uncovered';
+    return { value: { ...base.value, complete }, hit: base.hit, isSurveyPending: survey === null };
+  }
+
+  const { value: merged } = await loadOrBuildCachedTile(`${baseKey}_${SURVEY_VERSION}`, async () => {
+    const conifers = base.value.canopies.filter((c) => c.lt === 1);
+    const trees = mergeTrees(
+      survey.trees,
+      base.value.trees,
+      (lonU6, latU6) => conifers.some((c) => isInsideCanopy(lonU6, latU6, c)),
+      metersPerDegLonAt(z14Tile.centerLat)
+    );
+    return {
+      data: { ...base.value, surveyed: true, trees },
+      ttlSeconds: base.value.complete ? TTL_VEG_FULL_SECONDS : TTL_VEG_PARTIAL_SECONDS,
+    };
+  });
+  return { value: merged, hit: base.hit, isSurveyPending: false };
+}
+
 async function buildParentVegTile(
   z14Tile: TileCoord
 ): Promise<{ data: CachedParentVegTile; ttlSeconds: number }> {
   const inFrance = isInFranceCoverage(z14Tile.centerLat, z14Tile.centerLon);
 
-  const [ignResult, ofmVeg, osm, survey] = await Promise.all([
+  const [ignResult, ofmVeg, osm] = await Promise.all([
     fetchIgnVegetationZ14(z14Tile),
     fetchOpenFreeMapVegZ14(z14Tile),
     getCombinedZ14OverpassEnrichment(z14Tile, !inFrance),
-    inFrance
-      ? peekOrWarmCachedTile<TreeSurvey>(`${SURVEY_VERSION}/${z14Tile.key}`, async () => {
-          const data = await surveyLidarTrees(z14Tile);
-          return { data, ttlSeconds: data.status === 'failed' ? TTL_VEG_PARTIAL_SECONDS : TTL_SURVEY_SECONDS };
-        })
-      : Promise.resolve<TreeSurvey>({ status: 'uncovered' }),
   ]);
   const ignWoods = ignResult ?? [];
-
-  const isInsideCanopy = (lonU6: number, latU6: number, c: CachedVegCanopy): boolean => {
-    if (lonU6 < c.b[0] || lonU6 > c.b[2] || latU6 < c.b[1] || latU6 > c.b[3]) return false;
-    if (!pointInFlatRingU6(lonU6, latU6, c.r)) return false;
-    if (c.holes) {
-      for (const h of c.holes) {
-        if (pointInFlatRingU6(lonU6, latU6, h)) return false;
-      }
-    }
-    return true;
-  };
 
   const waters = ofmVeg.waters;
 
@@ -1016,29 +1043,10 @@ async function buildParentVegTile(
     }
   }
 
-  const complete =
-    osm !== null && ofmVeg.ok && ignResult !== null && survey !== null && survey.status !== 'failed';
-  const ttlSeconds = complete
-    ? TTL_VEG_FULL_SECONDS
-    : survey === null
-      ? TTL_VEG_AWAITING_SURVEY_SECONDS
-      : TTL_VEG_PARTIAL_SECONDS;
-  if (survey?.status === 'surveyed') {
-    const conifers = canopies.filter((c) => c.lt === 1);
-    const surveyedTrees = mergeTrees(
-      survey.trees,
-      trees,
-      (lonU6, latU6) => conifers.some((c) => isInsideCanopy(lonU6, latU6, c)),
-      metersPerDegLonAt(z14Tile.centerLat)
-    );
-    return {
-      data: { complete, surveyed: true, canopies, trees: surveyedTrees, waters },
-      ttlSeconds,
-    };
-  }
+  const complete = osm !== null && ofmVeg.ok && ignResult !== null;
   return {
     data: { complete, canopies, trees, waters },
-    ttlSeconds,
+    ttlSeconds: complete ? TTL_VEG_FULL_SECONDS : TTL_VEG_PARTIAL_SECONDS,
   };
 }
 
@@ -1113,14 +1121,13 @@ function clipAndCompactLocalRing(
  */
 export async function loadVegetationForZ15Tile(
   tile: TileCoord
-): Promise<{ canopies: CompactCanopy[]; trees: CompactTrees; complete: boolean }> {
+): Promise<{ canopies: CompactCanopy[]; trees: CompactTrees; complete: boolean; isSurveyPending: boolean }> {
   const z14x = tile.z === 15 ? tile.x >> 1 : tile.x;
   const z14y = tile.z === 15 ? tile.y >> 1 : tile.y;
   const parentTile = makeTileCoord(z14x, z14y, TILE_ZOOM);
-  const key = `${VEG_TILE_VERSION}/${parentTile.key}`;
 
   try {
-    const res = await loadOrBuildCachedTile(key, () => buildParentVegTile(parentTile));
+    const res = await loadParentVegTile(parentTile);
     const parent = res.value;
 
     const originLon = tile.centerLon;
@@ -1269,10 +1276,10 @@ export async function loadVegetationForZ15Tile(
       trees.push(lx, ly, tr.h, tr.rad, tr.sp ?? 0);
     }
 
-    return { canopies, trees, complete: parent.complete };
+    return { canopies, trees, complete: parent.complete, isSurveyPending: res.isSurveyPending };
   } catch (err) {
     console.warn(`[VegetationTile] Failed for ${tile.key}:`, err instanceof Error ? err.message : err);
-    return { canopies: [], trees: [], complete: false };
+    return { canopies: [], trees: [], complete: false, isSurveyPending: false };
   }
 }
 
@@ -1316,18 +1323,18 @@ export async function loadVegetationForZ14Tiles(
   waters: LocalWaterPoly[];
   /** Local extents of the tiles whose trees all come from LiDAR */
   surveyedAreas: [number, number, number, number][];
+  isSurveyPending: boolean;
   cacheStatus: 'HIT' | 'PARTIAL' | 'MISS';
 }> {
   const loaded = await Promise.all(
     z14Tiles.map(async (t) => {
       const parentTile = t.z === TILE_ZOOM ? t : makeTileCoord(t.x >> 1, t.y >> 1, TILE_ZOOM);
-      const key = `${VEG_TILE_VERSION}/${parentTile.key}`;
-      try {
-        const res = await loadOrBuildCachedTile(key, () => buildParentVegTile(parentTile));
-        return { tile: parentTile, parent: res.value, hit: res.hit };
+          try {
+        const res = await loadParentVegTile(parentTile);
+        return { tile: parentTile, parent: res.value, hit: res.hit, isPending: res.isSurveyPending };
       } catch (err) {
         console.warn(`[VegetationTile z14] Skipped ${parentTile.key}:`, err instanceof Error ? err.message : err);
-        return { tile: parentTile, parent: null, hit: false };
+        return { tile: parentTile, parent: null, hit: false, isPending: false };
       }
     })
   );
@@ -1431,5 +1438,6 @@ export async function loadVegetationForZ14Tiles(
     }
   }
 
-  return { canopies, trees, waters, surveyedAreas, cacheStatus };
+  const isSurveyPending = loaded.some((item) => item.isPending);
+  return { canopies, trees, waters, surveyedAreas, isSurveyPending, cacheStatus };
 }

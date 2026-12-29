@@ -51,7 +51,6 @@ export interface WalkMapHandle {
   flyToPoint: (lat: number, lon: number, zoom?: number) => void;
   resetNorth: () => void;
   setBuildingFocus: (center: LatLon, radiusMeters: number, minBoundsSpanMeters?: number) => void;
-  upsertBuildingTile: (pack: BuildingsTilePack) => void;
   fetchAndUpsertBuildingTile: (tileKey: string, url: string, signal?: AbortSignal) => Promise<boolean>;
   hasBuildingTile: (tileKey: string) => boolean;
   getMapInstance: () => maplibregl.Map | null;
@@ -419,7 +418,7 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
     waterKey: '',
   });
   const pendingFocusRef = useRef<{ center: LatLon; radius: number } | null>(null);
-  const pendingTilesRef = useRef<Map<string, BuildingsTilePack>>(new Map());
+  const pendingTilesRef = useRef<Map<string, { pack: BuildingsTilePack; url: string }>>(new Map());
   const resolvedSkyCondition: SkyCondition =
     skyCondition ?? (!sun.isDay ? 'night' : hasDirectSun ? 'sunny' : 'overcast');
   const resolvedSunshineFactor =
@@ -596,13 +595,6 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       const zoom = mapRef.current ? mapRef.current.getZoom() : 15.6;
       sunLayerRef.current?.setCameraFocus(center, radiusMeters, zoom, true);
     },
-    upsertBuildingTile: (pack: BuildingsTilePack) => {
-      if (sunLayerRef.current) {
-        sunLayerRef.current.upsertTile(pack);
-      } else {
-        pendingTilesRef.current.set(pack.tileKey, pack);
-      }
-    },
     fetchAndUpsertBuildingTile: async (tileKey: string, url: string, signal?: AbortSignal) => {
       if (sunLayerRef.current) {
         return sunLayerRef.current.fetchAndUpsertTile(tileKey, url, signal);
@@ -619,9 +611,9 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
         if (signal?.aborted || !Array.isArray(pack?.buildings)) return false;
         const mountedLayer = sunLayerRef.current as WebGLSunLayer | null;
         if (mountedLayer) {
-          mountedLayer.upsertTile(pack);
+          mountedLayer.upsertTile(pack, url);
         } else {
-          pendingTilesRef.current.set(pack.tileKey || tileKey, pack);
+          pendingTilesRef.current.set(pack.tileKey || tileKey, { pack, url });
         }
         return true;
       } catch {
@@ -1337,8 +1329,8 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
       layer.setActiveRoute(latestActiveLoopRef.current);
     }
     if (pendingTilesRef.current.size > 0) {
-      for (const pack of pendingTilesRef.current.values()) {
-        layer.upsertTile(pack);
+      for (const { pack, url } of pendingTilesRef.current.values()) {
+        layer.upsertTile(pack, url);
       }
       pendingTilesRef.current.clear();
     }
