@@ -87,6 +87,7 @@ export interface SharedSunUniforms {
   uPreviewLiveSun: { value: number };
   uLeaf: { value: number };
   uAutumn: { value: number };
+  uContactAoOpacity: { value: number };
 }
 
 export function createSharedSunUniforms(): SharedSunUniforms {
@@ -115,6 +116,7 @@ export function createSharedSunUniforms(): SharedSunUniforms {
     uPreviewLiveSun: { value: 0.0 },
     uLeaf: { value: 1.0 },
     uAutumn: { value: 0.0 },
+    uContactAoOpacity: { value: 0.10 },
   };
 }
 
@@ -129,8 +131,11 @@ export interface SunMaterials {
   evergreenMaterial: THREE.MeshLambertMaterial;
   treeShadowDepthMaterial: THREE.MeshDepthMaterial;
   edgesMaterial: THREE.LineBasicMaterial;
+  contactAoMaterial: THREE.ShaderMaterial;
   routeXrayCasingMat: THREE.MeshBasicMaterial;
   routeXrayCoreMat: THREE.MeshBasicMaterial;
+  routeOccCasingMat: THREE.MeshBasicMaterial;
+  routeOccCoreMat: THREE.MeshBasicMaterial;
   routeCasingShadowMat: THREE.ShadowMaterial;
   routeCoreShadowMat: THREE.ShadowMaterial;
   dispose: () => void;
@@ -239,37 +244,59 @@ if (uMicroCraft > 0.5) {
 float goldenRim = smoothstep(-0.08, 0.65, ndl) * uGoldenMix * uSunActive * smoothstep(0.8, 7.5, vRelHeight);
 gl_FragColor.rgb += vec3(0.98, 0.58, 0.22) * (0.11 * goldenRim);
 
-// 3. Architectural micro-craft: plinth, story cornices, daytime fenestration rhythm & night windows
+// 3. Architectural micro-craft: 4-profile typology (windowless, houses, classic urban, modern)
 float detailFade = 1.0 - smoothstep(uEdgeFadeEnd * 0.52, uEdgeFadeEnd * 0.98, bDist);
 if (uMicroCraft > 0.5 && wallMask > 0.2 && detailFade > 0.01) {
-  // Ground-floor stone plinth (0 .. 3.35m) + crisp 12cm horizontal stringcourse shadow
-  float plinthTone = mix(0.975, 1.0, smoothstep(3.22, 3.38, vRelHeight));
-  float stringcourse = 1.0 - smoothstep(0.0, 0.14, abs(vRelHeight - 3.35));
-  gl_FragColor.rgb *= mix(1.0, plinthTone, wallMask * detailFade * uZoomClose);
-  gl_FragColor.rgb *= 1.0 - 0.055 * stringcourse * wallMask * detailFade * uZoomClose;
+  float hasWindows = step(-0.78, vBldgSeed);
+  bool isHouse = vBldgSeed >= -0.78 && vBldgSeed < -0.26;
+  bool isModern = vBldgSeed >= 0.38;
 
-  if (vRelHeight > 2.3) {
-    float floorIdx = floor(vRelHeight / 3.15);
-    float floorFrac = fract(vRelHeight / 3.15);
-    float cornice = 1.0 - smoothstep(0.0, 0.085, floorFrac) * (1.0 - smoothstep(0.92, 1.0, floorFrac));
-    gl_FragColor.rgb *= 1.0 - 0.048 * cornice * wallMask * detailFade * (1.0 - uNightMix * 0.5);
+  float floorH = isHouse ? 2.85 : (isModern ? 3.35 : 3.2);
+  float colW = isHouse ? 3.8 : (isModern ? 2.95 : 2.55);
+  float uMin = isHouse ? 0.34 : (isModern ? 0.20 : 0.31);
+  float uMax = isHouse ? 0.66 : (isModern ? 0.80 : 0.69);
+  float vMin = isHouse ? 0.24 : (isModern ? 0.26 : 0.18);
+  float vMax = isHouse ? 0.74 : (isModern ? 0.74 : 0.82);
+  float plinthH = isHouse ? 0.0 : (isModern ? 3.6 : 3.55);
+  float corniceStrength = isHouse ? 0.0 : (isModern ? 0.032 : 0.045);
+  float winMinY = isHouse ? 1.6 : (isModern ? 3.6 : 3.55);
+  float bayScale = isHouse ? 0.82 : 1.0;
 
-    // Distance along the façade itself, whatever its orientation
-    float horiz = dot(vBldgWorldXZ, normalize(vec2(-wN.z, wN.x)));
-    float colIdx = floor(horiz / 2.8);
-    float colFrac = fract(horiz / 2.8);
-    float paneU = smoothstep(0.18, 0.27, colFrac) * (1.0 - smoothstep(0.73, 0.82, colFrac));
-    float paneV = smoothstep(0.22, 0.32, floorFrac) * (1.0 - smoothstep(0.74, 0.84, floorFrac));
-    float notLandmark = step(-0.97, vBldgSeed);
-    float winMask = paneU * paneV * wallMask * detailFade * notLandmark;
+  // Ground-floor stone plinth + crisp 12cm horizontal stringcourse shadow (urban & modern only)
+  if (hasWindows > 0.5 && plinthH > 0.1) {
+    float plinthTone = mix(0.975, 1.0, smoothstep(plinthH - 0.13, plinthH + 0.03, vRelHeight));
+    float stringcourse = 1.0 - smoothstep(0.0, 0.14, abs(vRelHeight - plinthH));
+    gl_FragColor.rgb *= mix(1.0, plinthTone, wallMask * detailFade * uZoomClose);
+    gl_FragColor.rgb *= 1.0 - 0.055 * stringcourse * wallMask * detailFade * uZoomClose;
+  }
 
-    // Subtle 3% recessed mineral bay rhythm in daytime on upper stories (anti-aliased via uZoomClose)
-    if (vRelHeight > 3.45) {
-      gl_FragColor.rgb *= 1.0 - 0.032 * winMask * uZoomClose * (1.0 - uNightMix);
+  // Distance along the façade itself, whatever its orientation (evaluated before branch for clean derivatives)
+  float horiz = dot(vBldgWorldXZ, normalize(vec2(-wN.z, wN.x)));
+  float winSharpness = 1.0 - smoothstep(0.32, 1.05, max(fwidth(horiz), fwidth(vRelHeight)));
+
+  if (hasWindows > 0.5 && vRelHeight > winMinY) {
+    float floorIdx = floor(vRelHeight / floorH);
+    float floorFrac = fract(vRelHeight / floorH);
+    if (corniceStrength > 0.001) {
+      float cornice = 1.0 - smoothstep(0.0, 0.085, floorFrac) * (1.0 - smoothstep(0.92, 1.0, floorFrac));
+      gl_FragColor.rgb *= 1.0 - corniceStrength * cornice * wallMask * detailFade * (1.0 - uNightMix * 0.5);
     }
 
+    float colIdx = floor(horiz / colW);
+    float colFrac = fract(horiz / colW);
+    float paneU = smoothstep(uMin, uMin + 0.07, colFrac) * (1.0 - smoothstep(uMax - 0.07, uMax, colFrac));
+    float paneV = smoothstep(vMin, vMin + 0.07, floorFrac) * (1.0 - smoothstep(vMax - 0.07, vMax, floorFrac));
+    float winMask = paneU * paneV * wallMask * detailFade * hasWindows;
+
+    // Warm recessed architectural facade windows in daytime (derivative anti-aliased)
+    float lintel = smoothstep(vMax - 0.08, vMax, floorFrac) * (1.0 - smoothstep(vMax, vMax + 0.05, floorFrac)) * paneU * wallMask * detailFade * hasWindows;
+    float bayAmount = winMask * (1.0 - uNightMix) * mix(0.10, 0.52, winSharpness) * bayScale;
+    vec3 recessTone = gl_FragColor.rgb * vec3(0.46, 0.49, 0.54);
+    gl_FragColor.rgb = mix(gl_FragColor.rgb, recessTone, bayAmount);
+    gl_FragColor.rgb *= 1.0 - 0.12 * lintel * winSharpness * (1.0 - uNightMix);
+
     if (uNightMix > 0.04 && winMask > 0.01) {
-      float rnd = lezardeWinHash(vec3(colIdx, floorIdx, floor(vBldgSeed * 53.0)));
+      float rnd = lezardeWinHash(vec3(colIdx, floorIdx, floor(fract(vBldgSeed * 19.7 + 1.3) * 53.0)));
       float lit = step(0.68, rnd);
       float warmth = fract(rnd * 17.3);
       vec3 winGlow = mix(vec3(1.0, 0.65, 0.26), vec3(1.0, 0.86, 0.54), warmth);
@@ -321,8 +348,12 @@ function createRouteShadowMaterial(
     color: isCasing ? 0x1a2842 : 0x4a5d73,
     opacity: isCasing ? 0.3 : 0.94,
     transparent: true,
-    depthTest: false,
+    depthTest: true,
+    depthFunc: THREE.LessEqualDepth,
     depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -6,
+    polygonOffsetUnits: -12,
     side: THREE.DoubleSide,
   });
   mat.onBeforeCompile = (shader) => {
@@ -338,7 +369,16 @@ uniform float uRouteMetersPerPx;`
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
+vec3 routeCenter = transformed;
 transformed.xz += aExtrude.xz * (aExtrude.y * uRouteMetersPerPx);`
+      )
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+vec4 routeCenterClip = projectionMatrix * (modelViewMatrix * vec4(routeCenter, 1.0));
+if (routeCenterClip.w > 0.001) {
+  gl_Position.z = (routeCenterClip.z / routeCenterClip.w) * gl_Position.w;
+}`
       );
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', '#include <common>\nuniform float uZoomFade;')
@@ -353,15 +393,20 @@ transformed.xz += aExtrude.xz * (aExtrude.y * uRouteMetersPerPx);`
 
 function createRouteXrayMaterial(
   sharedUniforms: SharedSunUniforms,
-  isCasing: boolean
+  isCasing: boolean,
+  occluded: boolean
 ): THREE.MeshBasicMaterial {
   const mat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     vertexColors: true,
     transparent: true,
     opacity: isCasing ? 0.96 : 1.0,
-    depthTest: false,
+    depthTest: true,
+    depthFunc: occluded ? THREE.GreaterDepth : THREE.LessEqualDepth,
     depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -6,
+    polygonOffsetUnits: -12,
     side: THREE.DoubleSide,
     toneMapped: false,
   });
@@ -370,6 +415,9 @@ function createRouteXrayMaterial(
     shader.uniforms.uZoomFade = sharedUniforms.uZoomFade;
     shader.uniforms.uNightMix = sharedUniforms.uNightMix;
     shader.uniforms.uNightColor = { value: isCasing ? ROUTE_BASE_NIGHT_COLOR : ROUTE_LINE_NIGHT_COLOR };
+    if (occluded) {
+      shader.uniforms.uZoom = sharedUniforms.uZoom;
+    }
     if (!isCasing) {
       shader.uniforms.uPreviewLiveSun = sharedUniforms.uPreviewLiveSun;
       shader.uniforms.uSunColor = { value: ROUTE_LINE_SUN_LINEAR };
@@ -377,21 +425,50 @@ function createRouteXrayMaterial(
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
-        `#include <common>
+        occluded
+          ? `#include <common>
+attribute vec3 aExtrude;
+attribute float aDist;
+uniform float uRouteMetersPerPx;
+uniform float uZoom;
+varying float vRouteDist;`
+          : `#include <common>
 attribute vec3 aExtrude;
 uniform float uRouteMetersPerPx;`
       )
       .replace(
         '#include <begin_vertex>',
-        `#include <begin_vertex>
+        occluded
+          ? `#include <begin_vertex>
+vec3 routeCenter = transformed;
+float slim = mix(1.0, 0.82, smoothstep(14.8, 15.8, uZoom));
+transformed.xz += aExtrude.xz * (aExtrude.y * slim * uRouteMetersPerPx);
+vRouteDist = aDist;`
+          : `#include <begin_vertex>
+vec3 routeCenter = transformed;
 transformed.xz += aExtrude.xz * (aExtrude.y * uRouteMetersPerPx);`
+      )
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+vec4 routeCenterClip = projectionMatrix * (modelViewMatrix * vec4(routeCenter, 1.0));
+if (routeCenterClip.w > 0.001) {
+  gl_Position.z = (routeCenterClip.z / routeCenterClip.w) * gl_Position.w;
+}`
       );
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
-        isCasing
-          ? '#include <common>\nuniform float uZoomFade;\nuniform float uNightMix;\nuniform vec3 uNightColor;'
-          : '#include <common>\nuniform float uZoomFade;\nuniform float uNightMix;\nuniform vec3 uNightColor;\nuniform float uPreviewLiveSun;\nuniform vec3 uSunColor;'
+        `#include <common>
+uniform float uZoomFade;
+uniform float uNightMix;
+uniform vec3 uNightColor;${
+          isCasing ? '' : '\nuniform float uPreviewLiveSun;\nuniform vec3 uSunColor;'
+        }${
+          occluded
+            ? '\nuniform float uZoom;\nvarying float vRouteDist;'
+            : ''
+        }`
       )
       // After dark a white base glares: dim it, keep greenery readable, and let the line carry the route.
       // During live 3D Play preview with active sun shadows, show sunlit orange base so live GPU shadows paint shade.
@@ -409,11 +486,20 @@ diffuseColor.rgb = mix(diffuseColor.rgb, uNightColor, uNightMix);`
       // Opaque well before the buildings: the native 2D route line is already gone at that zoom
       .replace(
         '#include <fog_fragment>',
-        'gl_FragColor.a *= smoothstep(0.0, 0.1, uZoomFade);\n#include <fog_fragment>'
+        occluded
+          ? `gl_FragColor.a *= smoothstep(0.0, 0.1, uZoomFade);
+float xrayMix = smoothstep(14.8, 15.8, uZoom);
+float dashCycle = fract(vRouteDist / 10.0);
+float dashMask = smoothstep(0.0, 0.06, dashCycle) * (1.0 - smoothstep(0.58, 0.64, dashCycle));
+float occOpacity = mix(${isCasing ? '0.86' : '0.95'}, ${isCasing ? '0.40' : '0.80'}, xrayMix);
+gl_FragColor.a *= mix(1.0, dashMask, xrayMix) * occOpacity;
+#include <fog_fragment>`
+          : 'gl_FragColor.a *= smoothstep(0.0, 0.1, uZoomFade);\n#include <fog_fragment>'
       );
   };
-  // Both layers share this callback's source: without distinct keys Three.js would reuse one program
-  mat.customProgramCacheKey = () => (isCasing ? 'route-base' : 'route-line');
+  // All 4 variants share this callback's source: distinct keys prevent Three.js from reusing one program
+  mat.customProgramCacheKey = () =>
+    `${isCasing ? 'route-base' : 'route-line'}-${occluded ? 'occ' : 'front'}`;
   return mat;
 }
 
@@ -433,8 +519,8 @@ export function createSunMaterials(sharedUniforms: SharedSunUniforms): SunMateri
     transparent: true,
     depthWrite: false,
     polygonOffset: true,
-    polygonOffsetFactor: -2,
-    polygonOffsetUnits: -4,
+    polygonOffsetFactor: -6,
+    polygonOffsetUnits: -12,
   });
   shadowPlaneMaterial.onBeforeCompile = (shader) => {
     shader.uniforms.uShadowCenter = sharedUniforms.uShadowCenter;
@@ -741,8 +827,58 @@ gl_Position = projectionMatrix * mvPosition;`
       );
   };
 
-  const routeXrayCasingMat = createRouteXrayMaterial(sharedUniforms, true);
-  const routeXrayCoreMat = createRouteXrayMaterial(sharedUniforms, false);
+  const contactAoMaterial = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -4,
+    polygonOffsetUnits: -8,
+    uniforms: {
+      uTerrainMix: sharedUniforms.uTerrainMix,
+      uContactAoOpacity: sharedUniforms.uContactAoOpacity,
+      uFadeCenter: sharedUniforms.uFadeCenter,
+      uFadeStart: sharedUniforms.uFadeStart,
+      uFadeEnd: sharedUniforms.uFadeEnd,
+      uZoomFade: sharedUniforms.uZoomFade,
+    },
+    vertexShader: `
+      attribute float aTerrainY;
+      attribute float aAlpha;
+      uniform float uTerrainMix;
+      varying float vAlpha;
+      varying vec2 vWorldXZ;
+      void main() {
+        vec3 transformed = position;
+        transformed.y += aTerrainY * uTerrainMix;
+        vec4 worldPos = modelMatrix * vec4(transformed, 1.0);
+        vAlpha = aAlpha;
+        vWorldXZ = worldPos.xz;
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: `
+      uniform float uContactAoOpacity;
+      uniform vec2 uFadeCenter;
+      uniform float uFadeStart;
+      uniform float uFadeEnd;
+      uniform float uZoomFade;
+      varying float vAlpha;
+      varying vec2 vWorldXZ;
+      void main() {
+        float falloff = vAlpha * vAlpha;
+        float distFade = 1.0 - smoothstep(uFadeStart * 0.85, uFadeEnd * 0.96, length(vWorldXZ - uFadeCenter));
+        float alpha = falloff * uContactAoOpacity * distFade * uZoomFade;
+        gl_FragColor = vec4(0.16, 0.22, 0.30, alpha);
+      }
+    `,
+  });
+
+  const routeXrayCasingMat = createRouteXrayMaterial(sharedUniforms, true, false);
+  const routeXrayCoreMat = createRouteXrayMaterial(sharedUniforms, false, false);
+  const routeOccCasingMat = createRouteXrayMaterial(sharedUniforms, true, true);
+  const routeOccCoreMat = createRouteXrayMaterial(sharedUniforms, false, true);
   const routeCasingShadowMat = createRouteShadowMaterial(sharedUniforms, true);
   const routeCoreShadowMat = createRouteShadowMaterial(sharedUniforms, false);
 
@@ -756,8 +892,11 @@ gl_Position = projectionMatrix * mvPosition;`
     evergreenMaterial,
     treeShadowDepthMaterial,
     edgesMaterial,
+    contactAoMaterial,
     routeXrayCasingMat,
     routeXrayCoreMat,
+    routeOccCasingMat,
+    routeOccCoreMat,
     routeCasingShadowMat,
     routeCoreShadowMat,
     dispose() {
@@ -768,8 +907,11 @@ gl_Position = projectionMatrix * mvPosition;`
       evergreenMaterial.dispose();
       treeShadowDepthMaterial.dispose();
       edgesMaterial.dispose();
+      contactAoMaterial.dispose();
       routeXrayCasingMat.dispose();
       routeXrayCoreMat.dispose();
+      routeOccCasingMat.dispose();
+      routeOccCoreMat.dispose();
       routeCasingShadowMat.dispose();
       routeCoreShadowMat.dispose();
       shadowPlaneMaterial.dispose();
@@ -845,6 +987,7 @@ export function applyAtmosphereEnvironment(
     tmpVeilColor.copy(VEIL_NIGHT_COLOR);
     veilOpacity = 0.62 * nightFactor;
     materials.edgesMaterial.opacity = 0.18;
+    sharedUniforms.uContactAoOpacity.value = 0.0;
   } else if (skyCondition === 'rain') {
     nextCastShadow = false;
     sunIntensity = 0.25 * sunVisibility;
@@ -857,6 +1000,7 @@ export function applyAtmosphereEnvironment(
     tmpVeilColor.copy(VEIL_RAIN_COLOR).lerp(VEIL_NIGHT_COLOR, nightFactor);
     veilOpacity = Math.max(0.14, 0.54 * nightFactor);
     materials.edgesMaterial.opacity = 0.14;
+    sharedUniforms.uContactAoOpacity.value = 0.16 * (1 - nightFactor);
   } else if (skyCondition === 'overcast') {
     nextCastShadow = false;
     sunIntensity = 0.35 * sunVisibility;
@@ -869,6 +1013,7 @@ export function applyAtmosphereEnvironment(
     tmpVeilColor.copy(VEIL_OVERCAST_COLOR).lerp(VEIL_NIGHT_COLOR, nightFactor);
     veilOpacity = Math.max(0.09, 0.54 * nightFactor);
     materials.edgesMaterial.opacity = 0.15;
+    sharedUniforms.uContactAoOpacity.value = 0.16 * (1 - nightFactor);
   } else if (skyCondition === 'partly-cloudy') {
     nextCastShadow = sunVisibility > 0.05;
     sunIntensity = (0.95 + 1.55 * sf) * sunVisibility;
@@ -887,6 +1032,7 @@ export function applyAtmosphereEnvironment(
     tmpVeilColor.copy(VEIL_NIGHT_COLOR);
     veilOpacity = 0.54 * nightFactor;
     materials.edgesMaterial.opacity = 0.16;
+    sharedUniforms.uContactAoOpacity.value = THREE.MathUtils.lerp(0.14, 0.09, sf) * (1 - nightFactor);
   } else {
     nextCastShadow = sunVisibility > 0.05;
     sunIntensity = 2.75 * sunVisibility;
@@ -905,12 +1051,15 @@ export function applyAtmosphereEnvironment(
     tmpVeilColor.copy(VEIL_NIGHT_COLOR);
     veilOpacity = 0.54 * nightFactor;
     materials.edgesMaterial.opacity = 0.16;
+    sharedUniforms.uContactAoOpacity.value = 0.08 * (1 - nightFactor);
   }
 
   sharedUniforms.uSunActive.value = nextCastShadow ? sf * sunVisibility : 0;
 
   sunLight.intensity = sunIntensity;
   sunLight.shadow.intensity = nextCastShadow ? 1 : 0;
+  const lowSunSoftness = 1 - smoothstep(4.0, 16.0, altDeg);
+  sunLight.shadow.radius = 2.05 + lowSunSoftness * 0.85;
 
   hemiLight.color.copy(tmpSkyColor);
   hemiLight.groundColor.copy(tmpGroundColor);

@@ -41,6 +41,9 @@ export interface PackedTileGeometryResult {
   bldgColors: Uint8Array;
   edgePositions: Float32Array;
   edgeTerrainY: Float32Array;
+  aoPositions: Float32Array;
+  aoTerrainY: Float32Array;
+  aoAlphas: Float32Array;
   terrainPositions: Float32Array;
   terrainNormals: Int8Array;
   terrainIndices: Uint16Array;
@@ -330,6 +333,9 @@ function triangulateSimplePolygonXZ(ptsX: number[], ptsZ: number[]): number[] {
 }
 
 const LANDMARK_HEIGHT_M = 60;
+const AO_SKIRT_WIDTH_M = 2.6;
+const AO_SKIRT_MITER_MAX = 1.45;
+const AO_SKIRT_FLAT_Y = 0.18;
 
 interface RingXZ {
   x: number[];
@@ -775,6 +781,9 @@ function buildBuildingsPacked(
   bldgColors: Uint8Array;
   edgePositions: Float32Array;
   edgeTerrainY: Float32Array;
+  aoPositions: Float32Array;
+  aoTerrainY: Float32Array;
+  aoAlphas: Float32Array;
 } {
   const { buildings, elevation } = input;
   if (!buildings || buildings.length === 0) {
@@ -785,12 +794,18 @@ function buildBuildingsPacked(
       bldgColors: new Uint8Array(0),
       edgePositions: new Float32Array(0),
       edgeTerrainY: new Float32Array(0),
+      aoPositions: new Float32Array(0),
+      aoTerrainY: new Float32Array(0),
+      aoAlphas: new Float32Array(0),
     };
   }
 
   const builder = new PackedMeshBuilder(Math.max(1024, buildings.length * 18));
   const edgePositions: number[] = [];
   const edgeTerrainY: number[] = [];
+  const aoPositions: number[] = [];
+  const aoTerrainY: number[] = [];
+  const aoAlphas: number[] = [];
 
   const wallCol: RGB = { r: 0, g: 0, b: 0 };
   const roofCol: RGB = { r: 0, g: 0, b: 0 };
@@ -865,6 +880,7 @@ function buildBuildingsPacked(
     }
     if (Math.abs(area2) < 0.5) continue;
 
+    const bldgArea = Math.abs(area2) * 0.5;
     const centroidX = cxSum / (3 * area2);
     const centroidZ = czSum / (3 * area2);
 
@@ -894,9 +910,27 @@ function buildBuildingsPacked(
     const eaveY = centroidRelY + eaveH;
 
     const seed01 = deterministicHash(Math.round(centroidX * 0.5) + 7, Math.round(centroidZ * 0.5) + 13);
-    // -127 marks spires, domes and very tall volumes: the shader leaves them without windows
-    const isLandmark = roofShape === 1 || roofShape === 4 || h > LANDMARK_HEIGHT_M;
-    const seedI8 = isLandmark ? -127 : Math.round((seed01 * 2 - 1) * 120);
+    // Encode 4 architectural profiles into Int8 aBldgMeta (normalized -1..+1, 0 extra vertex bytes):
+    //   Band 0 (-127,      < -0.78)      : Windowless (landmarks/spires/domes, annexes, large low sheds)
+    //   Band 1 (-92..-40,  -0.78..-0.26) : Houses & pavilions
+    //   Band 2 (-30..+42,  -0.26..+0.38) : Classic urban / town buildings
+    //   Band 3 (+52..+120, >= +0.38)     : Modern / tall blocks
+    const isWindowless =
+      roofShape === 1 ||
+      roofShape === 4 ||
+      h > LANDMARK_HEIGHT_M ||
+      eaveH < 4.8 ||
+      (eaveH <= 11.0 && bldgArea > 750);
+    const isHouse = !isWindowless && eaveH <= 9.5 && (bldgArea < 240 || roofShape > 0);
+    const isClassicUrban =
+      !isWindowless && !isHouse && eaveH <= 22.0 && !(roofShape === 0 && bldgArea > 550);
+    const seedI8 = isWindowless
+      ? -127
+      : isHouse
+        ? Math.round(-92 + seed01 * 52)
+        : isClassicUrban
+          ? Math.round(-30 + seed01 * 72)
+          : Math.round(52 + seed01 * 68);
 
     sampleWallColor(h, wallColorHex, centroidX, centroidZ, wallCol);
     sampleRoofColor(roofShape, roofMat, roofColorHex, wallCol, centroidX, centroidZ, roofCol);
@@ -938,6 +972,8 @@ function buildBuildingsPacked(
         const relTop0 = Math.max(0, eaveY - g0);
         const relTop1 = Math.max(0, eaveY - g1);
 
+        const wallSeedI8 = isHouse && edgeLen < 4.5 ? -127 : seedI8;
+
         builder.pushWallQuad(
           ptsX[i],
           ptsZ[i],
@@ -955,7 +991,7 @@ function buildBuildingsPacked(
           relTop1,
           nx,
           nz,
-          seedI8,
+          wallSeedI8,
           wallBotR,
           wallBotG,
           wallBotB,
@@ -967,6 +1003,81 @@ function buildBuildingsPacked(
 
       edgePositions.push(ptsX[i], eaveH + 0.03, ptsZ[i], ptsX[j], eaveH + 0.03, ptsZ[j]);
       edgeTerrainY.push(centroidRelY, centroidRelY);
+    }
+
+    // Local contact-AO ground skirt for grounded buildings
+    if (minH <= 0.2 && eaveH >= 2.5) {
+      const ox: number[] = new Array(n);
+      const oz: number[] = new Array(n);
+      const outerGroundRelY: number[] = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const prev = (i + n - 1) % n;
+        const n0x = edgeNormalsX[prev];
+        const n0z = edgeNormalsZ[prev];
+        const n1x = edgeNormalsX[i];
+        const n1z = edgeNormalsZ[i];
+        const has0 = n0x !== 0 || n0z !== 0;
+        const has1 = n1x !== 0 || n1z !== 0;
+
+        let dxOff = 0;
+        let dzOff = 0;
+        if (has0 && has1) {
+          const mx = n0x + n1x;
+          const mz = n0z + n1z;
+          const mLen = Math.hypot(mx, mz);
+          if (mLen > 1e-4) {
+            const miterScale = Math.min(AO_SKIRT_MITER_MAX, 2 / mLen);
+            const scale = (AO_SKIRT_WIDTH_M * miterScale) / mLen;
+            dxOff = mx * scale;
+            dzOff = mz * scale;
+          } else {
+            dxOff = n1x * AO_SKIRT_WIDTH_M;
+            dzOff = n1z * AO_SKIRT_WIDTH_M;
+          }
+        } else if (has1) {
+          dxOff = n1x * AO_SKIRT_WIDTH_M;
+          dzOff = n1z * AO_SKIRT_WIDTH_M;
+        } else if (has0) {
+          dxOff = n0x * AO_SKIRT_WIDTH_M;
+          dzOff = n0z * AO_SKIRT_WIDTH_M;
+        }
+
+        ox[i] = dxOff;
+        oz[i] = dzOff;
+        outerGroundRelY[i] = hasRelief
+          ? sampleElevationGridXZ(elevation, ptsX[i] + dxOff, ptsZ[i] + dzOff) - baseElevM
+          : 0;
+      }
+
+      for (let i = 0; i < n; i++) {
+        if (edgeNormalsX[i] === 0 && edgeNormalsZ[i] === 0) continue;
+        const j = (i + 1) % n;
+        const ax = ptsX[i];
+        const az = ptsZ[i];
+        const bx = ptsX[j];
+        const bz = ptsZ[j];
+        const cx = bx + ox[j];
+        const cz = bz + oz[j];
+        const dx = ax + ox[i];
+        const dz = az + oz[i];
+
+        const tyA = cornerGroundRelY ? cornerGroundRelY[i] : 0;
+        const tyB = cornerGroundRelY ? cornerGroundRelY[j] : 0;
+        const tyC = outerGroundRelY[j];
+        const tyD = outerGroundRelY[i];
+
+        // Upward-facing (+Y normal) ground quad: (A, D, C) and (A, C, B)
+        aoPositions.push(
+          ax, AO_SKIRT_FLAT_Y, az,
+          dx, AO_SKIRT_FLAT_Y, dz,
+          cx, AO_SKIRT_FLAT_Y, cz,
+          ax, AO_SKIRT_FLAT_Y, az,
+          cx, AO_SKIRT_FLAT_Y, cz,
+          bx, AO_SKIRT_FLAT_Y, bz
+        );
+        aoTerrainY.push(tyA, tyD, tyC, tyA, tyC, tyB);
+        aoAlphas.push(1.0, 0.0, 0.0, 1.0, 0.0, 1.0);
+      }
     }
 
     const courtyards = roofShape === 0 ? courtyardsByBuilding.get(bIdx) : undefined;
@@ -1094,6 +1205,7 @@ function buildBuildingsPacked(
         const rhb = relHeightAt(bx, bz);
         const nx = edgeNormalsX[i];
         const nz = edgeNormalsZ[i];
+        const gableSeedI8 = isHouse && Math.hypot(bx - ax, bz - az) < 4.5 ? -127 : seedI8;
 
         if ((va < -1e-4 && vb > 1e-4) || (va > 1e-4 && vb < -1e-4)) {
           const t = va / (va - vb);
@@ -1116,7 +1228,7 @@ function buildBuildingsPacked(
             h,
             nx,
             nz,
-            seedI8,
+            gableSeedI8,
             wallTopR,
             wallTopG,
             wallTopB,
@@ -1141,7 +1253,7 @@ function buildBuildingsPacked(
             rhb,
             nx,
             nz,
-            seedI8,
+            gableSeedI8,
             wallTopR,
             wallTopG,
             wallTopB,
@@ -1167,7 +1279,7 @@ function buildBuildingsPacked(
             rhb,
             nx,
             nz,
-            seedI8,
+            gableSeedI8,
             wallTopR,
             wallTopG,
             wallTopB,
@@ -1687,6 +1799,9 @@ function buildBuildingsPacked(
     bldgColors: packed.colors,
     edgePositions: edgePositions.length > 0 ? new Float32Array(edgePositions) : new Float32Array(0),
     edgeTerrainY: edgeTerrainY.length > 0 ? new Float32Array(edgeTerrainY) : new Float32Array(0),
+    aoPositions: aoPositions.length > 0 ? new Float32Array(aoPositions) : new Float32Array(0),
+    aoTerrainY: aoTerrainY.length > 0 ? new Float32Array(aoTerrainY) : new Float32Array(0),
+    aoAlphas: aoAlphas.length > 0 ? new Float32Array(aoAlphas) : new Float32Array(0),
   };
 }
 
@@ -1968,16 +2083,16 @@ function buildTerrainMesh(
   const srcSize = elevation.size;
   const [minX, minY, maxX, maxY] = elevation.bounds;
   const elev = elevation.elevM;
-  // Build a compact 17x17 ground shadow catcher (512 tris vs 2048 at 33x33) for EVERY tile
-  // including flat plazas & rivers so water/quays always receive shadows cleanly.
-  const stride = srcSize >= 33 ? 2 : 1;
+  // Keep full 33x33 ground shadow catcher resolution (cutting chord sag over micro-hills by ~4x)
+  // for EVERY tile including flat plazas & rivers so water/quays always receive shadows cleanly.
+  const stride = 1;
   const size = Math.floor((srcSize - 1) / stride) + 1;
   const cells = size - 1;
   const dx = (maxX - minX) / cells;
   const dz = (maxY - minY) / cells;
 
-  // Lift slightly (+0.35m) above MapLibre's rendered Mapterhorn DEM so shadows never clip
-  const LIFT_M = 0.35;
+  // Lift (+0.55m) above MapLibre's rendered Mapterhorn DEM so micro-hills never clip ground shadows
+  const LIFT_M = 0.55;
 
   const vertCount = size * size;
   const positions = new Float32Array(vertCount * 3);
@@ -2254,6 +2369,9 @@ export function buildPackedTileGeometry(input: TileGeometryInput): PackedTileGeo
     bldgColors: bldg.bldgColors,
     edgePositions: bldg.edgePositions,
     edgeTerrainY: bldg.edgeTerrainY,
+    aoPositions: bldg.aoPositions,
+    aoTerrainY: bldg.aoTerrainY,
+    aoAlphas: bldg.aoAlphas,
     terrainPositions: terrain.terrainPositions,
     terrainNormals: terrain.terrainNormals,
     terrainIndices: terrain.terrainIndices,

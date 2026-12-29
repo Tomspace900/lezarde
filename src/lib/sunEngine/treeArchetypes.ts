@@ -16,7 +16,7 @@ export const TREE_SHADOW_PROXY_CROWN_CENTER: readonly [number, number, number, n
 export const TREE_SHADOW_PROXY_RAD_SCALE: readonly [number, number, number, number] = [
   1.0,
   0.90,
-  1.06,
+  1.18,
   0.72,
 ];
 

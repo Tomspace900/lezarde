@@ -65,8 +65,8 @@ const DEM_PROBES_PER_AXIS = 5;
 const DEM_MIN_VALID_PROBES = 5;
 /** Smaller corrections are not worth re-rendering the shadow maps */
 const DEM_BIAS_MIN_STEP_M = 0.5;
-/** Lift ground shadow-catcher slightly above MapLibre's rendered Mapterhorn mesh */
-const TERRAIN_SHADOW_LIFT_M = 0.35;
+/** Lift ground shadow-catcher above MapLibre's rendered Mapterhorn mesh */
+const TERRAIN_SHADOW_LIFT_M = 0.55;
 
 /**
  * Median vertical offset between the client terrain and the tile's own elevation, compared point
@@ -376,6 +376,7 @@ export interface TileGpuEntry {
   group: THREE.Group;
   mesh: THREE.Mesh;
   edges: THREE.LineSegments;
+  contactAoMesh: THREE.Mesh | null;
   treeMeshes: {
     mesh: THREE.Mesh;
     arch: number;
@@ -488,6 +489,9 @@ export class GpuTilePool {
     }
     entry.mesh.geometry.dispose();
     entry.edges.geometry.dispose();
+    if (entry.contactAoMesh) {
+      entry.contactAoMesh.geometry.dispose();
+    }
     for (const { lods } of entry.treeMeshes) {
       lods.high?.dispose();
       lods.low?.dispose();
@@ -509,8 +513,8 @@ export class GpuTilePool {
   }
 
   /**
-   * Conforms a tile's 17x17 ground shadow-catcher mesh directly to MapLibre's rendered Mapterhorn
-   * DEM (+0.35m lift), eliminating depth-buffer shadow clipping on plazas, quays, rivers & slopes.
+   * Conforms a tile's 33x33 ground shadow-catcher mesh directly to MapLibre's rendered Mapterhorn
+   * DEM (+0.55m lift), eliminating depth-buffer shadow clipping on plazas, quays, rivers & slopes.
    */
   private conformTerrainMeshToMap(map: maplibregl.Map, entry: TileGpuEntry): boolean {
     const mesh = entry.terrainMesh;
@@ -845,9 +849,18 @@ export class GpuTilePool {
         if (entry.revealed) {
           entry.mesh.visible = dbg.enableBuildings && entry.inRenderRange;
           entry.edges.visible = dbg.enableBuildings && entry.inRenderRange && entry.inEdgeRange;
+          if (entry.contactAoMesh) {
+            entry.contactAoMesh.visible =
+              dbg.enableBuildings &&
+              entry.inRenderRange &&
+              sharedUniforms.uContactAoOpacity.value > 0.005;
+          }
         } else if (!entry.inRenderRange || !dbg.enableBuildings) {
           entry.mesh.visible = false;
           entry.edges.visible = false;
+          if (entry.contactAoMesh) {
+            entry.contactAoMesh.visible = false;
+          }
         }
       }
 
@@ -949,6 +962,7 @@ export class GpuTilePool {
         if (entry.hasGeom) {
           entry.mesh.visible = false;
           entry.edges.visible = false;
+          if (entry.contactAoMesh) entry.contactAoMesh.visible = false;
         }
         if (entry.hasTrees) {
           for (const tm of entry.treeMeshes) tm.mesh.visible = false;
@@ -985,6 +999,13 @@ export class GpuTilePool {
         const showBldg = dbg.enableBuildings && inView && revealReady;
         entry.mesh.visible = showBldg;
         entry.edges.visible = dbg.enableBuildings && inView && revealEdgesReady && entry.inEdgeRange;
+        if (entry.contactAoMesh) {
+          entry.contactAoMesh.visible =
+            dbg.enableBuildings &&
+            inView &&
+            entry.revealed &&
+            this.ctx.sharedUniforms.uContactAoOpacity.value > 0.005;
+        }
         if (showBldg) stats.bldgMeshesVisible++;
       }
       if (entry.hasTrees) {
@@ -1131,6 +1152,21 @@ export class GpuTilePool {
     group.add(mesh);
     group.add(edges);
 
+    let contactAoMesh: THREE.Mesh | null = null;
+    if (built.aoPositions.length > 0) {
+      const aoGeom = new THREE.BufferGeometry();
+      aoGeom.setAttribute('position', new THREE.BufferAttribute(built.aoPositions, 3, false));
+      aoGeom.setAttribute('aTerrainY', new THREE.BufferAttribute(built.aoTerrainY, 1, false));
+      aoGeom.setAttribute('aAlpha', new THREE.BufferAttribute(built.aoAlphas, 1, false));
+      contactAoMesh = new THREE.Mesh(aoGeom, materials.contactAoMaterial);
+      contactAoMesh.renderOrder = 1;
+      contactAoMesh.castShadow = false;
+      contactAoMesh.receiveShadow = false;
+      contactAoMesh.frustumCulled = false;
+      contactAoMesh.visible = false;
+      group.add(contactAoMesh);
+    }
+
     this.effectiveLowPolyTrees = this.resolveLowPolyTrees(qualityPreset);
     const density = this.debugOverrides.treeDensity;
     const treeRecv = this.resolveTreeReceiveShadow(qualityPreset);
@@ -1233,6 +1269,7 @@ export class GpuTilePool {
       group,
       mesh,
       edges,
+      contactAoMesh,
       treeMeshes,
       treeShadowMesh,
       treeShadowFullCount: totalTreeCount,

@@ -842,8 +842,8 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
           ]);
         } else if (layer.id === 'highway_path' && layer.type === 'line') {
           // Distinct warm sandstone footpath dashes so pedestrian trails stay readable in parks and shade
-          map.setPaintProperty(layer.id, 'line-color', '#A5957E');
-          map.setPaintProperty(layer.id, 'line-opacity', 0.95);
+          map.setPaintProperty(layer.id, 'line-color', '#7E6C55');
+          map.setPaintProperty(layer.id, 'line-opacity', 0.96);
           map.setPaintProperty(layer.id, 'line-width', [
             'interpolate',
             ['exponential', 1.2],
@@ -884,9 +884,10 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
           (layer.id === 'highway-name-minor' || layer.id === 'highway-name-major') &&
           layer.type === 'symbol'
         ) {
-          map.setPaintProperty(layer.id, 'text-color', '#3A3229');
-          map.setPaintProperty(layer.id, 'text-halo-color', 'rgba(255, 253, 248, 0.94)');
-          map.setPaintProperty(layer.id, 'text-halo-width', 1.6);
+          map.setPaintProperty(layer.id, 'text-color', '#2F2820');
+          map.setPaintProperty(layer.id, 'text-halo-color', 'rgba(255, 253, 248, 0.96)');
+          map.setPaintProperty(layer.id, 'text-halo-width', 1.8);
+          map.setPaintProperty(layer.id, 'text-halo-blur', 0.4);
         } else if (layer.id === 'highway-name-path' && layer.type === 'symbol') {
           map.setPaintProperty(layer.id, 'text-color', '#594E42');
           map.setPaintProperty(layer.id, 'text-halo-color', 'rgba(255, 253, 248, 0.94)');
@@ -994,12 +995,109 @@ export const WalkMap = forwardRef<WalkMapHandle, WalkMapProps>(function WalkMap(
               ...(pathLayer.filter ? { filter: pathLayer.filter } : {}),
               layout: { 'line-join': 'round', 'line-cap': 'round' },
               paint: {
-                'line-color': '#FAF6EE',
-                'line-opacity': ['interpolate', ['linear'], ['zoom'], 13, 0, 14, 0.85],
-                'line-width': ['interpolate', ['exponential', 1.2], ['zoom'], 13, 2.3, 16, 4.0, 20, 11],
+                'line-color': '#FFFFFF',
+                'line-opacity': ['interpolate', ['linear'], ['zoom'], 13, 0, 14, 0.94],
+                'line-width': ['interpolate', ['exponential', 1.2], ['zoom'], 13, 2.5, 16, 4.3, 20, 11.5],
               },
             },
             'highway_path'
+          );
+        }
+
+        const beforeSymbolOr = (...candidateIds: string[]): string | undefined => {
+          const currentLayers = map.getStyle().layers ?? [];
+          const symIdx = firstSymbolLayerId
+            ? currentLayers.findIndex((l) => l.id === firstSymbolLayerId)
+            : -1;
+          for (const id of candidateIds) {
+            const idx = currentLayers.findIndex((l) => l.id === id);
+            if (idx !== -1 && (symIdx === -1 || idx <= symIdx)) {
+              return id;
+            }
+          }
+          return firstSymbolLayerId;
+        };
+
+        // Pedestrian plazas & squares (warm sunlit limestone with soft stone border)
+        const pedestrianBeforeId = beforeSymbolOr('lezarde-highway-path-casing', 'highway_path');
+        const pedestrianAreaFilter: maplibregl.FilterSpecification = [
+          'all',
+          ['match', ['geometry-type'], ['Polygon', 'MultiPolygon'], true, false],
+          ['==', ['get', 'class'], 'path'],
+        ];
+        if (!map.getLayer('lezarde-pedestrian-area')) {
+          map.addLayer(
+            {
+              id: 'lezarde-pedestrian-area',
+              type: 'fill',
+              source: 'openmaptiles',
+              'source-layer': 'transportation',
+              filter: pedestrianAreaFilter,
+              paint: {
+                'fill-color': '#FAF5EC',
+                'fill-opacity': ['interpolate', ['linear'], ['zoom'], 13, 0, 14.5, 0.92],
+              },
+            },
+            pedestrianBeforeId
+          );
+        }
+        if (!map.getLayer('lezarde-pedestrian-area-outline')) {
+          map.addLayer(
+            {
+              id: 'lezarde-pedestrian-area-outline',
+              type: 'line',
+              source: 'openmaptiles',
+              'source-layer': 'transportation',
+              filter: pedestrianAreaFilter,
+              paint: {
+                'line-color': '#CFC2AE',
+                'line-width': 1.0,
+                'line-opacity': ['interpolate', ['linear'], ['zoom'], 13.5, 0, 15, 0.75],
+              },
+            },
+            pedestrianBeforeId
+          );
+        }
+
+        // Non-motorway bridges & footbridges casing
+        const bridgeBeforeId = beforeSymbolOr('highway_major_casing');
+        if (!map.getLayer('lezarde-bridge-casing')) {
+          map.addLayer(
+            {
+              id: 'lezarde-bridge-casing',
+              type: 'line',
+              source: 'openmaptiles',
+              'source-layer': 'transportation',
+              filter: [
+                'all',
+                ['match', ['geometry-type'], ['LineString', 'MultiLineString'], true, false],
+                ['==', ['get', 'brunnel'], 'bridge'],
+                [
+                  'match',
+                  ['get', 'class'],
+                  ['primary', 'secondary', 'tertiary', 'trunk', 'minor', 'path'],
+                  true,
+                  false,
+                ],
+              ],
+              layout: { 'line-cap': 'butt', 'line-join': 'round' },
+              paint: {
+                'line-color': '#9C8D78',
+                'line-opacity': ['interpolate', ['linear'], ['zoom'], 12.5, 0, 13.5, 0.88],
+                'line-width': [
+                  'interpolate',
+                  ['exponential', 1.4],
+                  ['zoom'],
+                  13,
+                  4.5,
+                  16,
+                  8.8,
+                  20,
+                  26,
+                ],
+              },
+            },
+            bridgeBeforeId
           );
         }
       }

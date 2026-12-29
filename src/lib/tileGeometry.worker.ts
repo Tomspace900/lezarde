@@ -38,7 +38,7 @@ const TILE_FETCH_TIMEOUT_MS = 15_000;
 const activeAborts = new Map<number, AbortController>();
 
 function collectTransferables(result: PackedTileGeometryResult): Transferable[] {
-  return [
+  const buffers: Transferable[] = [
     result.bldgPositions.buffer,
     result.bldgTerrainY.buffer,
     result.bldgNormals.buffer,
@@ -57,6 +57,14 @@ function collectTransferables(result: PackedTileGeometryResult): Transferable[] 
     result.treeArchetypes[3].posRad.buffer,
     result.treeArchetypes[3].meta.buffer,
   ];
+  const seen = new Set<Transferable>(buffers);
+  for (const arr of [result.aoPositions, result.aoTerrainY, result.aoAlphas]) {
+    if (arr.byteLength > 0 && !seen.has(arr.buffer)) {
+      seen.add(arr.buffer);
+      buffers.push(arr.buffer);
+    }
+  }
+  return buffers;
 }
 
 self.onmessage = (event: MessageEvent<TileWorkerRequest>) => {
