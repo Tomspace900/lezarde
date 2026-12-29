@@ -30,6 +30,8 @@ import {
 } from './treeArchetypes';
 
 const TILE_REVEAL_MS = 320;
+const CONIFER_ARCHETYPE = 1;
+const TREE_DETAIL_RADIUS_M = 750;
 const TILE_FETCH_TIMEOUT_MS = 15_000;
 const WORKER_WATCHDOG_MS = 18_000;
 const _tmpMatrix = new THREE.Matrix4();
@@ -270,6 +272,7 @@ export class TileGeometryWorkerPool {
       built: buildPackedTileGeometry({
         schemaVersion: pack.schemaVersion,
         buildings: pack.buildings,
+        buildingHoles: pack.buildingHoles,
         canopies: pack.canopies,
         trees: pack.trees,
         elevation: pack.elevation,
@@ -379,6 +382,8 @@ export interface TileGpuEntry {
     posRad: THREE.InstancedBufferAttribute;
     meta: THREE.InstancedBufferAttribute;
     count: number;
+    /** Both levels of detail share the instance buffers; the second one is created on first use */
+    lods: { high?: THREE.InstancedBufferGeometry; low?: THREE.InstancedBufferGeometry };
   }[];
   /** Unified 1-draw-call instanced shadow proxy across all 4 tree archetypes */
   treeShadowMesh: THREE.InstancedMesh | null;
@@ -483,7 +488,10 @@ export class GpuTilePool {
     }
     entry.mesh.geometry.dispose();
     entry.edges.geometry.dispose();
-    for (const tm of entry.treeMeshes) tm.mesh.geometry.dispose();
+    for (const { lods } of entry.treeMeshes) {
+      lods.high?.dispose();
+      lods.low?.dispose();
+    }
     if (entry.treeShadowMesh) {
       entry.treeShadowMesh.geometry.dispose();
       entry.treeShadowMesh.dispose();
@@ -718,6 +726,28 @@ export class GpuTilePool {
     return preset.enableEdges;
   }
 
+  /** Full tree shapes only where they can be told apart: they are the bulk of the triangles */
+  private applyTreeLod(entry: TileGpuEntry): void {
+    const [focusX, focusZ] = this.ctx.getFocusXZ();
+    const distance = Math.hypot(entry.centerX - focusX, entry.centerZ - focusZ);
+    const lod =
+      this.effectiveLowPolyTrees ||
+      (this.debugOverrides.treeDetail === 'auto' && distance > TREE_DETAIL_RADIUS_M)
+        ? 'low'
+        : 'high';
+    for (const tm of entry.treeMeshes) {
+      const instanceCount = Math.max(0, Math.round(tm.count * this.debugOverrides.treeDensity));
+      tm.lods[lod] ??= createInstancedTreeBufferGeometry(
+        this.ctx.treeGeoms[lod][tm.arch],
+        tm.posRad,
+        tm.meta,
+        instanceCount
+      );
+      tm.lods[lod].instanceCount = instanceCount;
+      tm.mesh.geometry = tm.lods[lod];
+    }
+  }
+
   /**
    * Instant 0.02 ms 3D <-> 3D+ quality tier update in-place (ZERO tile disposal/re-streaming).
    */
@@ -726,10 +756,7 @@ export class GpuTilePool {
     nextPreset: QualityPreset,
     terrainEnabled: boolean
   ): void {
-    const nextLowPoly = this.resolveLowPolyTrees(nextPreset);
-    const treePolyChanged = nextLowPoly !== this.effectiveLowPolyTrees;
-    this.effectiveLowPolyTrees = nextLowPoly;
-    const baseGeoms = nextLowPoly ? this.ctx.treeGeoms.low : this.ctx.treeGeoms.high;
+    this.effectiveLowPolyTrees = this.resolveLowPolyTrees(nextPreset);
     const bldgRecv = this.resolveBldgReceiveShadow(nextPreset);
     const treeRecv = this.resolveTreeReceiveShadow(nextPreset);
     const density = this.debugOverrides.treeDensity;
@@ -743,20 +770,8 @@ export class GpuTilePool {
       entry.mesh.receiveShadow = entry.hasGeom && bldgRecv;
       for (const tm of entry.treeMeshes) {
         tm.mesh.receiveShadow = treeRecv;
-        const scaledCount = Math.max(0, Math.round(tm.count * density));
-        if (treePolyChanged) {
-          const prevGeom = tm.mesh.geometry;
-          tm.mesh.geometry = createInstancedTreeBufferGeometry(
-            baseGeoms[tm.arch],
-            tm.posRad,
-            tm.meta,
-            scaledCount
-          );
-          prevGeom.dispose();
-        } else {
-          (tm.mesh.geometry as THREE.InstancedBufferGeometry).instanceCount = scaledCount;
-        }
       }
+      this.applyTreeLod(entry);
       if (entry.treeShadowMesh) {
         entry.treeShadowMesh.count = Math.max(0, Math.round(entry.treeShadowFullCount * density));
       }
@@ -837,6 +852,7 @@ export class GpuTilePool {
       }
 
       if (entry.hasTrees) {
+        this.applyTreeLod(entry);
         const showTrees = dbg.enableTrees && (entry.revealed ? entry.inRenderRange : false);
         for (const tm of entry.treeMeshes) {
           if (entry.revealed || !entry.inRenderRange || !dbg.enableTrees) {
@@ -1115,9 +1131,7 @@ export class GpuTilePool {
     group.add(mesh);
     group.add(edges);
 
-    const lowPoly = this.resolveLowPolyTrees(qualityPreset);
-    this.effectiveLowPolyTrees = lowPoly;
-    const baseGeoms = lowPoly ? treeGeoms.low : treeGeoms.high;
+    this.effectiveLowPolyTrees = this.resolveLowPolyTrees(qualityPreset);
     const density = this.debugOverrides.treeDensity;
     const treeRecv = this.resolveTreeReceiveShadow(qualityPreset);
     const treeMeshes: TileGpuEntry['treeMeshes'] = [];
@@ -1132,9 +1146,10 @@ export class GpuTilePool {
       const posRadAttr = new THREE.InstancedBufferAttribute(bucket.posRad, 4);
       const metaAttr = new THREE.InstancedBufferAttribute(bucket.meta, 4);
 
-      const scaledCount = Math.max(0, Math.round(count * density));
-      const visGeom = createInstancedTreeBufferGeometry(baseGeoms[a], posRadAttr, metaAttr, scaledCount);
-      const visMesh = new THREE.Mesh(visGeom, materials.canopyMaterial);
+      const visMesh = new THREE.Mesh(
+        undefined,
+        a === CONIFER_ARCHETYPE ? materials.evergreenMaterial : materials.canopyMaterial
+      );
       visMesh.layers.set(0);
       visMesh.castShadow = false;
       visMesh.receiveShadow = treeRecv;
@@ -1142,7 +1157,7 @@ export class GpuTilePool {
       visMesh.renderOrder = 2;
       visMesh.frustumCulled = false;
       group.add(visMesh);
-      treeMeshes.push({ mesh: visMesh, arch: a, posRad: posRadAttr, meta: metaAttr, count });
+      treeMeshes.push({ mesh: visMesh, arch: a, posRad: posRadAttr, meta: metaAttr, count, lods: {} });
     }
 
     // Unified 1-draw-call instanced tree shadow proxy across all 4 archetypes (-75% tree shadow draws!)
@@ -1247,6 +1262,8 @@ export class GpuTilePool {
       hasTrees,
     };
 
+    this.applyTreeLod(tileEntry);
+
     if (terrainEnabled && mapRef && mapRef.getTerrain() && terrainMesh) {
       this.conformTerrainMeshToMap(mapRef, tileEntry);
     }
@@ -1278,6 +1295,7 @@ export class GpuTilePool {
     const input: TileGeometryInput = {
       schemaVersion: pack.schemaVersion,
       buildings: pack.buildings,
+      buildingHoles: pack.buildingHoles,
       canopies: pack.canopies,
       trees: pack.trees,
       elevation: pack.elevation,
@@ -1325,6 +1343,7 @@ export class GpuTilePool {
           built: buildPackedTileGeometry({
             schemaVersion: pack.schemaVersion,
             buildings: pack.buildings,
+            buildingHoles: pack.buildingHoles,
             canopies: pack.canopies,
             trees: pack.trees,
             elevation: pack.elevation,

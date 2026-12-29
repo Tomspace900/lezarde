@@ -1,4 +1,6 @@
 import type { CanopyKind, DatasetMeta, SunPosition, SunnySide } from '../shared/types.js';
+import { createRoofHeightFn, type RoofHeightFn } from '../shared/roofSurface.js';
+import { deciduousTreeTransmission, leafAmount, TREE_TRANSMISSION } from '../shared/season.js';
 import type { ElevationGrid } from './elevationTiles.js';
 
 export interface RawWood {
@@ -27,6 +29,8 @@ export interface RawBuilding {
   h: number;
   b: [number, number, number, number];
   r: [number, number][];
+  /** Courtyard rings */
+  holes?: [number, number][][];
   /** Optional OSM Simple 3D Buildings (S3DB) attributes */
   mh?: number; // min_height (m)
   rs?: number; // roof:shape code (0..7)
@@ -43,6 +47,18 @@ const CELL_SIZE = 50;
 const PERSON_HEIGHT = 1.5;
 const DEFAULT_CANOPY_HEIGHT = 14.0;
 const MAX_FACADE_PROBE_DIST = 22;
+const MIN_ROOF_RISE = 0.2;
+const MAX_ROOF_STEPS = 24;
+/** Direct sun going through broadleaved areas: [bare, in full leaf] */
+const CANOPY_TRANSMISSION: Record<CanopyKind, readonly [number, number]> = {
+  wood: [0.42, 0.2],
+  open: [0.75, 0.45],
+  orchard: [0.78, 0.48],
+  poplar: [0.78, 0.48],
+  hedge: [0.85, 0.55],
+  // Sparse grass/park fallback only — slightly cooler than asphalt, still sunlit
+  park: [0.9, 0.72],
+};
 const TERRAIN_RAY_STEPS = [18, 40, 75, 120, 180, 260, 360, 500, 680, 900] as const;
 
 export class ShadowEngine {
@@ -62,6 +78,7 @@ export class ShadowEngine {
   private readonly woodBaseZ: Float32Array | null;
   private readonly treeBaseZ: Float32Array | null;
   private readonly maxTopZ: number;
+  private readonly roofFns = new Map<number, RoofHeightFn>();
   private readonly _stamp: Uint32Array;
   private _stampCounter = 1;
   private readonly _woodStamp: Uint32Array;
@@ -245,40 +262,83 @@ export class ShadowEngine {
     return null;
   }
 
-  private isLeafySeason(month1to12: number): boolean {
-    const lat = this.meta.center.lat;
-    return Math.abs(lat) < 23.5
-      ? true
-      : lat >= 0
-        ? month1to12 >= 4 && month1to12 <= 10
-        : month1to12 >= 10 || month1to12 <= 4;
-  }
-
   getCanopyTransmission(wood: RawWood, month1to12: number): number {
     const kind = wood.kind ?? 'wood';
-    const leafy = this.isLeafySeason(month1to12);
     if (wood.leafType === 'needleleaved') {
       return kind === 'open' ? 0.42 : kind === 'hedge' ? 0.5 : 0.2;
     }
-    switch (kind) {
-      case 'open':
-        return leafy ? 0.45 : 0.75;
-      case 'orchard':
-      case 'poplar':
-        return leafy ? 0.48 : 0.78;
-      case 'hedge':
-        return leafy ? 0.55 : 0.85;
-      case 'park':
-        // Sparse grass/park fallback only — slightly cooler than asphalt, still sunlit
-        return leafy ? 0.72 : 0.9;
-      default:
-        return leafy ? 0.2 : 0.42;
-    }
+    const leaf = leafAmount(month1to12, this.meta.center.lat);
+    const [bare, leafy] = CANOPY_TRANSMISSION[kind];
+    return bare + (leafy - bare) * leaf;
   }
 
   private getTreeTransmission(tree: RawTree, month1to12: number): number {
-    if (tree.sp === 1) return 0.2; // conifer
-    return this.isLeafySeason(month1to12) ? 0.25 : 0.65;
+    if (tree.sp === 1) return TREE_TRANSMISSION.evergreen;
+    return deciduousTreeTransmission(leafAmount(month1to12, this.meta.center.lat));
+  }
+
+  private roofHeightFn(idx: number): RoofHeightFn {
+    let fn = this.roofFns.get(idx);
+    if (!fn) {
+      const b = this.buildings[idx];
+      fn = createRoofHeightFn({
+        ring: b.r,
+        shape: b.rs ?? 0,
+        totalH: b.h,
+        roofH: b.rh ?? 0,
+        directionDeg: b.rd !== undefined && b.rd >= 0 ? b.rd : b.ro === 1 ? -2 : -1,
+      });
+      this.roofFns.set(idx, fn);
+    }
+    return fn;
+  }
+
+  /**
+   * Whether the sun ray crosses the volume of a building: walls, overhang, courtyards and roof slopes.
+   * `eyeZ` is the start height of the ray above the base of the building.
+   */
+  private isRayBlockedBy(
+    idx: number,
+    x: number,
+    y: number,
+    dx: number,
+    dy: number,
+    eyeZ: number,
+    tanAlt: number,
+    maxDist: number
+  ): boolean {
+    const b = this.buildings[idx];
+    const crossings: number[] = [];
+    collectRayCrossings(x, y, dx, dy, b.r, crossings);
+    for (const hole of b.holes ?? []) collectRayCrossings(x, y, dx, dy, hole, crossings);
+    if (crossings.length === 0) return false;
+    crossings.sort((p, q) => p - q);
+
+    const underside = (b.mh ?? 0) > PERSON_HEIGHT ? (b.mh ?? 0) : 0;
+    const isPitched = (b.rs ?? 0) > 0 && (b.rh ?? 0) > MIN_ROOF_RISE;
+    const wallTop = isPitched ? b.h - (b.rh ?? 0) : b.h;
+
+    // An odd count means the ray starts inside the footprint
+    let from = crossings.length % 2 === 1 ? 0 : crossings[0];
+    let next = crossings.length % 2 === 1 ? 0 : 1;
+    while (next < crossings.length && from <= maxDist) {
+      const to = Math.min(crossings[next], maxDist);
+      // Closer than 0.4 m is rounding noise along the façade the point stands against
+      if (to >= 0.4 && eyeZ + to * tanAlt >= underside) {
+        if (eyeZ + from * tanAlt <= wallTop) return true;
+        if (isPitched) {
+          const roofAt = this.roofHeightFn(idx);
+          const steps = Math.min(MAX_ROOF_STEPS, Math.max(2, Math.ceil(to - from)));
+          for (let i = 0; i <= steps; i++) {
+            const t = from + ((to - from) * i) / steps;
+            if (eyeZ + t * tanAlt < roofAt(x + dx * t, y + dy * t)) return true;
+          }
+        }
+      }
+      from = crossings[next + 1];
+      next += 2;
+    }
+    return false;
   }
 
   isInsideBuilding(x: number, y: number): boolean {
@@ -291,7 +351,7 @@ export class ShadowEngine {
       if ((b.mh ?? 0) > PERSON_HEIGHT) continue;
       const [minX, minY, maxX, maxY] = b.b;
       if (x < minX || x > maxX || y < minY || y > maxY) continue;
-      if (pointInRing(x, y, b.r)) return true;
+      if (pointInRing(x, y, b.r) && !b.holes?.some((hole) => pointInRing(x, y, hole))) return true;
     }
     return false;
   }
@@ -359,24 +419,7 @@ export class ShadowEngine {
           const [minX, minY, maxX, maxY] = b.b;
           if (!rayIntersectsAABB(x, y, dx, dy, maxShadowDist, minX, minY, maxX, maxY)) continue;
 
-          const hitDist = rayHitPolygon(x, y, dx, dy, maxShadowDist, b.r);
-          if (hitDist >= 0.4 && hitDist <= maxShadowDist) {
-            if (b.rs === 1 && b.rh && b.rh > 4) {
-              const bx = (minX + maxX) * 0.5;
-              const by = (minY + maxY) * 0.5;
-              const radius = Math.max(2, Math.hypot(maxX - minX, maxY - minY) * 0.5);
-              const perpDist = Math.abs((bx - x) * dy - (by - y) * dx);
-              const taper = Math.max(0, 1 - perpDist / radius);
-              const effTopZ = bBaseZ + b.h - b.rh + b.rh * taper;
-              const rayHeightAtCenter = pedZ + Math.max(hitDist, (bx - x) * dx + (by - y) * dy) * tanAlt;
-              if (rayHeightAtCenter > effTopZ) continue;
-            }
-            if ((b.mh ?? 0) > PERSON_HEIGHT) {
-              const rayZAtHit = pedZ + hitDist * tanAlt;
-              if (rayZAtHit < bBaseZ + (b.mh ?? 0)) continue;
-            }
-            return 0;
-          }
+          if (this.isRayBlockedBy(idx, x, y, dx, dy, pedZ - bBaseZ, tanAlt, maxShadowDist)) return 0;
         }
       }
 
@@ -580,8 +623,10 @@ export class ShadowEngine {
           if ((b.mh ?? 0) > PERSON_HEIGHT) continue;
           const [minX, minY, maxX, maxY] = b.b;
           if (!rayIntersectsAABB(x, y, dx, dy, best, minX, minY, maxX, maxY)) continue;
-          const hit = rayHitPolygon(x, y, dx, dy, best, b.r);
-          if (hit >= 0.1 && hit < best) best = hit;
+          for (const ring of b.holes ? [b.r, ...b.holes] : [b.r]) {
+            const hit = rayHitPolygon(x, y, dx, dy, best, ring);
+            if (hit >= 0.1 && hit < best) best = hit;
+          }
         }
       }
       if (tMaxX < tMaxY) {
@@ -775,6 +820,30 @@ function rayIntersectsAABB(
   }
 
   return tmax >= 0 && tmin <= maxT;
+}
+
+/** Distances at which a ray crosses the sides of a closed ring */
+function collectRayCrossings(
+  ox: number,
+  oy: number,
+  dx: number,
+  dy: number,
+  ring: [number, number][],
+  out: number[]
+): void {
+  // Signed side of each vertex: a shared corner counts for exactly one of its two edges
+  for (let i = 0; i + 1 < ring.length; i++) {
+    const ax = ring[i][0] - ox;
+    const ay = ring[i][1] - oy;
+    const bx = ring[i + 1][0] - ox;
+    const by = ring[i + 1][1] - oy;
+    const sideA = dx * ay - dy * ax;
+    const sideB = dx * by - dy * bx;
+    if (sideA > 0 === sideB > 0) continue;
+    const u = sideA / (sideA - sideB);
+    const t = (ax + (bx - ax) * u) * dx + (ay + (by - ay) * u) * dy;
+    if (t > 0) out.push(t);
+  }
 }
 
 function rayHitPolygon(

@@ -9,6 +9,8 @@ import {
 export interface TileGeometryInput {
   schemaVersion?: number;
   buildings: number[][];
+  /** Courtyards: [building index, x0, y0, x1, y1, ...] */
+  buildingHoles?: number[][];
   canopies?: CompactCanopy[];
   trees?: CompactTrees;
   elevation?: TileElevationGrid;
@@ -281,6 +283,10 @@ function triangulateSimplePolygonXZ(ptsX: number[], ptsZ: number[]): number[] {
       for (let k = 0; k < m; k++) {
         const ik = idx[k];
         if (ik === iPrev || ik === iCurr || ik === iNext) continue;
+        // Bridges to courtyards visit the same corner twice: a duplicate never blocks an ear
+        const kx = ptsX[ik];
+        const ky = ys[ik];
+        if ((kx === ax && ky === ay) || (kx === bx && ky === by) || (kx === cx && ky === cy)) continue;
         if (pointInTri2D(ptsX[ik], ys[ik], ax, ay, bx, by, cx, cy)) {
           hasInside = true;
           break;
@@ -321,6 +327,96 @@ function triangulateSimplePolygonXZ(ptsX: number[], ptsZ: number[]): number[] {
     out.push(idx[0], idx[1], idx[2]);
   }
   return out;
+}
+
+const LANDMARK_HEIGHT_M = 60;
+
+interface RingXZ {
+  x: number[];
+  z: number[];
+}
+
+function segmentsCross(
+  ax: number, az: number, bx: number, bz: number,
+  cx: number, cz: number, dx: number, dz: number
+): boolean {
+  const side = (px: number, pz: number, qx: number, qz: number, rx: number, rz: number) =>
+    (qx - px) * (rz - pz) - (qz - pz) * (rx - px);
+  return (
+    side(ax, az, bx, bz, cx, cz) * side(ax, az, bx, bz, dx, dz) < -1e-9 &&
+    side(cx, cz, dx, dz, ax, az) * side(cx, cz, dx, dz, bx, bz) < -1e-9
+  );
+}
+
+/**
+ * Joins courtyards to their outer ring through zero-width bridges, so the plain ear-clipper can
+ * triangulate the roof around them. Holes must wind the opposite way of the outer ring.
+ */
+function bridgeHoles(outer: RingXZ, holes: RingXZ[]): RingXZ {
+  let merged: RingXZ = { x: outer.x.slice(), z: outer.z.slice() };
+  const pending = holes.slice();
+  while (pending.length > 0) {
+    let best: { hole: number; m: number; h: number; d: number } | null = null;
+    for (let hi = 0; hi < pending.length; hi++) {
+      const hole = pending[hi];
+      for (let h = 0; h < hole.x.length; h++) {
+        for (let m = 0; m < merged.x.length; m++) {
+          const d = (merged.x[m] - hole.x[h]) ** 2 + (merged.z[m] - hole.z[h]) ** 2;
+          if (best && d >= best.d) continue;
+          const isFree = [merged, ...pending].every((ring) => {
+            for (let i = 0; i < ring.x.length; i++) {
+              const j = (i + 1) % ring.x.length;
+              if (segmentsCross(merged.x[m], merged.z[m], hole.x[h], hole.z[h], ring.x[i], ring.z[i], ring.x[j], ring.z[j])) {
+                return false;
+              }
+            }
+            return true;
+          });
+          if (isFree) best = { hole: hi, m, h, d };
+        }
+      }
+    }
+    if (!best) break;
+    const [hole] = pending.splice(best.hole, 1);
+    const splice = (ring: number[], inner: number[], m: number, h: number) => [
+      ...ring.slice(0, m + 1),
+      ...inner.slice(h),
+      ...inner.slice(0, h + 1),
+      ...ring.slice(m),
+    ];
+    merged = {
+      x: splice(merged.x, hole.x, best.m, best.h),
+      z: splice(merged.z, hole.z, best.m, best.h),
+    };
+  }
+  return merged;
+}
+
+/** Open courtyard ring wound so that its façades face the courtyard */
+function parseCourtyard(entry: number[]): RingXZ | null {
+  const x: number[] = [];
+  const z: number[] = [];
+  for (let k = 1; k + 1 < entry.length; k += 2) {
+    const last = x.length - 1;
+    if (last >= 0 && x[last] === entry[k] && z[last] === -entry[k + 1]) continue;
+    x.push(entry[k]);
+    z.push(-entry[k + 1]);
+  }
+  if (x.length > 1 && x[0] === x[x.length - 1] && z[0] === z[z.length - 1]) {
+    x.pop();
+    z.pop();
+  }
+  if (x.length < 3) return null;
+  let area2 = 0;
+  for (let i = 0; i < x.length; i++) {
+    const j = (i + 1) % x.length;
+    area2 += x[i] * z[j] - x[j] * z[i];
+  }
+  if (area2 < 0) {
+    x.reverse();
+    z.reverse();
+  }
+  return { x, z };
 }
 
 // -----------------------------------------------------------------------------
@@ -701,6 +797,15 @@ function buildBuildingsPacked(
   const ptsX: number[] = [];
   const ptsZ: number[] = [];
 
+  const courtyardsByBuilding = new Map<number, RingXZ[]>();
+  for (const entry of input.buildingHoles ?? []) {
+    const ring = parseCourtyard(entry);
+    if (!ring) continue;
+    const list = courtyardsByBuilding.get(entry[0]);
+    if (list) list.push(ring);
+    else courtyardsByBuilding.set(entry[0], [ring]);
+  }
+
   const isV2 = input.schemaVersion === 2;
   const headerSize = isV2 ? BUILDING_HEADER_SIZE : 1;
 
@@ -789,7 +894,9 @@ function buildBuildingsPacked(
     const eaveY = centroidRelY + eaveH;
 
     const seed01 = deterministicHash(Math.round(centroidX * 0.5) + 7, Math.round(centroidZ * 0.5) + 13);
-    const seedI8 = Math.max(-127, Math.min(127, Math.round((seed01 * 2 - 1) * 127)));
+    // -127 marks spires, domes and very tall volumes: the shader leaves them without windows
+    const isLandmark = roofShape === 1 || roofShape === 4 || h > LANDMARK_HEIGHT_M;
+    const seedI8 = isLandmark ? -127 : Math.round((seed01 * 2 - 1) * 120);
 
     sampleWallColor(h, wallColorHex, centroidX, centroidZ, wallCol);
     sampleRoofColor(roofShape, roofMat, roofColorHex, wallCol, centroidX, centroidZ, roofCol);
@@ -862,6 +969,30 @@ function buildBuildingsPacked(
       edgeTerrainY.push(centroidRelY, centroidRelY);
     }
 
+    const courtyards = roofShape === 0 ? courtyardsByBuilding.get(bIdx) : undefined;
+    for (const { x: hx, z: hz } of courtyards ?? []) {
+      for (let i = 0; i < hx.length; i++) {
+        const j = (i + 1) % hx.length;
+        const dx = hx[j] - hx[i];
+        const dz = hz[j] - hz[i];
+        const len = Math.hypot(dx, dz);
+        if (len < 1e-4) continue;
+        const relTop = Math.max(0, eaveY - minCornerRelY);
+        builder.pushWallQuad(
+          hx[i], hz[i], hx[j], hz[j],
+          flatBotY, flatBotY, eaveH, eaveH,
+          botTerrainY, centroidRelY,
+          minH, minH, relTop, relTop,
+          -dz / len, dx / len, seedI8,
+          wallBotR, wallBotG, wallBotB,
+          wallTopR, wallTopG, wallTopB
+        );
+        edgePositions.push(hx[i], eaveH + 0.03, hz[i], hx[j], eaveH + 0.03, hz[j]);
+        edgeTerrainY.push(centroidRelY, centroidRelY);
+      }
+    }
+    const capRing: RingXZ = courtyards ? bridgeHoles({ x: ptsX, z: ptsZ }, courtyards) : { x: ptsX, z: ptsZ };
+
     if (eaveH - minH >= 2.5) {
       for (let i = 0; i < n; i++) {
         const prev = (i + n - 1) % n;
@@ -878,8 +1009,8 @@ function buildBuildingsPacked(
     if (minH > 0.2) {
       triangulateAndPushSlopedCap(
         builder,
-        ptsX,
-        ptsZ,
+        capRing.x,
+        capRing.z,
         () => minH,
         () => minH,
         centroidRelY,
@@ -1535,8 +1666,8 @@ function buildBuildingsPacked(
     } else {
       triangulateAndPushSlopedCap(
         builder,
-        ptsX,
-        ptsZ,
+        capRing.x,
+        capRing.z,
         () => h,
         () => h,
         centroidRelY,

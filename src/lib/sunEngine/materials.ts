@@ -6,6 +6,10 @@ export interface SunEnvironmentParams {
   sun: SunPosition;
   skyCondition: SkyCondition;
   sunshineFactor: number;
+  /** Foliage of deciduous trees: 0 = bare, 1 = full leaf */
+  leafAmount: number;
+  /** Leaves are turning (autumn) rather than budding (spring) */
+  isAutumn: boolean;
 }
 
 // Physical sun / sky / atmosphere color anchors
@@ -81,6 +85,8 @@ export interface SharedSunUniforms {
   uTerrainMix: { value: number };
   uMicroCraft: { value: number };
   uPreviewLiveSun: { value: number };
+  uLeaf: { value: number };
+  uAutumn: { value: number };
 }
 
 export function createSharedSunUniforms(): SharedSunUniforms {
@@ -107,6 +113,8 @@ export function createSharedSunUniforms(): SharedSunUniforms {
     uTerrainMix: { value: 1.0 },
     uMicroCraft: { value: 1.0 },
     uPreviewLiveSun: { value: 0.0 },
+    uLeaf: { value: 1.0 },
+    uAutumn: { value: 0.0 },
   };
 }
 
@@ -117,6 +125,8 @@ export interface SunMaterials {
   buildingsMaterialFade: THREE.MeshLambertMaterial;
   buildingDepthMaterial: THREE.MeshDepthMaterial;
   canopyMaterial: THREE.MeshLambertMaterial;
+  /** Same shader for conifers, which ignore the season */
+  evergreenMaterial: THREE.MeshLambertMaterial;
   treeShadowDepthMaterial: THREE.MeshDepthMaterial;
   edgesMaterial: THREE.LineBasicMaterial;
   routeXrayCasingMat: THREE.MeshBasicMaterial;
@@ -244,12 +254,14 @@ if (uMicroCraft > 0.5 && wallMask > 0.2 && detailFade > 0.01) {
     float cornice = 1.0 - smoothstep(0.0, 0.085, floorFrac) * (1.0 - smoothstep(0.92, 1.0, floorFrac));
     gl_FragColor.rgb *= 1.0 - 0.048 * cornice * wallMask * detailFade * (1.0 - uNightMix * 0.5);
 
-    float horiz = abs(wN.x) > abs(wN.z) ? vBldgWorldXZ.y : vBldgWorldXZ.x;
+    // Distance along the façade itself, whatever its orientation
+    float horiz = dot(vBldgWorldXZ, normalize(vec2(-wN.z, wN.x)));
     float colIdx = floor(horiz / 2.8);
     float colFrac = fract(horiz / 2.8);
     float paneU = smoothstep(0.18, 0.27, colFrac) * (1.0 - smoothstep(0.73, 0.82, colFrac));
     float paneV = smoothstep(0.22, 0.32, floorFrac) * (1.0 - smoothstep(0.74, 0.84, floorFrac));
-    float winMask = paneU * paneV * wallMask * detailFade;
+    float notLandmark = step(-0.97, vBldgSeed);
+    float winMask = paneU * paneV * wallMask * detailFade * notLandmark;
 
     // Subtle 3% recessed mineral bay rhythm in daytime on upper stories (anti-aliased via uZoomClose)
     if (vRelHeight > 3.45) {
@@ -484,13 +496,16 @@ transformed.y += aTerrainY * uTerrainMix;`
   };
 
   // Architectural GPU-instanced botanical tree material (32 B/inst, ZERO discard -> Hardware Early-Z intact!)
-  const canopyMaterial = new THREE.MeshLambertMaterial({
+  const crownParams: THREE.MeshLambertMaterialParameters = {
     vertexColors: true,
     side: THREE.FrontSide,
     polygonOffset: true,
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
-  });
+  };
+  const canopyMaterial = new THREE.MeshLambertMaterial(crownParams);
+  const evergreenMaterial = new THREE.MeshLambertMaterial(crownParams);
+  evergreenMaterial.defines = { EVERGREEN: '' };
   canopyMaterial.onBeforeCompile = (shader) => {
     shader.uniforms.uFadeCenter = sharedUniforms.uFadeCenter;
     shader.uniforms.uFadeStart = sharedUniforms.uFadeStart;
@@ -504,6 +519,8 @@ transformed.y += aTerrainY * uTerrainMix;`
     shader.uniforms.uZoomFade = sharedUniforms.uZoomFade;
     shader.uniforms.uCameraWorldPos = sharedUniforms.uCameraWorldPos;
     shader.uniforms.uTerrainMix = sharedUniforms.uTerrainMix;
+    shader.uniforms.uLeaf = sharedUniforms.uLeaf;
+    shader.uniforms.uAutumn = sharedUniforms.uAutumn;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -580,6 +597,8 @@ uniform vec3 uSkyShadowTint;
 uniform float uZoomClose;
 uniform float uZoomFade;
 uniform vec3 uCameraWorldPos;
+uniform float uLeaf;
+uniform float uAutumn;
 varying vec3 vCanopyWorldPos;
 varying float vTreeLocalY;
 varying float vCrownMask;
@@ -625,6 +644,13 @@ vec3 botanicalTint = vTreeHue >= 0.0
   ? mix(vec3(1.0), warmTint, vTreeHue)
   : mix(vec3(1.0), coolTint, -vTreeHue);
 diffuseColor.rgb *= mix(vec3(1.0), botanicalTint, vCrownMask);
+#ifndef EVERGREEN
+  // Gentle autumn gold while keeping winter parks soft and inviting
+  float turning = uAutumn * 4.0 * uLeaf * (1.0 - uLeaf) * vCrownMask;
+  float crownLuma = dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+  vec3 autumnCrown = mix(vec3(1.85, 1.05, 0.34), vec3(1.65, 0.78, 0.30), clamp(vTreeHue * 0.5 + 0.5, 0.0, 1.0)) * crownLuma;
+  diffuseColor.rgb = mix(diffuseColor.rgb, autumnCrown, min(0.75, turning));
+#endif
 
 float baseAO = mix(mix(0.90, 0.82, uZoomClose), 1.0, smoothstep(0.18, 0.62, vTreeLocalY));
 float valleyAO = mix(1.0, 0.80, vCanopyDensity * (1.0 - smoothstep(0.35, 0.85, vTreeLocalY)));
@@ -643,6 +669,8 @@ if (cFade > 0.001) {
 #include <dithering_fragment>`
       );
   };
+
+  evergreenMaterial.onBeforeCompile = canopyMaterial.onBeforeCompile;
 
   // Unified Layer-1 instanced shadow-proxy depth material (1 InstancedMesh per tile, respects uTerrainMix!)
   const treeShadowDepthMaterial = new THREE.MeshDepthMaterial();
@@ -725,6 +753,7 @@ gl_Position = projectionMatrix * mvPosition;`
     buildingsMaterialFade,
     buildingDepthMaterial,
     canopyMaterial,
+    evergreenMaterial,
     treeShadowDepthMaterial,
     edgesMaterial,
     routeXrayCasingMat,
@@ -736,6 +765,7 @@ gl_Position = projectionMatrix * mvPosition;`
       buildingsMaterialFade.dispose();
       buildingDepthMaterial.dispose();
       canopyMaterial.dispose();
+      evergreenMaterial.dispose();
       treeShadowDepthMaterial.dispose();
       edgesMaterial.dispose();
       routeXrayCasingMat.dispose();
@@ -781,6 +811,9 @@ export function applyAtmosphereEnvironment(
     nightFactor = Math.max(nightFactor, 0.84);
   }
 
+  sharedUniforms.uLeaf.value = params.leafAmount;
+  sharedUniforms.uAutumn.value = params.isAutumn ? 1 : 0;
+
   const lightDir = computeSunDirectionVector(sun);
   sharedUniforms.uSunDir.value.set(lightDir[0], lightDir[1], lightDir[2]).normalize();
   sharedUniforms.uGoldenMix.value = goldenMix * sunVisibility;
@@ -807,11 +840,11 @@ export function applyAtmosphereEnvironment(
 
     tmpSkyColor.copy(NIGHT_SKY_COLOR);
     tmpGroundColor.copy(NIGHT_GROUND_COLOR);
-    hemiIntensity = 1.25;
+    hemiIntensity = 2.1;
 
     tmpVeilColor.copy(VEIL_NIGHT_COLOR);
     veilOpacity = 0.62 * nightFactor;
-    materials.edgesMaterial.opacity = 0.12;
+    materials.edgesMaterial.opacity = 0.18;
   } else if (skyCondition === 'rain') {
     nextCastShadow = false;
     sunIntensity = 0.25 * sunVisibility;

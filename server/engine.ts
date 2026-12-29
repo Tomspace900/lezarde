@@ -404,8 +404,12 @@ export async function handleReverseRequest(request: Request): Promise<Response> 
   }
 }
 
-function compactBuildingsList(buildings: import('./shadows.js').RawBuilding[], maxDistSq = Infinity): CompactBuilding[] {
+function compactBuildingsList(
+  buildings: import('./shadows.js').RawBuilding[],
+  maxDistSq = Infinity
+): { compact: CompactBuilding[]; holes: number[][] } {
   const compact: CompactBuilding[] = [];
+  const holes: number[][] = [];
   for (let i = 0; i < buildings.length; i++) {
     const b = buildings[i];
     const isDetailed3D = Boolean(b.osm || (b.rs ?? 0) > 0 || (b.mh ?? 0) > 0.2);
@@ -447,9 +451,17 @@ function compactBuildingsList(buildings: import('./shadows.js').RawBuilding[], m
       prevX = x;
       prevY = y;
     }
-    if (flat.length >= BUILDING_HEADER_SIZE + 6) compact.push(flat);
+    if (flat.length < BUILDING_HEADER_SIZE + 6) continue;
+    for (const hole of b.holes ?? []) {
+      const entry = [compact.length];
+      for (let k = 0; k < hole.length - 1; k++) {
+        entry.push(Math.round(hole[k][0] * 4) / 4, Math.round(hole[k][1] * 4) / 4);
+      }
+      if (entry.length >= 7) holes.push(entry);
+    }
+    compact.push(flat);
   }
-  return compact;
+  return { compact, holes };
 }
 
 // -----------------------------------------------------------------------------
@@ -501,7 +513,7 @@ export async function handleBuildingsRequest(request: Request): Promise<Response
         loadTileElevationGrid(tileCoord, 33),
       ]);
       const { tile, meta, buildings, s3db, cacheStatus } = bldgRes;
-      const compact = compactBuildingsList(buildings);
+      const { compact, holes } = compactBuildingsList(buildings);
       const payload: BuildingsTilePack = {
         schemaVersion: 2,
         tileKey: tile.key,
@@ -516,6 +528,7 @@ export async function handleBuildingsRequest(request: Request): Promise<Response
         },
         count: compact.length,
         buildings: compact,
+        ...(holes.length > 0 ? { buildingHoles: holes } : {}),
         ...(vegRes.canopies.length > 0 ? { canopies: vegRes.canopies } : {}),
         ...(vegRes.trees.length > 0 ? { trees: vegRes.trees } : {}),
         ...(elevGrid ? { elevation: elevGrid } : {}),
@@ -568,7 +581,7 @@ export async function handleBuildingsRequest(request: Request): Promise<Response
 
   try {
     const { meta, buildings, cacheStatus } = await loadBuildingsForPoint(qLat, qLon, radius);
-    const compact = compactBuildingsList(buildings, (radius + 20) ** 2);
+    const { compact } = compactBuildingsList(buildings, (radius + 20) ** 2);
 
     const payload: BuildingsPack = {
       schemaVersion: 2,

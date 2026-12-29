@@ -144,6 +144,8 @@ export function startPreviewPlayer(opts: PreviewPlayerOptions): () => void {
       sun: simSun,
       skyCondition: simSky,
       sunshineFactor: simSF,
+      leafAmount: baseEnv.leafAmount,
+      isAutumn: baseEnv.isAutumn,
     });
     sunLayer?.setWalkerCursor({
       lat: pos.lat,
