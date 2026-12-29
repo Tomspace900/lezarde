@@ -31,6 +31,7 @@ export interface TileWorkerResponse {
   error?: string;
   origin?: BuildingsOrigin;
   elevation?: TileElevationGrid;
+  treesPending?: boolean;
   result?: PackedTileGeometryResult;
 }
 
@@ -107,6 +108,7 @@ self.onmessage = (event: MessageEvent<TileWorkerRequest>) => {
       const result = buildPackedTileGeometry({
         schemaVersion: pack.schemaVersion,
         buildings: pack.buildings,
+        buildingHoles: pack.buildingHoles,
         canopies: pack.canopies,
         trees: pack.trees,
         elevation: pack.elevation,
@@ -116,6 +118,7 @@ self.onmessage = (event: MessageEvent<TileWorkerRequest>) => {
         tileKey: pack.tileKey || tileKey,
         origin: pack.origin,
         elevation: pack.elevation,
+        treesPending: pack.treesPending,
         result,
       };
       self.postMessage(response, collectTransferables(result));

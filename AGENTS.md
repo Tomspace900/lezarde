@@ -18,8 +18,8 @@ Project-wide instructions for coding agents working on **Lézarde** (`Ta pause a
   - `src/lib/webglSunEngine.ts`, `src/lib/tileMath.ts` — Custom Three.js WebGL 3D building (`z=15` GPU pool) & GPU shadow layer mounted in MapLibre
   - `src/index.css` — Tailwind v4 `@theme` design tokens and MapLibre DOM marker styles
   - `api/` — Thin Vercel Serverless Function entrypoints (`config.ts`, `weather.ts`, `geocode.ts`, `reverse.ts`, `buildings.ts`, `routes.ts`)
-  - `server/` — `engine.ts` (shared Web Standard API handlers), `index.ts` (local HTTP server), `tiles.ts`, `tileCache.ts` (multi-tier LRU + Vercel Runtime Cache / disk), `buildingTiles.ts` (`z=15` IGN + OpenFreeMap + S3DB), `networkTiles.ts` (`z=14` Overpass + OpenFreeMap fallback), `overpass.ts`, `geocode.ts`, `router.ts` (`WalkRouter`), `shadows.ts`, `sun.ts`, `weather/` (multi-model fusion, live-observation nowcast; rescore any weight change with `scripts/weather-backtest.ts`)
-  - `shared/types.ts` — Shared TypeScript contracts between client and server
+  - `server/` — `engine.ts` (shared Web Standard API handlers), `index.ts` (local HTTP server), `tiles.ts`, `tileCache.ts` (multi-tier LRU + Vercel Runtime Cache / disk), `buildingTiles.ts` (`z=15` IGN + OpenFreeMap + S3DB), `ignRasters.ts` + `lidarTrees.ts` (IGN LiDAR trees, surveyed in the background), `networkTiles.ts` (`z=14` Overpass + OpenFreeMap fallback), `overpass.ts`, `geocode.ts`, `router.ts` (`WalkRouter`), `shadows.ts`, `sun.ts`, `weather/` (multi-model fusion, live-observation nowcast; rescore any weight change with `scripts/weather-backtest.ts`)
+  - `shared/types.ts` — Shared TypeScript contracts between client and server; `shared/roofSurface.ts` & `shared/season.ts` — roof slopes and foliage used by both the walk planner and the 3D map (keep `tests/shadowParity.test.ts` green)
   - `vercel.json` — Vercel Fluid Compute, `cdg1` region, PWA headers & SPA routing
 
 ## 3. Commands & Deployment Workflow

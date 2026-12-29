@@ -25,6 +25,9 @@ export interface QualityPreset {
   shadowMapSizeMobile: number;
   shadowCacheDesktop: number;
   shadowCacheMobile: number;
+  /** Side of the baked sky-view map, 0 = off */
+  skyMapSizeDesktop: number;
+  skyMapSizeMobile: number;
   streamRadiusDesktop: number;
   streamRadiusMobile: number;
   maxTilesDesktop: number;
@@ -55,6 +58,8 @@ export const QUALITY_PRESETS: Record<MapQualityTier, QualityPreset> = {
     shadowMapSizeMobile: 1024,
     shadowCacheDesktop: 2,
     shadowCacheMobile: 2,
+    skyMapSizeDesktop: 0,
+    skyMapSizeMobile: 0,
     streamRadiusDesktop: 0,
     streamRadiusMobile: 0,
     maxTilesDesktop: 0,
@@ -81,6 +86,8 @@ export const QUALITY_PRESETS: Record<MapQualityTier, QualityPreset> = {
     shadowMapSizeMobile: 1024,
     shadowCacheDesktop: 2,
     shadowCacheMobile: 2,
+    skyMapSizeDesktop: 512,
+    skyMapSizeMobile: 384,
     streamRadiusDesktop: 2100,
     streamRadiusMobile: 1550,
     maxTilesDesktop: 32,
@@ -107,6 +114,8 @@ export const QUALITY_PRESETS: Record<MapQualityTier, QualityPreset> = {
     shadowMapSizeMobile: 2048,
     shadowCacheDesktop: 3,
     shadowCacheMobile: 2,
+    skyMapSizeDesktop: 1024,
+    skyMapSizeMobile: 640,
     streamRadiusDesktop: 2800,
     streamRadiusMobile: 2150,
     maxTilesDesktop: 56,

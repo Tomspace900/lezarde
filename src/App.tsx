@@ -1029,7 +1029,7 @@ export function App() {
         }
         const ctrl = new AbortController();
         tileInFlightRef.current.set(nextTile.key, ctrl);
-        const url = `/api/buildings?z=${nextTile.z}&x=${nextTile.x}&y=${nextTile.y}&v=7`;
+        const url = `/api/buildings?z=${nextTile.z}&x=${nextTile.x}&y=${nextTile.y}&v=10`;
         const handle = mapRef.current;
         if (!handle) {
           tileInFlightRef.current.delete(nextTile.key);
@@ -2054,6 +2054,7 @@ export function App() {
           hasDirectSun={benchSunOverride ? true : effectiveHasDirectSun}
           skyCondition={benchSunOverride ? 'sunny' : effectiveSkyCondition}
           sunshineFactor={benchSunOverride ? 1 : effectiveSunshineFactor}
+          month={Number(selectedDate.slice(5, 7))}
           loops={loops}
           selectedLoopId={selectedLoopId}
           fitTrigger={fitTrigger}

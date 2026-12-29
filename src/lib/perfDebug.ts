@@ -50,6 +50,7 @@ export interface PerfDebugOverrides {
   shadowFilter: ShadowFilterMode;
   enableShadowCache: boolean;
   enableShadowPlane: boolean;
+  enableSkyView: boolean;
   bldgCastShadow: boolean;
   bldgReceiveShadow: 'auto' | boolean;
   treeCastShadow: boolean;
@@ -85,6 +86,7 @@ export const DEFAULT_PERF_DEBUG_OVERRIDES: PerfDebugOverrides = {
   shadowFilter: 'pcf',
   enableShadowCache: true,
   enableShadowPlane: true,
+  enableSkyView: true,
   bldgCastShadow: true,
   bldgReceiveShadow: 'auto',
   treeCastShadow: true,
@@ -139,6 +141,7 @@ export function loadPerfDebugOverrides(): PerfDebugOverrides {
       shadowFilter: sanitizeChoice(p.shadowFilter, ['pcf', 'pcf-soft', 'basic'] as const, d.shadowFilter),
       enableShadowCache: sanitizeBool(p.enableShadowCache, d.enableShadowCache),
       enableShadowPlane: sanitizeBool(p.enableShadowPlane, d.enableShadowPlane),
+      enableSkyView: sanitizeBool(p.enableSkyView, d.enableSkyView),
       bldgCastShadow: sanitizeBool(p.bldgCastShadow, d.bldgCastShadow),
       bldgReceiveShadow: sanitizeAutoBool(p.bldgReceiveShadow, d.bldgReceiveShadow),
       treeCastShadow: sanitizeBool(p.treeCastShadow, d.treeCastShadow),

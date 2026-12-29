@@ -186,3 +186,26 @@ export async function loadOrBuildCachedTile<T>(
     inflightLoads.delete(key);
   }
 }
+
+/**
+ * Returns a cached value, or `null` at once while it is being built in the background.
+ * For slow refinements that must never delay a response.
+ */
+export async function peekOrWarmCachedTile<T>(
+  key: string,
+  builder: () => Promise<{ data: T; ttlSeconds: number }>
+): Promise<T | null> {
+  const memHit = getMemory<T>(key, Date.now());
+  if (memHit !== null) return memHit;
+  if (inflightLoads.has(key)) return null;
+  const persistentHit = await readPersistent<T>(key);
+  if (persistentHit !== null) {
+    setMemory(key, persistentHit, 60 * 60);
+    return persistentHit;
+  }
+  const warming = loadOrBuildCachedTile(key, builder).catch((err) => {
+    console.warn(`[TileCache] Background build failed (${key}):`, err);
+  });
+  if (IS_VERCEL) waitUntil(warming);
+  return null;
+}

@@ -1,10 +1,12 @@
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
 import type { CanopyKind, CompactCanopy, CompactTrees } from '../shared/types.js';
-import { fetchOpenFreeMapRawMvtZ14 } from './buildingTiles.js';
+import { fetchOpenFreeMapRawMvtZ14, loadIgnFootprints } from './buildingTiles.js';
 import { fetchIgnWfsJson } from './ignClient.js';
+import { loadHeightRaster, loadInfraredRaster } from './ignRasters.js';
+import { coversWholeTile, detectTrees } from './lidarTrees.js';
 import { getCombinedZ14OverpassEnrichment } from './overpass.js';
-import { loadOrBuildCachedTile } from './tileCache.js';
+import { loadOrBuildCachedTile, peekOrWarmCachedTile } from './tileCache.js';
 import {
   isInFranceCoverage,
   lonLatToTile,
@@ -15,10 +17,14 @@ import {
   type TileCoord,
 } from './tiles.js';
 
-const VEG_TILE_VERSION = 'veg-v6';
+const VEG_TILE_VERSION = 'veg-v9';
 const TTL_VEG_FULL_SECONDS = 7 * 24 * 3600;
+const SURVEY_VERSION = 'lidar-v2';
+const TTL_SURVEY_SECONDS = 60 * 24 * 3600;
 const TTL_VEG_PARTIAL_SECONDS = 600; // 10 min on transient IGN/Overpass failure
 const MAX_TREES_PER_Z15_TILE = 420;
+/** LiDAR trees replace the scattered ones (up to 1,100 per tile), within the same GPU budget */
+const MAX_LIDAR_TREES_PER_Z15_TILE = 1000;
 
 interface CachedVegCanopy {
   /** Canopy height in meters */
@@ -56,6 +62,8 @@ interface CachedVegTree {
 interface CachedParentVegTile {
   /** True when every upstream source (OSM, OpenFreeMap, IGN in France) answered */
   complete: boolean;
+  /** True when `trees` lists every tree seen by LiDAR: canopies must then not be filled or shaded */
+  surveyed?: boolean;
   canopies: CachedVegCanopy[];
   trees: CachedVegTree[];
   waters: CachedWaterPoly[];
@@ -468,7 +476,7 @@ async function fetchIgnVegetationZ14(z14Tile: TileCoord): Promise<CachedVegCanop
     `&COUNT=1500&PROPERTYNAME=nature,geometrie&BBOX=${bboxStr},CRS:84`;
 
   try {
-    const json = await fetchIgnWfsJson<IgnVegWfsResponse>(url, { timeoutMs: 6500, maxRetries: 1 });
+    const json = await fetchIgnWfsJson<IgnVegWfsResponse>(url, { timeoutMs: 5_000, maxRetries: 1 });
     const feats = json.features ?? [];
     const out: CachedVegCanopy[] = [];
 
@@ -590,6 +598,198 @@ async function fetchIgnVegetationZ14(z14Tile: TileCoord): Promise<CachedVegCanop
   }
 }
 
+/** Marks the pixels covered by flat microdegree rings (even-odd scanline fill) */
+function rasterizeRings(rings: number[][], tile: TileCoord, size: number): Uint8Array {
+  const mask = new Uint8Array(size * size);
+  const { west, east, north, south } = tile.bbox;
+  const toX = (lonU6: number) => ((lonU6 / 1e6 - west) / (east - west)) * size - 0.5;
+  const toY = (latU6: number) => ((north - latU6 / 1e6) / (north - south)) * size - 0.5;
+  for (const ring of rings) {
+    let minY = Infinity;
+    let maxY = -Infinity;
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (let i = 0; i + 1 < ring.length; i += 2) {
+      xs.push(toX(ring[i]));
+      const y = toY(ring[i + 1]);
+      ys.push(y);
+      minY = Math.min(minY, y);
+      maxY = Math.max(maxY, y);
+    }
+    for (let y = Math.max(0, Math.ceil(minY)); y <= Math.min(size - 1, Math.floor(maxY)); y++) {
+      const crossings: number[] = [];
+      for (let i = 0; i + 1 < xs.length; i++) {
+        if (ys[i] > y !== ys[i + 1] > y) {
+          crossings.push(xs[i] + ((y - ys[i]) / (ys[i + 1] - ys[i])) * (xs[i + 1] - xs[i]));
+        }
+      }
+      crossings.sort((a, b) => a - b);
+      for (let c = 0; c + 1 < crossings.length; c += 2) {
+        const from = Math.max(0, Math.ceil(crossings[c]));
+        const to = Math.min(size - 1, Math.floor(crossings[c + 1]));
+        for (let x = from; x <= to; x++) mask[y * size + x] = 1;
+      }
+    }
+  }
+  return mask;
+}
+
+/** Neighbouring crowns overlap, and a drawn crown is a bit narrower than its nominal radius */
+const CROWN_SPREAD = 1.15;
+const MAX_CROWN_RATIO = 0.52;
+
+type TreeSurvey =
+  | { status: 'surveyed'; trees: CachedVegTree[] }
+  /** Outside France, or LiDAR HD not published here yet */
+  | { status: 'uncovered' }
+  | { status: 'failed' };
+
+async function surveyLidarTrees(z14Tile: TileCoord): Promise<TreeSurvey> {
+  try {
+    // Buildings first: see `fetchIgnParentZ14`
+    const footprints = await loadIgnFootprints(z14Tile);
+    const [height, infrared] = await Promise.all([
+      loadHeightRaster(z14Tile),
+      loadInfraredRaster(z14Tile),
+    ]);
+    if (height === 'uncovered') return { status: 'uncovered' };
+    // Without infrared, bridges and awnings would pass for trees
+    if (!height || !infrared) return { status: 'failed' };
+    // Border tiles keep the worldwide sources, which know both sides
+    if (!coversWholeTile(height, infrared)) return { status: 'uncovered' };
+
+    const { size } = height;
+    const buildings = rasterizeRings(footprints, z14Tile, size);
+    const { west, east, north, south } = z14Tile.bbox;
+    const metersPerPixel = ((east - west) * metersPerDegLonAt(z14Tile.centerLat)) / size;
+    const detected = detectTrees(
+      height,
+      infrared,
+      (i) => buildings[i] === 1,
+      metersPerPixel,
+      MAX_LIDAR_TREES_PER_Z15_TILE
+    );
+    return {
+      status: 'surveyed',
+      trees: detected.map((t) => ({
+        lonU6: Math.round((west + ((t.px + 0.5) / size) * (east - west)) * 1e6),
+        latU6: Math.round((north - ((t.py + 0.5) / size) * (north - south)) * 1e6),
+        h: Math.round(t.heightM * 10) / 10,
+        // A crown wider than its tree is tall is a clump of small trees, not one flat tree
+        rad: Math.round(Math.min(t.radiusM * CROWN_SPREAD, t.heightM * MAX_CROWN_RATIO) * 10) / 10,
+        sp: 0,
+      })),
+    };
+  } catch (err) {
+    console.warn(
+      `[VegetationTile ${z14Tile.key}] LiDAR tree survey failed:`,
+      err instanceof Error ? err.message : err
+    );
+    return { status: 'failed' };
+  }
+}
+
+const SAME_TREE_M = 6;
+const MAX_CROWN_REACH_M = 11;
+
+/**
+ * Surveyed trees, given the species of the closest OSM tree or of the wood they stand in, plus the
+ * OSM trees the survey missed (planted since the flight, or too slender to be measured).
+ */
+export function mergeTrees(
+  surveyed: CachedVegTree[],
+  osmTrees: CachedVegTree[],
+  isConiferWood: (lonU6: number, latU6: number) => boolean,
+  mPerLon: number
+): CachedVegTree[] {
+  const cellLon = (MAX_CROWN_REACH_M / mPerLon) * 1e6;
+  const cellLat = (MAX_CROWN_REACH_M / METERS_PER_DEG_LAT) * 1e6;
+  const merged: CachedVegTree[] = surveyed.map((t) => ({ ...t, sp: 0 }));
+  const matchM = new Array<number>(merged.length).fill(SAME_TREE_M);
+  const grid = new Map<string, number[]>();
+  merged.forEach((t, i) => {
+    const key = `${Math.floor(t.lonU6 / cellLon)}_${Math.floor(t.latU6 / cellLat)}`;
+    const bucket = grid.get(key);
+    if (bucket) bucket.push(i);
+    else grid.set(key, [i]);
+  });
+
+  const missed: CachedVegTree[] = [];
+  for (const osm of osmTrees) {
+    const gx = Math.floor(osm.lonU6 / cellLon);
+    const gy = Math.floor(osm.latU6 / cellLat);
+    let isSeen = false;
+    for (let x = gx - 1; x <= gx + 1; x++) {
+      for (let y = gy - 1; y <= gy + 1; y++) {
+        for (const i of grid.get(`${x}_${y}`) ?? []) {
+          const d = Math.hypot(
+            ((osm.lonU6 - merged[i].lonU6) / 1e6) * mPerLon,
+            ((osm.latU6 - merged[i].latU6) / 1e6) * METERS_PER_DEG_LAT
+          );
+          // Already drawn: same trunk, or standing under this crown
+          if (d < Math.max(SAME_TREE_M, merged[i].rad)) isSeen = true;
+          if (d < matchM[i]) {
+            matchM[i] = d;
+            merged[i].sp = osm.sp;
+          }
+        }
+      }
+    }
+    if (!isSeen) missed.push(osm);
+  }
+
+  merged.forEach((t, i) => {
+    if (matchM[i] === SAME_TREE_M && isConiferWood(t.lonU6, t.latU6)) t.sp = 1;
+  });
+  return [...merged, ...missed];
+}
+
+function isInsideCanopy(lonU6: number, latU6: number, c: CachedVegCanopy): boolean {
+  if (lonU6 < c.b[0] || lonU6 > c.b[2] || latU6 < c.b[1] || latU6 > c.b[3]) return false;
+  if (!pointInFlatRingU6(lonU6, latU6, c.r)) return false;
+  return !c.holes?.some((hole) => pointInFlatRingU6(lonU6, latU6, hole));
+}
+
+/**
+ * Vegetation of a z=14 tile, with the LiDAR trees as soon as they are known. The survey takes a few
+ * seconds and never delays the answer: until then `isSurveyPending` tells callers to ask again.
+ */
+async function loadParentVegTile(
+  z14Tile: TileCoord
+): Promise<{ value: CachedParentVegTile; hit: boolean; isSurveyPending: boolean }> {
+  const baseKey = `${VEG_TILE_VERSION}/${z14Tile.key}`;
+  const inFrance = isInFranceCoverage(z14Tile.centerLat, z14Tile.centerLon);
+  const [base, survey] = await Promise.all([
+    loadOrBuildCachedTile(baseKey, () => buildParentVegTile(z14Tile)),
+    inFrance
+      ? peekOrWarmCachedTile<TreeSurvey>(`${SURVEY_VERSION}/${z14Tile.key}`, async () => {
+          const data = await surveyLidarTrees(z14Tile);
+          const ttlSeconds = data.status === 'failed' ? TTL_VEG_PARTIAL_SECONDS : TTL_SURVEY_SECONDS;
+          return { data, ttlSeconds };
+        })
+      : Promise.resolve<TreeSurvey>({ status: 'uncovered' }),
+  ]);
+  if (survey?.status !== 'surveyed') {
+    const complete = base.value.complete && survey?.status === 'uncovered';
+    return { value: { ...base.value, complete }, hit: base.hit, isSurveyPending: survey === null };
+  }
+
+  const { value: merged } = await loadOrBuildCachedTile(`${baseKey}_${SURVEY_VERSION}`, async () => {
+    const conifers = base.value.canopies.filter((c) => c.lt === 1);
+    const trees = mergeTrees(
+      survey.trees,
+      base.value.trees,
+      (lonU6, latU6) => conifers.some((c) => isInsideCanopy(lonU6, latU6, c)),
+      metersPerDegLonAt(z14Tile.centerLat)
+    );
+    return {
+      data: { ...base.value, surveyed: true, trees },
+      ttlSeconds: base.value.complete ? TTL_VEG_FULL_SECONDS : TTL_VEG_PARTIAL_SECONDS,
+    };
+  });
+  return { value: merged, hit: base.hit, isSurveyPending: false };
+}
+
 async function buildParentVegTile(
   z14Tile: TileCoord
 ): Promise<{ data: CachedParentVegTile; ttlSeconds: number }> {
@@ -601,17 +801,6 @@ async function buildParentVegTile(
     getCombinedZ14OverpassEnrichment(z14Tile, !inFrance),
   ]);
   const ignWoods = ignResult ?? [];
-
-  const isInsideCanopy = (lonU6: number, latU6: number, c: CachedVegCanopy): boolean => {
-    if (lonU6 < c.b[0] || lonU6 > c.b[2] || latU6 < c.b[1] || latU6 > c.b[3]) return false;
-    if (!pointInFlatRingU6(lonU6, latU6, c.r)) return false;
-    if (c.holes) {
-      for (const h of c.holes) {
-        if (pointInFlatRingU6(lonU6, latU6, h)) return false;
-      }
-    }
-    return true;
-  };
 
   const waters = ofmVeg.waters;
 
@@ -932,14 +1121,13 @@ function clipAndCompactLocalRing(
  */
 export async function loadVegetationForZ15Tile(
   tile: TileCoord
-): Promise<{ canopies: CompactCanopy[]; trees: CompactTrees; complete: boolean }> {
+): Promise<{ canopies: CompactCanopy[]; trees: CompactTrees; complete: boolean; isSurveyPending: boolean }> {
   const z14x = tile.z === 15 ? tile.x >> 1 : tile.x;
   const z14y = tile.z === 15 ? tile.y >> 1 : tile.y;
   const parentTile = makeTileCoord(z14x, z14y, TILE_ZOOM);
-  const key = `${VEG_TILE_VERSION}/${parentTile.key}`;
 
   try {
-    const res = await loadOrBuildCachedTile(key, () => buildParentVegTile(parentTile));
+    const res = await loadParentVegTile(parentTile);
     const parent = res.value;
 
     const originLon = tile.centerLon;
@@ -983,7 +1171,8 @@ export async function loadVegetationForZ15Tile(
     }
 
     const canopies: CompactCanopy[] = [];
-    for (const c of parent.canopies) {
+    // Every surveyed tree is already listed one by one
+    for (const c of parent.surveyed ? [] : parent.canopies) {
       if (
         c.b[2] < tileWestU6 ||
         c.b[0] > tileEastU6 ||
@@ -1074,9 +1263,10 @@ export async function loadVegetationForZ15Tile(
       }
     }
 
+    const maxTrees = parent.surveyed ? MAX_LIDAR_TREES_PER_Z15_TILE : MAX_TREES_PER_Z15_TILE;
     const stride =
-      ownedTrees.length > MAX_TREES_PER_Z15_TILE
-        ? Math.ceil(ownedTrees.length / MAX_TREES_PER_Z15_TILE)
+      ownedTrees.length > maxTrees
+        ? Math.ceil(ownedTrees.length / maxTrees)
         : 1;
     const trees: CompactTrees = [];
     for (let i = 0; i < ownedTrees.length; i += stride) {
@@ -1086,10 +1276,10 @@ export async function loadVegetationForZ15Tile(
       trees.push(lx, ly, tr.h, tr.rad, tr.sp ?? 0);
     }
 
-    return { canopies, trees, complete: parent.complete };
+    return { canopies, trees, complete: parent.complete, isSurveyPending: res.isSurveyPending };
   } catch (err) {
     console.warn(`[VegetationTile] Failed for ${tile.key}:`, err instanceof Error ? err.message : err);
-    return { canopies: [], trees: [], complete: false };
+    return { canopies: [], trees: [], complete: false, isSurveyPending: false };
   }
 }
 
@@ -1097,6 +1287,8 @@ export interface LocalVegetationCanopy {
   h: number;
   leafType: 'needleleaved' | 'broadleaved' | 'mixed';
   kind: CanopyKind;
+  /** Trees of this area are listed one by one: the outline itself casts no shade */
+  surveyed?: boolean;
   b: [number, number, number, number];
   r: [number, number][];
   holes?: [number, number][][];
@@ -1129,18 +1321,20 @@ export async function loadVegetationForZ14Tiles(
   canopies: LocalVegetationCanopy[];
   trees: LocalVegetationTree[];
   waters: LocalWaterPoly[];
+  /** Local extents of the tiles whose trees all come from LiDAR */
+  surveyedAreas: [number, number, number, number][];
+  isSurveyPending: boolean;
   cacheStatus: 'HIT' | 'PARTIAL' | 'MISS';
 }> {
   const loaded = await Promise.all(
     z14Tiles.map(async (t) => {
       const parentTile = t.z === TILE_ZOOM ? t : makeTileCoord(t.x >> 1, t.y >> 1, TILE_ZOOM);
-      const key = `${VEG_TILE_VERSION}/${parentTile.key}`;
-      try {
-        const res = await loadOrBuildCachedTile(key, () => buildParentVegTile(parentTile));
-        return { parent: res.value, hit: res.hit };
+          try {
+        const res = await loadParentVegTile(parentTile);
+        return { tile: parentTile, parent: res.value, hit: res.hit, isPending: res.isSurveyPending };
       } catch (err) {
         console.warn(`[VegetationTile z14] Skipped ${parentTile.key}:`, err instanceof Error ? err.message : err);
-        return { parent: null, hit: false };
+        return { tile: parentTile, parent: null, hit: false, isPending: false };
       }
     })
   );
@@ -1178,6 +1372,15 @@ export async function loadVegetationForZ14Tiles(
     return { r, b: [minX, minY, maxX, maxY] };
   };
 
+  const surveyedAreas = loaded
+    .filter((item) => item.parent?.surveyed)
+    .map(({ tile: { bbox } }): [number, number, number, number] => [
+      (bbox.west - originLon) * mPerLon,
+      (bbox.south - originLat) * METERS_PER_DEG_LAT,
+      (bbox.east - originLon) * mPerLon,
+      (bbox.north - originLat) * METERS_PER_DEG_LAT,
+    ]);
+
   for (const item of loaded) {
     if (!item.parent) continue;
     for (const c of item.parent.canopies) {
@@ -1203,6 +1406,7 @@ export async function loadVegetationForZ14Tiles(
         b: outer.b,
         r: outer.r,
         ...(holes ? { holes } : {}),
+        ...(item.parent.surveyed ? { surveyed: true } : {}),
       });
     }
 
@@ -1234,5 +1438,6 @@ export async function loadVegetationForZ14Tiles(
     }
   }
 
-  return { canopies, trees, waters, cacheStatus };
+  const isSurveyPending = loaded.some((item) => item.isPending);
+  return { canopies, trees, waters, surveyedAreas, isSurveyPending, cacheStatus };
 }
